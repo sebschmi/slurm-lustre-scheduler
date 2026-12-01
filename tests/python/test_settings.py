@@ -1,0 +1,235 @@
+"""Tests of the plugin settings (ExecutorSettings) and their parsing."""
+
+import argparse
+from dataclasses import MISSING, fields, replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from snakemake_interface_common.exceptions import WorkflowError
+from snakemake_interface_executor_plugins.registry import ExecutorPluginRegistry
+
+from snakemake_executor_plugin_slurm_lustre.executor import effective_status_interval
+from snakemake_executor_plugin_slurm_lustre.settings import (
+    ExecutorSettings,
+    parse_rule_list,
+    parse_rule_map,
+    parse_settings,
+)
+
+# Settings the plan names (docs/plan.md), with their defaults.
+PLAN_DEFAULTS = {
+    "keep_worker_dirs": "failed",
+    "status_interval": 5,
+    "slurm_poll_interval": 60,
+    "sbatch_max_failures": 3,
+    "max_consecutive_cycle_errors": 5,
+    "max_plan_crashes": 3,
+    "constraint": "ukko&c",
+    "signal_grace": 300,
+    "mem_watchdog_interval": 0.5,
+    "worker_creates_dirs": False,
+    "hold_time": 30,
+    "target_worker_time": 3600,
+    "long_run_threshold": 3600,
+    "calibration_runs": 20,
+    "calibration_max_wait": 1200,
+    "plan_time_statistic": "mean",
+    "admission_memory": "limit",
+    "worker_cores": 16,
+    "worker_mem_gb": 64,
+    "worker_cores_step": 16,
+    "worker_mem_step_gb": 32,
+    "max_worker_cores": 128,
+    "max_worker_mem_gb": 500,
+    "slack": 1.3,
+    "walltime_extra": 300,
+    "max_walltime": 41400,
+    "fallback_tasks_per_worker": 1,
+    "shared_dirs_ok": None,
+    "time_quantile": 0.99,
+    "mem_quantile": 0.8,
+    "input_wildcards": None,
+    "version_inputs": None,
+    "version_factor_by": None,
+    "history_max_records": 1_000_000,
+    "max_limit_retries": 5,
+    "max_interruptions": 3,
+}
+
+
+def test_plan_defaults() -> None:
+    settings = ExecutorSettings()
+    for name, default in PLAN_DEFAULTS.items():
+        assert getattr(settings, name) == default, name
+
+
+def test_every_field_is_documented_and_has_a_default() -> None:
+    for thefield in fields(ExecutorSettings):
+        assert thefield.metadata.get("help"), thefield.name
+        assert "%" not in thefield.metadata["help"], "breaks argparse help"
+        assert thefield.default is not MISSING, thefield.name
+        assert thefield.type is not bool or thefield.default is False, (
+            "Snakemake maps bool settings to store_true flags"
+        )
+        choices = thefield.metadata.get("choices")
+        if choices is not None:
+            assert thefield.default in choices, thefield.name
+
+
+def test_provisional_settings_name_their_question() -> None:
+    questions = {
+        thefield.name: thefield.metadata["sls_question"]
+        for thefield in fields(ExecutorSettings)
+        if "sls_question" in thefield.metadata
+    }
+    assert questions == {
+        "keep_empty_task_files": "Q8",
+        "worker_creates_dirs": "Q1",
+        "calibration_runs": "Q3",
+        "calibration_max_wait": "Q3",
+        "plan_time_statistic": "Q4",
+        "admission_memory": "Q5",
+        "max_walltime": "Q7",
+        "fallback_tasks_per_worker": "Q6",
+        "shared_dirs_ok": "Q2",
+    }
+    for thefield in fields(ExecutorSettings):
+        if thefield.name in questions:
+            assert questions[thefield.name] in thefield.metadata["help"]
+
+
+def test_defaults_are_valid() -> None:
+    parsed = parse_settings(ExecutorSettings())
+    assert parsed.input_wildcards == {}
+    assert parsed.version_inputs == {}
+    assert parsed.version_factor_by == {}
+    assert parsed.shared_dirs_ok == frozenset()
+
+
+def test_parse_rule_map() -> None:
+    assert parse_rule_map(None, "x") == {}
+    assert parse_rule_map("", "x") == {}
+    assert parse_rule_map(
+        " tsalign : seed_a, seed_b ; fpa_scan:seed_a,seed_b;empty:;", "x"
+    ) == {
+        "tsalign": ("seed_a", "seed_b"),
+        "fpa_scan": ("seed_a", "seed_b"),
+        "empty": (),
+    }
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["tsalign", "tsalign:a;tsalign:b", "tsalign:a,a", "ts-align:a", "tsalign:a b"],
+)
+def test_parse_rule_map_rejects(value: str) -> None:
+    with pytest.raises(WorkflowError, match="input_wildcards"):
+        parse_rule_map(value, "input_wildcards")
+
+
+def test_parse_rule_list() -> None:
+    assert parse_rule_list(None, "x") == frozenset()
+    assert parse_rule_list("a, b,,c", "x") == frozenset({"a", "b", "c"})
+    with pytest.raises(WorkflowError, match="shared_dirs_ok"):
+        parse_rule_list("a,b-c", "shared_dirs_ok")
+
+
+def test_parse_settings_parses_rule_maps() -> None:
+    settings = ExecutorSettings(
+        input_wildcards="tsalign:a,b",
+        version_inputs="tsalign:binary",
+        version_factor_by="tsalign:alignment_method",
+        shared_dirs_ok="r1,r2",
+    )
+    parsed = parse_settings(settings)
+    assert parsed.input_wildcards == {"tsalign": ("a", "b")}
+    assert parsed.version_inputs == {"tsalign": ("binary",)}
+    assert parsed.version_factor_by == {"tsalign": ("alignment_method",)}
+    assert parsed.shared_dirs_ok == frozenset({"r1", "r2"})
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"time_quantile": 1.0}, "time_quantile must be at most"),
+        ({"mem_quantile": 0.1}, "mem_quantile must be at least"),
+        ({"slack": 0.9}, "slack must be at least"),
+        ({"hold_time": -1}, "hold_time must be at least"),
+        ({"keep_worker_dirs": "sometimes"}, "keep_worker_dirs must be one of"),
+        ({"plan_time_statistic": "mode"}, "plan_time_statistic must be one of"),
+        ({"worker_cores": 256}, "worker_cores must not exceed"),
+        ({"worker_mem_gb": 600}, "worker_mem_gb must not exceed"),
+        ({"target_worker_time": 50000}, "target_worker_time must not exceed"),
+        ({"signal_grace": 41400}, "signal_grace must be below"),
+    ],
+)
+def test_parse_settings_rejects(changes: dict[str, object], message: str) -> None:
+    with pytest.raises(WorkflowError, match=message):
+        parse_settings(replace(ExecutorSettings(), **changes))
+
+
+def test_state_dir_is_relative_to_the_workdir() -> None:
+    parsed = parse_settings(ExecutorSettings())
+    assert parsed.state_dir(Path("/work")) == Path("/work/.snakemake/slurm-lustre")
+    parsed = parse_settings(ExecutorSettings(state_dir=Path("/abs/state")))
+    assert parsed.state_dir(Path("/work")) == Path("/abs/state")
+
+
+def test_effective_status_interval() -> None:
+    settings = ExecutorSettings()
+    assert effective_status_interval(10, settings) == 5
+    assert effective_status_interval(30, settings) == 30
+    assert effective_status_interval(10, ExecutorSettings(status_interval=2)) == 2
+
+
+def _plugin() -> Any:
+    registry = ExecutorPluginRegistry()
+    assert registry.is_installed("slurm-lustre")
+    return registry.get_plugin("slurm-lustre")
+
+
+def test_plugin_is_registered_with_its_settings() -> None:
+    plugin = _plugin()
+    assert plugin.settings_cls is ExecutorSettings
+    assert plugin.common_settings.non_local_exec
+    assert not plugin.common_settings.implies_no_shared_fs
+    info = {item["name"]: item for item in plugin.get_settings_info()}
+    assert set(info) == {thefield.name for thefield in fields(ExecutorSettings)}
+    assert info["hold_time"]["cliarg"] == "--slurm-lustre-hold-time"
+    assert info["hold_time"]["default"] == 30
+
+
+def test_cli_arguments_round_trip() -> None:
+    plugin = _plugin()
+    parser = argparse.ArgumentParser()
+    plugin.register_cli_args(parser, "executor")
+    args = parser.parse_args(
+        [
+            "--slurm-lustre-hold-time",
+            "10",
+            "--slurm-lustre-slack",
+            "1.5",
+            "--slurm-lustre-keep-worker-dirs",
+            "always",
+            "--slurm-lustre-worker-creates-dirs",
+            "--slurm-lustre-input-wildcards",
+            "tsalign:a,b",
+            "--slurm-lustre-binary",
+            "/opt/bin/slurm-lustre-scheduler",
+        ]
+    )
+    settings = plugin.get_settings(args)
+    assert isinstance(settings, ExecutorSettings)
+    assert settings.hold_time == 10
+    assert settings.slack == 1.5
+    assert settings.keep_worker_dirs == "always"
+    assert settings.worker_creates_dirs is True
+    assert settings.binary is not None
+    assert str(settings.binary) == "/opt/bin/slurm-lustre-scheduler"
+    assert parse_settings(settings).input_wildcards == {"tsalign": ("a", "b")}
+    # Unset options keep their defaults.
+    assert settings.max_walltime == 41400
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--slurm-lustre-keep-worker-dirs", "sometimes"])
