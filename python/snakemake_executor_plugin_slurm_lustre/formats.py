@@ -609,6 +609,7 @@ class ManifestFinished(_Record):
     wall_s: float
     cpu_s: float
     peak_rss_bytes: U64
+    maxrss_bytes: U64 | None = None
     overhead_s: float
     stdout_bytes: U64 | None = None
     stderr_bytes: U64 | None = None
@@ -649,6 +650,7 @@ class ManifestInterrupted(_Record):
     wall_s: float
     cpu_s: float
     peak_rss_bytes: U64
+    maxrss_bytes: U64 | None = None
     overhead_s: float
     stdout_bytes: U64 | None = None
     stderr_bytes: U64 | None = None

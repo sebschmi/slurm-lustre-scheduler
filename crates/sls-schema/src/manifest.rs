@@ -116,15 +116,28 @@ pub enum ManifestLine {
         signal: Option<i32>,
         wall_s: f64,
         cpu_s: f64,
+        /// The peak of the memory the worker enforces the limit on
+        /// (`RssAnon + RssShmem + VmSwap` of a single process, else the
+        /// proportional `Pss_Anon + Pss_Shmem + SwapPss` summed over the
+        /// task's processes), sampled every watchdog tick; 0 if the task
+        /// ended before the first sample.
         peak_rss_bytes: u64,
+        /// The largest `ru_maxrss` of the task's processes the worker reaped
+        /// (its main process includes its waited-for descendants): resident
+        /// memory including file pages, of one process. Not sampled, so
+        /// also known for short tasks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maxrss_bytes: Option<u64>,
         /// Preparation time (deleting old outputs, creating dirs), not part
         /// of `wall_s`.
         overhead_s: f64,
-        /// Bytes written to `tasks/<task_id>.out`; absent or 0: the lazily
-        /// created file does not exist.
+        /// Bytes written to `tasks/<task_id>.out`, a lower bound of its
+        /// size. Absent: the lazily created file does not exist. Present
+        /// whenever it was created, or may still be (0 when the count was
+        /// not final and nothing had been written yet).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stdout_bytes: Option<u64>,
-        /// Bytes written to `tasks/<task_id>.err`; absent or 0: no file.
+        /// Like `stdout_bytes`, for `tasks/<task_id>.err`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stderr_bytes: Option<u64>,
     },
@@ -143,6 +156,8 @@ pub enum ManifestLine {
         wall_s: f64,
         cpu_s: f64,
         peak_rss_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maxrss_bytes: Option<u64>,
         overhead_s: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stdout_bytes: Option<u64>,

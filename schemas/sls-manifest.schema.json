@@ -144,6 +144,16 @@
             "null"
           ]
         },
+        "maxrss_bytes": {
+          "description": "The largest `ru_maxrss` of the task's processes the worker reaped\n(its main process includes its waited-for descendants): resident\nmemory including file pages, of one process. Not sampled, so\nalso known for short tasks.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "outcome": {
           "$ref": "#/$defs/Outcome"
         },
@@ -153,6 +163,7 @@
           "type": "number"
         },
         "peak_rss_bytes": {
+          "description": "The peak of the memory the worker enforces the limit on\n(`RssAnon + RssShmem + VmSwap` of a single process, else the\nproportional `Pss_Anon + Pss_Shmem + SwapPss` summed over the\ntask's processes), sampled every watchdog tick; 0 if the task\nended before the first sample.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -173,7 +184,7 @@
           "type": "number"
         },
         "stderr_bytes": {
-          "description": "Bytes written to `tasks/<task_id>.err`; absent or 0: no file.",
+          "description": "Like `stdout_bytes`, for `tasks/<task_id>.err`.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -183,7 +194,7 @@
           ]
         },
         "stdout_bytes": {
-          "description": "Bytes written to `tasks/<task_id>.out`; absent or 0: the lazily\ncreated file does not exist.",
+          "description": "Bytes written to `tasks/<task_id>.out`, a lower bound of its\nsize. Absent: the lazily created file does not exist. Present\nwhenever it was created, or may still be (0 when the count was\nnot final and nothing had been written yet).",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -255,6 +266,15 @@
         "event": {
           "const": "interrupted",
           "type": "string"
+        },
+        "maxrss_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "overhead_s": {
           "format": "double",
