@@ -62,7 +62,7 @@ fn reading_is_tolerant_and_deduplicates() {
 }
 
 #[test]
-fn compaction_merges_drops_old_versions_and_retires() {
+fn compaction_merges_drops_old_versions_and_obsolete() {
     let dir = tempfile::tempdir().unwrap();
     let d = dir.path();
     let runs: Vec<RunId> = (0..4)

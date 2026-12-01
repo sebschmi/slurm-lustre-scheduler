@@ -76,7 +76,7 @@ One observation per line, every line enveloped, so files merge by concatenation.
 `rule`, `files` (names in `history/<rule>/`, no `/`), `obsolete` (earlier compacted files the next compaction deletes; disjoint from `files`), `written_at`, `written_by`.
 
 ### `model.json` (`sls-model`)
-`rule`, `fitted_at`, `n_records`, `model_token` (opaque), `model` (an object owned by `sls-predict`, P4).
+`rule`, `fitted_at`, `n_records`, `model_token` (opaque), `model` (an object owned by `sls-predict`, P4). `sls-predict` writes `model` with a `layout` number (1) and refuses other layouts and inconsistent objects (`RuleModel::from_snapshot`); the object holds the kept columns, the level dictionaries, per target `mu`, `sigma2`, `tau2_v`, every block's τ², counts and effects, and the calibration residuals of the newest versions.
 
 ### Claim file (`sls-claim`)
 Created with `O_EXCL` in heartbeat mode: `runs/<dead-id>.recovering.<n>` (`purpose` `recovery`, `target` the dead run's id, never the claimant itself) and the compaction claim in `history/<rule>/` (`purpose` `compaction`, `target` the rule). Fields: `purpose`, `target`, `claimant` (run id), `host`, `boot_id?`, `pid`, `pid_start_ticks`, `at`. A claim is stale when its claimant fails the liveness test, judged from these fields as for a run index header.
