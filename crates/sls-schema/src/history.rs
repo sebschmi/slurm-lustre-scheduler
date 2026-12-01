@@ -7,8 +7,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
-    check_nonempty, check_positive_seconds, check_seconds, check_unique, format_tag, Enveloped,
-    Format, RunId, SlurmJobId, TaskId, Validate, WorkerName, V1,
+    check_nonempty, check_pairs, check_positive_seconds, check_seconds, check_unique, format_tag,
+    Enveloped, Format, RunId, SlurmJobId, TaskId, Validate, WorkerName, V1,
 };
 
 format_tag!(
@@ -126,13 +126,6 @@ impl Enveloped for HistoryRecord {
     const FORMAT: Format = Format::History;
 }
 
-fn check_pairs(name: &str, pairs: &[(String, String)]) -> Result<(), String> {
-    for (key, _) in pairs {
-        check_nonempty(name, key)?;
-    }
-    check_unique(name, pairs.iter().map(|(k, _)| k))
-}
-
 impl Validate for HistoryRecord {
     fn validate(&self) -> Result<(), String> {
         check_seconds("at", self.at)?;
@@ -171,6 +164,9 @@ pub struct HistoryCompacted {
     pub rule: String,
     /// File names in `history/<rule>/` (no directories).
     pub files: Vec<String>,
+    /// Earlier compacted files that the next compaction deletes (a reader
+    /// holding the previous pointer may still read them).
+    pub obsolete: Vec<String>,
     pub written_at: f64,
     pub written_by: RunId,
 }
@@ -182,7 +178,7 @@ impl Enveloped for HistoryCompacted {
 impl Validate for HistoryCompacted {
     fn validate(&self) -> Result<(), String> {
         check_nonempty("rule", &self.rule)?;
-        for file in &self.files {
+        for file in self.files.iter().chain(&self.obsolete) {
             if file.is_empty()
                 || file.contains('/')
                 || file.contains('\0')
@@ -192,7 +188,7 @@ impl Validate for HistoryCompacted {
                 return Err(format!("invalid file name {file:?}"));
             }
         }
-        check_unique("file", &self.files)?;
+        check_unique("file", self.files.iter().chain(&self.obsolete))?;
         check_seconds("written_at", self.written_at)
     }
 }

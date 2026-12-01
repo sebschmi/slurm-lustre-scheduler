@@ -1,0 +1,85 @@
+{
+  "$defs": {
+    "ClaimPurpose": {
+      "description": "What a claim file claims.",
+      "oneOf": [
+        {
+          "const": "recovery",
+          "description": "`runs/<dead-id>.recovering.<n>`: recovery of a dead run; `target` is\nits run id.",
+          "type": "string"
+        },
+        {
+          "const": "compaction",
+          "description": "The heartbeat-mode compaction claim in `history/<rule>/`; `target` is\nthe rule.",
+          "type": "string"
+        }
+      ]
+    },
+    "RunId": {
+      "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A claim file, created with `O_EXCL` in heartbeat mode (plan §1.1,\n§5.3). It is stale when its claimant fails the liveness test, judged\nfrom the fields here as for a run index header.",
+  "properties": {
+    "at": {
+      "format": "double",
+      "type": "number"
+    },
+    "boot_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "claimant": {
+      "$ref": "#/$defs/RunId",
+      "description": "The run that holds the claim."
+    },
+    "format": {
+      "const": "sls-claim",
+      "type": "string"
+    },
+    "host": {
+      "type": "string"
+    },
+    "pid": {
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "pid_start_ticks": {
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "purpose": {
+      "$ref": "#/$defs/ClaimPurpose"
+    },
+    "target": {
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "purpose",
+    "target",
+    "claimant",
+    "host",
+    "pid",
+    "pid_start_ticks",
+    "at"
+  ],
+  "title": "sls-claim: a claim file (recovery or compaction)",
+  "type": "object"
+}

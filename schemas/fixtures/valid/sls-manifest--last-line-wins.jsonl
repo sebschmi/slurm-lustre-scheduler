@@ -1,5 +1,5 @@
-{"format":"sls-manifest","version":1,"worker":"sls-20261201T143005Z-0123456789abcdef-4","run_id":"20261201T143005Z-0123456789abcdef","seq":4,"host":"ukko-07","pid":81234,"started_at":1764599405.25}
+{"format":"sls-manifest","version":1,"worker":"sls-20261201T143005Z-0123456789abcdef-4","run_id":"20261201T143005Z-0123456789abcdef","seq":4,"host":"ukko-07","pid":81234,"started_at":1764599405.25,"plugin_version":"0.1.0"}
 {"event":"started","task_id":"12-1","at":1764599406.25,"pid":9}
-{"event":"interrupted","task_id":"12-1","at":1764602060.25,"wall_s":2654.0,"cpu_s":2600.5,"peak_rss_bytes":1048576,"overhead_s":0.25}
-{"event":"finished","task_id":"12-1","at":1764602061.25,"outcome":"interrupted","signal":15,"wall_s":2655.0,"cpu_s":2601.0,"peak_rss_bytes":1048576,"overhead_s":0.25}
+{"event":"interrupted","task_id":"12-1","at":1764602060.25,"started_at":1764599406.25,"wall_s":2654.0,"cpu_s":2600.5,"peak_rss_bytes":1048576,"overhead_s":0.25,"stderr_bytes":10}
+{"event":"finished","task_id":"12-1","at":1764602061.25,"started_at":1764599406.25,"outcome":"interrupted","signal":15,"wall_s":2655.0,"cpu_s":2601.0,"peak_rss_bytes":1048576,"overhead_s":0.25}
 {"event":"worker_done","at":1764602065.25,"reason":"term_lead"}

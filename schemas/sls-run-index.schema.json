@@ -42,7 +42,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "`sbatch` returned the id, or the existence check found the job.",
+      "description": "`sbatch` returned the id, or the existence check found the job.\n`run_id` is given for a worker of another run (an adopted one).",
       "properties": {
         "at": {
           "format": "double",
@@ -51,6 +51,16 @@
         "event": {
           "const": "submitted",
           "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "seq": {
           "format": "uint32",
@@ -72,7 +82,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "The existence check found no job: its tasks are released.",
+      "description": "The existence check found no job: its tasks are released. `run_id`\nas for `submitted`.",
       "properties": {
         "at": {
           "format": "double",
@@ -81,6 +91,16 @@
         "event": {
           "const": "abandoned",
           "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "seq": {
           "format": "uint32",

@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use crate::batch::Batch;
 use crate::common::{Format, Layout};
 use crate::history::{HistoryCompacted, HistoryRecord, ModelSnapshot};
-use crate::index::{ActiveLine, RunIndexHeader, RunIndexLine, WorkerTasks};
+use crate::index::{ActiveLine, Claim, RunIndexHeader, RunIndexLine, WorkerTasks};
 use crate::manifest::{ManifestHeader, ManifestLine};
 use crate::protocol::{PlanReply, PlanRequest};
 
@@ -40,6 +40,7 @@ pub const fn schema_files(format: Format) -> SchemaFiles {
         Format::History => (None, "sls-history.schema.json"),
         Format::HistoryCompacted => (None, "sls-history-compacted.schema.json"),
         Format::Model => (None, "sls-model.schema.json"),
+        Format::Claim => (None, "sls-claim.schema.json"),
         // The first line is a request/reply too, so there is no separate
         // header schema.
         Format::PlanRequest => (None, "sls-plan-request.schema.json"),
@@ -97,6 +98,7 @@ pub fn all_schemas() -> Vec<(&'static str, serde_json::Value)> {
             Format::History => (None, generate::<HistoryRecord>()),
             Format::HistoryCompacted => (None, generate::<HistoryCompacted>()),
             Format::Model => (None, generate::<ModelSnapshot>()),
+            Format::Claim => (None, generate::<Claim>()),
             Format::PlanRequest => (None, generate::<PlanRequest>()),
             Format::PlanReply => (None, generate::<PlanReply>()),
         };

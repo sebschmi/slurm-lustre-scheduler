@@ -180,6 +180,109 @@
       ],
       "type": "object"
     },
+    "StateChange": {
+      "description": "A change of the co-process's state, reported by `pack` so that the\nplugin can keep its replay mirror (the `calibration` request and the\n`packable_since` of `add`) without re-implementing the holding rules.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Rule 5 drew a calibration sample for a group.",
+          "properties": {
+            "change": {
+              "const": "calibration_sampled",
+              "type": "string"
+            },
+            "factor_group": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "rule": {
+              "type": "string"
+            },
+            "sample": {
+              "items": {
+                "$ref": "#/$defs/TaskId"
+              },
+              "type": "array"
+            },
+            "started_at": {
+              "format": "double",
+              "type": "number"
+            },
+            "version_hash": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "change",
+            "rule",
+            "version_hash",
+            "sample",
+            "started_at"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The group's calibration completed (sample collected or max wait).",
+          "properties": {
+            "at": {
+              "format": "double",
+              "type": "number"
+            },
+            "change": {
+              "const": "calibration_done",
+              "type": "string"
+            },
+            "factor_group": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "rule": {
+              "type": "string"
+            },
+            "version_hash": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "change",
+            "rule",
+            "version_hash",
+            "at"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A held task became packable (`packable_since` set) or stopped being\npackable (absent).",
+          "properties": {
+            "change": {
+              "const": "packable_since",
+              "type": "string"
+            },
+            "packable_since": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "task_id": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "change",
+            "task_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "TaskId": {
       "description": "task id (<snakemake jobid>-<try>, try >= 1)",
       "pattern": "^(0|[1-9][0-9]*)-[1-9][0-9]*$",
@@ -291,6 +394,13 @@
           "const": "pack",
           "type": "string"
         },
+        "state_changes": {
+          "description": "Changes of the co-process's state that the plugin mirrors for a\nreplay (R14): calibration decisions and packable-since times.",
+          "items": {
+            "$ref": "#/$defs/StateChange"
+          },
+          "type": "array"
+        },
         "workers": {
           "items": {
             "$ref": "#/$defs/PackedWorker"
@@ -303,7 +413,8 @@
         "id",
         "workers",
         "changed_predictions",
-        "model_token"
+        "model_token",
+        "state_changes"
       ],
       "type": "object"
     },

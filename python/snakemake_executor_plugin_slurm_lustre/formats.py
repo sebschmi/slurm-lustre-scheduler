@@ -24,6 +24,7 @@ Errors are :class:`FormatError` with a ``kind`` (``json``, ``format``,
 from __future__ import annotations
 
 import dataclasses
+import fcntl
 import json
 import math
 import os
@@ -58,6 +59,7 @@ FORMAT_VERSIONS: dict[str, int] = {
     "sls-history": 1,
     "sls-history-compacted": 1,
     "sls-model": 1,
+    "sls-claim": 1,
     "sls-plan-request": 1,
     "sls-plan-reply": 1,
 }
@@ -69,6 +71,7 @@ FORMAT_LAYOUTS: dict[str, Layout] = {
     "sls-tasks": "document",
     "sls-history-compacted": "document",
     "sls-model": "document",
+    "sls-claim": "document",
     "sls-manifest": "jsonl_with_header",
     "sls-run-index": "jsonl_with_header",
     "sls-plan-request": "jsonl_with_header",
@@ -271,6 +274,20 @@ def _whole_minutes(name: str, value: float) -> None:
         )
 
 
+MIB = 1 << 20
+
+
+def _whole_seconds(name: str, value: float) -> None:
+    _seconds(name, value)
+    if value != int(value):
+        raise ValueError(f"{name} must be a whole number of seconds, got {value}")
+
+
+def _whole_mib(name: str, value: int) -> None:
+    if value % MIB:
+        raise ValueError(f"{name} must be a whole number of MiB, got {value}")
+
+
 def _nonempty(name: str, value: str) -> None:
     if not value:
         raise ValueError(f"{name} must not be empty")
@@ -284,6 +301,8 @@ def _no_nul(name: str, value: str) -> None:
 def _path(name: str, value: str) -> None:
     _nonempty(name, value)
     _no_nul(name, value)
+    if any("\ud800" <= ch <= "\udfff" for ch in value):
+        raise ValueError(f"{name} must not contain lone surrogates")
 
 
 def _absolute_path(name: str, value: str) -> None:
@@ -377,9 +396,16 @@ class WorkerSpec(_Record):
                 f"admission_mem_bytes {self.admission_mem_bytes} exceeds "
                 f"mem_bytes {self.mem_bytes}"
             )
+        _whole_mib("mem_bytes", self.mem_bytes)
+        _whole_mib("admission_mem_bytes", self.admission_mem_bytes)
         _whole_minutes("walltime_s", self.walltime_s)
-        _seconds("grace_s", self.grace_s)
+        _whole_seconds("grace_s", self.grace_s)
         _seconds("term_lead_s", self.term_lead_s)
+        if self.walltime_s <= self.grace_s + self.term_lead_s:
+            raise ValueError(
+                f"walltime_s {self.walltime_s} must exceed grace_s + term_lead_s "
+                f"({self.grace_s + self.term_lead_s})"
+            )
         _nonempty("plugin_version", self.plugin_version)
         _positive_seconds("watchdog_interval_s", self.watchdog_interval_s)
         _positive_seconds("fsync_interval_s", self.fsync_interval_s)
@@ -444,6 +470,7 @@ class Task(_Record):
                 f"threads {self.threads} must be in 1..=admission_cores "
                 f"({worker.admission_cores})"
             )
+        _whole_mib("admission_mem_bytes", self.admission_mem_bytes)
         if self.admission_mem_bytes > self.mem_limit_bytes:
             raise ValueError(
                 f"admission_mem_bytes {self.admission_mem_bytes} exceeds "
@@ -513,6 +540,7 @@ class ManifestHeader(_Record):
     host: str
     pid: U32
     started_at: float
+    plugin_version: str
 
     def validate(self) -> None:
         expected = WorkerName.make(self.run_id, self.seq)
@@ -522,6 +550,13 @@ class ManifestHeader(_Record):
             )
         _nonempty("host", self.host)
         _seconds("started_at", self.started_at)
+        _nonempty("plugin_version", self.plugin_version)
+
+
+def _started_at(started_at: float, at: float) -> None:
+    _seconds("started_at", started_at)
+    if started_at > at:
+        raise ValueError(f"started_at {started_at} is after at {at}")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -542,6 +577,7 @@ class ManifestFinished(_Record):
     TAG = "finished"
     task_id: TaskId
     at: float
+    started_at: float
     outcome: Outcome
     exit_code: I32 | None = None
     signal: I32 | None = None
@@ -549,9 +585,12 @@ class ManifestFinished(_Record):
     cpu_s: float
     peak_rss_bytes: U64
     overhead_s: float
+    stdout_bytes: U64 | None = None
+    stderr_bytes: U64 | None = None
 
     def validate(self) -> None:
         _seconds("at", self.at)
+        _started_at(self.started_at, self.at)
         _seconds("wall_s", self.wall_s)
         _seconds("cpu_s", self.cpu_s)
         _seconds("overhead_s", self.overhead_s)
@@ -581,13 +620,17 @@ class ManifestInterrupted(_Record):
     TAG = "interrupted"
     task_id: TaskId
     at: float
+    started_at: float
     wall_s: float
     cpu_s: float
     peak_rss_bytes: U64
     overhead_s: float
+    stdout_bytes: U64 | None = None
+    stderr_bytes: U64 | None = None
 
     def validate(self) -> None:
         _seconds("at", self.at)
+        _started_at(self.started_at, self.at)
         _seconds("wall_s", self.wall_s)
         _seconds("cpu_s", self.cpu_s)
         _seconds("overhead_s", self.overhead_s)
@@ -713,12 +756,14 @@ class RunIndexSubmitted(_RunIndexEvent):
     TAG = "submitted"
     seq: U32
     slurm_job_id: SlurmJobId
+    run_id: RunId | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
 class RunIndexAbandoned(_RunIndexEvent):
     TAG = "abandoned"
     seq: U32
+    run_id: RunId | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -771,8 +816,16 @@ class TaskPaths(_Record):
     kind: TaskKind
     outputs: list[Output]
     logs: list[str]
-    inputs: list[str]
+    inputs: list[Output]
     shellcmd_sha256: Sha256Hex | None = None
+    version_hash: str
+    version_first_seen: float
+    factor_group: str | None = None
+    wildcards: list[tuple[str, str]]
+    params: list[tuple[str, str]]
+    input_key: str | None = None
+    attempt: U32
+    threads: U32
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -799,8 +852,18 @@ class WorkerTasks(_Record):
                 _nonempty("rule", task.rule)
                 for output in task.outputs:
                     _absolute_path("outputs.path", output.path)
-                for path in [*task.logs, *task.inputs]:
-                    _absolute_path("path", path)
+                for entry in task.inputs:
+                    _absolute_path("inputs.path", entry.path)
+                for path in task.logs:
+                    _absolute_path("logs", path)
+                _nonempty("version_hash", task.version_hash)
+                _seconds("version_first_seen", task.version_first_seen)
+                _pairs("wildcard", task.wildcards)
+                _pairs("param", task.params)
+                if task.attempt == 0:
+                    raise ValueError("attempt must be >= 1")
+                if task.threads == 0:
+                    raise ValueError("threads must be >= 1")
                 if task.kind == "shell" and task.shellcmd_sha256 is None:
                     raise ValueError("a shell task needs shellcmd_sha256")
                 if task.kind == "fallback" and task.shellcmd_sha256 is not None:
@@ -886,15 +949,16 @@ class HistoryCompacted(_Record):
     FORMAT = "sls-history-compacted"
     rule: str
     files: list[str]
+    obsolete: list[str]
     written_at: float
     written_by: RunId
 
     def validate(self) -> None:
         _nonempty("rule", self.rule)
-        for name in self.files:
+        for name in [*self.files, *self.obsolete]:
             if not name or "/" in name or "\0" in name or name in (".", ".."):
                 raise ValueError(f"invalid file name {name!r}")
-        _unique("file", self.files)
+        _unique("file", [*self.files, *self.obsolete])
         _seconds("written_at", self.written_at)
 
 
@@ -912,6 +976,43 @@ class ModelSnapshot(_Record):
     def validate(self) -> None:
         _nonempty("rule", self.rule)
         _seconds("fitted_at", self.fitted_at)
+
+
+# ---------------------------------------------------------------------------
+# Claim files (heartbeat mode).
+
+ClaimPurpose = Literal["recovery", "compaction"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class Claim(_Record):
+    """``runs/<dead-id>.recovering.<n>`` or the heartbeat-mode compaction
+    claim: the claimant and how to judge its liveness."""
+
+    FORMAT = "sls-claim"
+    purpose: ClaimPurpose
+    target: str
+    claimant: RunId
+    host: str
+    boot_id: str | None = None
+    pid: U32
+    pid_start_ticks: U64
+    at: float
+
+    def validate(self) -> None:
+        if self.purpose == "recovery":
+            try:
+                target = RunId(self.target)
+            except ValueError as e:
+                raise ValueError(f"recovery target: {e}") from None
+            if target == self.claimant:
+                raise ValueError("a run cannot recover itself")
+        else:
+            _nonempty("target", self.target)
+        _nonempty("host", self.host)
+        if self.boot_id is not None:
+            _nonempty("boot_id", self.boot_id)
+        _seconds("at", self.at)
 
 
 # ---------------------------------------------------------------------------
@@ -1006,6 +1107,7 @@ class PlanSettings(_Record):
     max_worker_mem_bytes: U64
     max_walltime_s: float
     max_tasks_per_worker: U32
+    fallback_tasks_per_worker: U32
     grace_s: float
     term_lead_s: float
     worker_overhead_base_bytes: U64
@@ -1043,7 +1145,9 @@ class PlanSettings(_Record):
         _whole_minutes("max_walltime_s", self.max_walltime_s)
         if self.max_tasks_per_worker == 0:
             raise ValueError("max_tasks_per_worker must be >= 1")
-        _seconds("grace_s", self.grace_s)
+        if self.fallback_tasks_per_worker == 0:
+            raise ValueError("fallback_tasks_per_worker must be >= 1")
+        _whole_seconds("grace_s", self.grace_s)
         _seconds("term_lead_s", self.term_lead_s)
         _quantile("time_quantile", self.time_quantile)
         _quantile("mem_quantile", self.mem_quantile)
@@ -1147,12 +1251,15 @@ class PackedWorker(_Record):
             )
         if self.admission_mem_bytes > self.mem_bytes:
             raise ValueError("admission_mem_bytes exceeds mem_bytes")
+        _whole_mib("mem_bytes", self.mem_bytes)
+        _whole_mib("admission_mem_bytes", self.admission_mem_bytes)
         _whole_minutes("walltime_s", self.walltime_s)
         if not self.tasks:
             raise ValueError("a worker has at least one task")
         for task in self.tasks:
             _positive_seconds("time_limit_s", task.time_limit_s)
             _seconds("planned_time_s", task.planned_time_s)
+            _whole_mib("admission_mem_bytes", task.admission_mem_bytes)
             if (
                 task.admission_mem_bytes > task.mem_limit_bytes
                 or task.admission_mem_bytes > self.admission_mem_bytes
@@ -1173,6 +1280,109 @@ def _validate_predictions(predictions: Iterable[TaskPrediction]) -> None:
             raise ValueError(f"task {p.task_id}: {e}") from None
 
 
+# State changes reported by pack.
+
+
+@dataclass(frozen=True, kw_only=True)
+class CalibrationSampled(_Record):
+    TAG_FIELD = "change"
+    TAG = "calibration_sampled"
+    rule: str
+    version_hash: str
+    factor_group: str | None = None
+    sample: list[TaskId]
+    started_at: float
+
+    def validate(self) -> None:
+        _nonempty("rule", self.rule)
+        _nonempty("version_hash", self.version_hash)
+        _unique("sample task_id", self.sample)
+        _seconds("started_at", self.started_at)
+
+
+@dataclass(frozen=True, kw_only=True)
+class CalibrationDone(_Record):
+    TAG_FIELD = "change"
+    TAG = "calibration_done"
+    rule: str
+    version_hash: str
+    factor_group: str | None = None
+    at: float
+
+    def validate(self) -> None:
+        _nonempty("rule", self.rule)
+        _nonempty("version_hash", self.version_hash)
+        _seconds("at", self.at)
+
+
+@dataclass(frozen=True, kw_only=True)
+class PackableSince(_Record):
+    TAG_FIELD = "change"
+    TAG = "packable_since"
+    task_id: TaskId
+    packable_since: float | None = None
+
+    def validate(self) -> None:
+        _opt_seconds("packable_since", self.packable_since)
+
+
+StateChange = Union[CalibrationSampled, CalibrationDone, PackableSince]  # noqa: UP007
+
+CalibrationKey = tuple[str, str, str | None]
+
+
+@dataclass
+class ReplayMirror:
+    """The plugin's mirror of the co-process state that ``pack`` reports
+    (R14): calibration groups and packable-since times. After a co-process
+    restart, :meth:`calibration_request` rebuilds the ``calibration`` replay
+    request and :attr:`packable_since` gives the ``packable_since`` of each
+    re-added task."""
+
+    groups: dict[CalibrationKey, CalibrationGroup] = field(default_factory=dict)
+    packable_since: dict[TaskId, float] = field(default_factory=dict)
+
+    def apply(self, changes: Iterable[StateChange]) -> None:
+        for change in changes:
+            if isinstance(change, CalibrationSampled):
+                key = (change.rule, change.version_hash, change.factor_group)
+                self.groups[key] = CalibrationGroup(
+                    rule=change.rule,
+                    version_hash=change.version_hash,
+                    factor_group=change.factor_group,
+                    state="sampling",
+                    sample=list(change.sample),
+                    started_at=change.started_at,
+                )
+            elif isinstance(change, CalibrationDone):
+                key = (change.rule, change.version_hash, change.factor_group)
+                group = self.groups.get(key)
+                self.groups[key] = (
+                    dataclasses.replace(group, state="done")
+                    if group is not None
+                    else CalibrationGroup(
+                        rule=change.rule,
+                        version_hash=change.version_hash,
+                        factor_group=change.factor_group,
+                        state="done",
+                        sample=[],
+                        started_at=change.at,
+                    )
+                )
+            elif change.packable_since is None:
+                self.packable_since.pop(change.task_id, None)
+            else:
+                self.packable_since[change.task_id] = change.packable_since
+
+    def forget(self, task_ids: Iterable[TaskId]) -> None:
+        """Tasks that left the held set (submitted or removed)."""
+        for task_id in task_ids:
+            self.packable_since.pop(task_id, None)
+
+    def calibration_request(self, request_id: int) -> CalibrationRequest:
+        return CalibrationRequest(id=request_id, groups=list(self.groups.values()))
+
+
 # Requests (plugin → plan --serve).
 
 
@@ -1187,10 +1397,13 @@ class HelloRequest(_Request):
     TAG = "hello"
     FORMAT = "sls-plan-request"
     plugin_version: str
+    state_dir: str
+    run_id: RunId
     settings: PlanSettings
 
     def validate(self) -> None:
         _nonempty("plugin_version", self.plugin_version)
+        _absolute_path("state_dir", self.state_dir)
         self.settings.validate()
 
 
@@ -1348,8 +1561,11 @@ class PackReply(_Reply):
     workers: list[PackedWorker]
     changed_predictions: list[TaskPrediction]
     model_token: str
+    state_changes: list[StateChange]
 
     def validate(self) -> None:
+        for change in self.state_changes:
+            change.validate()
         for worker in self.workers:
             worker.validate()
         _unique("task_id", (t.task_id for w in self.workers for t in w.tasks))
@@ -1432,15 +1648,64 @@ def _parse_float(text: str) -> float:
     return value
 
 
+_I64_MIN = -(2**63)
+
+#: serde_json refuses JSON nested this deep (arrays and objects).
+MAX_DEPTH = 128
+
+
+def _parse_int(text: str) -> int | float:
+    """Integers as serde_json's ``Value`` reads them: ``-0`` is the float
+    -0.0, and integers outside i64/u64 become floats (an error if they
+    exceed the f64 range)."""
+    if text == "-0":
+        return -0.0
+    value = int(text)
+    if _I64_MIN <= value <= U64_MAX:
+        return value
+    result = float(value)  # OverflowError: not JSON
+    return result
+
+
+def _has_surrogate(text: str) -> bool:
+    return any("\ud800" <= ch <= "\udfff" for ch in text)
+
+
+def _check_parsed(value: Any) -> None:
+    """Rejects what serde_json does not parse: lone surrogates (json.loads
+    keeps them) and nesting of MAX_DEPTH or more."""
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, str):
+            if _has_surrogate(item):
+                raise ValueError("lone surrogate in a string")
+        elif isinstance(item, dict | list):
+            if depth >= MAX_DEPTH:
+                raise ValueError(f"recursion limit exceeded (depth {MAX_DEPTH})")
+            if isinstance(item, dict):
+                for key, child in item.items():
+                    if _has_surrogate(key):
+                        raise ValueError("lone surrogate in a key")
+                    stack.append((child, depth + 1))
+            else:
+                stack.extend((child, depth + 1) for child in item)
+
+
 def _loads(text: str) -> Any:
-    """json.loads with serde_json's rules: no NaN/Infinity, no overflowing
-    floats; duplicate keys are remembered (an error for records)."""
-    return json.loads(
+    """json.loads with serde_json's rules: no NaN/Infinity, no numbers out
+    of the f64 range, ``-0`` and big integers as floats, no lone
+    surrogates, nesting below 128; duplicate keys are remembered (an error
+    for records and string maps)."""
+    value = json.loads(
         text,
         object_pairs_hook=_object_pairs,
         parse_constant=_reject_constant,
         parse_float=_parse_float,
+        parse_int=_parse_int,
     )
+    _check_parsed(value)
+    return value
 
 
 class _NotJson(Exception):
@@ -1450,8 +1715,18 @@ class _NotJson(Exception):
 def _loads_or_not_json(text: str) -> Any:
     try:
         return _loads(text)
-    except (ValueError, RecursionError) as e:
+    except (ValueError, RecursionError, OverflowError) as e:
         raise _NotJson(str(e)) from None
+
+
+def is_json(text: str) -> bool:
+    """Whether ``text`` is JSON by serde_json's rules (else a JSONL reader
+    treats the line as torn)."""
+    try:
+        _loads_or_not_json(text)
+    except _NotJson:
+        return False
+    return True
 
 
 def _is_int(value: object) -> bool:
@@ -1478,7 +1753,7 @@ def _is_union(hint: Any) -> bool:
     return get_origin(hint) in (Union, types.UnionType)
 
 
-def _decode(hint: Any, value: Any, where: str) -> Any:  # noqa: PLR0911, PLR0912
+def _decode(hint: Any, value: Any, where: str) -> Any:  # noqa: PLR0911, PLR0912, PLR0915
     origin = get_origin(hint)
     if hint is Any:
         return value
@@ -1541,6 +1816,11 @@ def _decode(hint: Any, value: Any, where: str) -> Any:  # noqa: PLR0911, PLR0912
         if not isinstance(value, dict):
             raise FormatError("schema", f"{where}: expected an object, got {value!r}")
         _, item = get_args(hint)
+        duplicates = getattr(value, "duplicates", [])
+        if duplicates and item is not Any:
+            # String maps refuse duplicate keys, as Rust's env_set does; the
+            # opaque model keeps the last one, as serde_json's Map does.
+            raise FormatError("schema", f"{where}: duplicate key `{duplicates[0]}`")
         return {k: _decode(item, v, f"{where}.{k}") for k, v in value.items()}
     if _is_union(hint):
         args = get_args(hint)
@@ -1639,6 +1919,8 @@ def _encode(value: Any) -> Any:
 def _encode_hinted(hint: Any, value: Any) -> Any:
     # f64 fields are always written as floats (3.0, not 3).
     if hint is float or (_is_union(hint) and float in get_args(hint)):
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            raise FormatError("schema", f"expected a number, got {value!r}")
         return float(value)
     if isinstance(value, _CheckedStr):
         return str(value)
@@ -1695,12 +1977,37 @@ def _dump(value: Any, out: list[str]) -> None:  # noqa: PLR0912
         raise TypeError(f"cannot encode {value!r}")
 
 
+def _dumps(value: _Record) -> str:
+    out: list[str] = []
+    try:
+        _dump(_encode(value), out)
+    except (TypeError, ValueError) as e:
+        if isinstance(e, FormatError):
+            raise
+        raise FormatError("schema", str(e)) from None
+    return "".join(out)
+
+
 def to_canonical(value: _Record) -> str:
     """The canonical JSON text (no trailing newline), byte-identical to
-    Rust's ``to_canonical``."""
-    out: list[str] = []
-    _dump(_encode(value), out)
-    return "".join(out)
+    Rust's ``to_canonical``.
+
+    The value is checked first, so writers never write what readers refuse:
+    the text must parse back (types, integer ranges, enum values,
+    identifier syntax, no lone surrogates: ``schema``), pass the semantic
+    rules (``semantic``) and re-serialize to the same text (e.g. integers
+    beyond u64 in the model would not)."""
+    if not isinstance(value, _Record):
+        raise FormatError("schema", f"not a format record: {value!r}")
+    text = _dumps(value)
+    try:
+        parsed = _loads_or_not_json(text)
+    except _NotJson as e:
+        raise FormatError("schema", f"not writable as JSON: {e}") from None
+    record = _validated(_decode(type(value), parsed, "$"))
+    if _dumps(record) != text:
+        raise FormatError("schema", "the value does not read back identically")
+    return text
 
 
 def to_line(value: _Record) -> bytes:
@@ -1780,43 +2087,71 @@ def _raw_lines(data: bytes) -> Iterator[tuple[int, str | None]]:
 
 @dataclass
 class JsonlRead:
-    """The result of reading a JSONL file."""
+    """The result of reading a JSONL file (tolerant; see the Rust module
+    ``jsonl``: torn lines are skipped, invalid lines are recorded in
+    ``errors`` and skipped, a torn header leaves ``header`` None)."""
 
     header: Any = None
     lines: list[Any] = field(default_factory=list)
     #: The 1-based numbers of the torn lines that were skipped.
     torn: list[int] = field(default_factory=list)
+    #: Lines that are JSON but invalid (each with its line), and a torn
+    #: header followed by more lines.
+    errors: list[FormatError] = field(default_factory=list)
+
+    def strict(self) -> JsonlRead:
+        """Raises the first error, if any (strict reading)."""
+        if self.errors:
+            raise self.errors[0]
+        return self
 
 
 def read_with_header(header_hint: Any, line_hint: Any, data: bytes) -> JsonlRead:
     """Reads a JSONL file whose first line is a header (with the envelope)
-    and whose other lines are event lines. Lines that are not JSON are torn
-    and skipped; anything else that does not match is an error."""
+    and whose other lines are event lines. Raises only if the header is
+    JSON but invalid; invalid event lines go to ``errors``."""
     fmt = _envelope_format(header_hint)
     result = JsonlRead()
-    seen_header = False
-    for number, text in _raw_lines(data):
+    header_line: int | None = None
+    header_torn = False
+    for number, raw in _raw_lines(data):
+        value: Any = None
+        text = raw
+        if text is not None:
+            try:
+                value = _loads_or_not_json(text)
+            except _NotJson:
+                text = None
         if text is None:
             result.torn.append(number)
+            if header_line is None:
+                header_line, header_torn = number, True
             continue
-        try:
-            value = _loads_or_not_json(text)
-        except _NotJson:
-            result.torn.append(number)
-            continue
-        try:
-            if not seen_header:
+        if header_line is None:
+            header_line = number
+            try:
                 result.header = _parse_enveloped_value(header_hint, value, fmt)
-                seen_header = True
-            else:
-                result.lines.append(_validated(_decode(line_hint, value, "$")))
+            except FormatError as e:
+                raise e.at_line(number) from None
+            continue
+        if header_torn and not result.errors:
+            result.errors.append(
+                FormatError(
+                    "format",
+                    "the header line is torn: the file has no valid header",
+                    header_line,
+                )
+            )
+        try:
+            result.lines.append(_validated(_decode(line_hint, value, "$")))
         except FormatError as e:
-            raise e.at_line(number) from None
+            result.errors.append(e.at_line(number))
     return result
 
 
 def read_self_describing(cls: type[R], data: bytes) -> JsonlRead:
-    """Reads a JSONL file whose every line carries the envelope."""
+    """Reads a JSONL file whose every line carries the envelope (tolerant;
+    lines with an unknown version are errors of kind ``version``)."""
     fmt = _envelope_format(cls)
     result = JsonlRead()
     for number, text in _raw_lines(data):
@@ -1831,15 +2166,21 @@ def read_self_describing(cls: type[R], data: bytes) -> JsonlRead:
         try:
             result.lines.append(_parse_enveloped_value(cls, value, fmt))
         except FormatError as e:
-            raise e.at_line(number) from None
+            result.errors.append(e.at_line(number))
     return result
 
 
 def append_line(fd: int, value: _Record) -> None:
-    """Appends one line to the file ``fd`` (opened ``O_RDWR|O_APPEND``) with
-    a single ``write()``: a newline first if the file does not end with one
-    (a torn last line), then the canonical JSON and a newline. A short write
-    raises OSError. Does not fsync."""
+    """Appends one validated line to the file ``fd`` with a single
+    ``write()``: a newline first if the file does not end with one (a torn
+    last line), then the canonical JSON and a newline. A short write raises
+    OSError; an invalid value raises FormatError and writes nothing.
+
+    Preconditions (checked with ``F_GETFL``): ``fd`` is open ``O_RDWR`` and
+    ``O_APPEND``. Does **not** fsync; the caller decides when."""
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    if not flags & os.O_APPEND or flags & os.O_ACCMODE != os.O_RDWR:
+        raise ValueError("append_line needs a file opened with O_RDWR | O_APPEND")
     data = to_line(value)
     size = os.fstat(fd).st_size
     if size > 0 and os.pread(fd, 1, size - 1) != b"\n":
@@ -1865,6 +2206,7 @@ _SINGLE: dict[str, type[_Record]] = {
     "sls-tasks": WorkerTasks,
     "sls-history-compacted": HistoryCompacted,
     "sls-model": ModelSnapshot,
+    "sls-claim": Claim,
     "sls-active": ActiveLine,
     "sls-history": HistoryRecord,
 }
@@ -1891,7 +2233,11 @@ def _detect(data: bytes) -> str:
     try:
         value = _loads_or_not_json(first.decode("utf-8"))
     except (_NotJson, UnicodeDecodeError):
-        raise FormatError("json", f"cannot detect the format: {whole_error}") from None
+        raise FormatError(
+            "json",
+            "cannot detect the format (the first line is not JSON; a torn "
+            f"header?): {whole_error}",
+        ) from None
     try:
         fmt = detect_format(value)
     except FormatError as e:
@@ -1909,10 +2255,10 @@ def check_bytes(data: bytes) -> CheckResult:
         record = parse_document(_SINGLE[fmt], data.decode("utf-8"))
         return CheckResult(fmt, JsonlRead(header=record), [to_canonical(record)])
     if layout == "jsonl_self_describing":
-        read = read_self_describing(_SINGLE[fmt], data)
+        read = read_self_describing(_SINGLE[fmt], data).strict()
         return CheckResult(fmt, read, [to_canonical(r) for r in read.lines])
     header_hint, line_hint = _HEADED[fmt]
-    read = read_with_header(header_hint, line_hint, data)
+    read = read_with_header(header_hint, line_hint, data).strict()
     if read.header is not None and read.header.TAG not in (None, "hello"):
         raise FormatError("schema", "the first line is not hello", 1)
     records = ([read.header] if read.header is not None else []) + read.lines
