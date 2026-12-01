@@ -23,7 +23,7 @@ can use fake classes.
 
 import importlib
 import inspect
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from snakemake_interface_common.exceptions import WorkflowError
@@ -53,9 +53,28 @@ JOB_ATTRIBUTES: tuple[str, ...] = (
     "rule",
 )
 
-# Attributes of the IO file objects in Job.output / Job.log (the flags dict
-# carries directory/update/protected/pipe/service/touch/storage).
-IOFILE_ATTRIBUTES: tuple[str, ...] = ("flags",)
+# Attributes of the IO file objects in Job.output / Job.log.
+IOFILE_ATTRIBUTES: tuple[str, ...] = ("flags", "is_storage", "storage_object")
+
+# The flag names the plugin reads from IOFile.flags (plan §3.2, §4.3), with the
+# Snakefile function that sets each: (module, function) -> flag name. The
+# storage flag ("storage_object") is checked through IOFile.is_storage.
+IOFILE_FLAG_FUNCTIONS: tuple[tuple[str, str, str], ...] = (
+    ("snakemake.io", "directory", "directory"),
+    ("snakemake.io", "pipe", "pipe"),
+    ("snakemake.io", "service", "service"),
+    ("snakemake.io", "protected", "protected"),
+    ("snakemake.ioflags", "update", "update"),
+)
+
+# Attributes of snakemake.deployment.conda.Env (plan §3.2: precomputed
+# activation, and the fallback for named or external envs).
+CONDA_ENV_ATTRIBUTES: tuple[str, ...] = ("address", "is_externally_managed")
+
+# Attributes of workflow.deployment_settings.
+DEPLOYMENT_SETTINGS_ATTRIBUTES: tuple[str, ...] = (
+    "conda_not_block_search_path_envvars",
+)
 
 # Instance attributes of snakemake.rules.Rule.
 RULE_ATTRIBUTES: tuple[str, ...] = ("shellcmd",)
@@ -102,6 +121,40 @@ def check_iofile_class(iofile_cls: type) -> list[str]:
     return missing_attributes(iofile_cls, IOFILE_ATTRIBUTES, "IOFile")
 
 
+def check_conda_env_class(env_cls: type) -> list[str]:
+    return missing_attributes(env_cls, CONDA_ENV_ATTRIBUTES, "conda.Env")
+
+
+def check_iofile_flags(
+    flag_functions: Iterable[tuple[str, Callable[[str], Any], str]],
+) -> list[str]:
+    """Apply each flag function to a dummy path and check the flag it sets."""
+    missing = []
+    for label, function, flag in flag_functions:
+        try:
+            flags = function("sls-selftest").flags
+        except Exception:
+            missing.append(f"{label}()")
+            continue
+        if flag not in flags:
+            missing.append(f"{label}() flag {flag!r}")
+    return missing
+
+
+def _default_flag_functions(
+    missing: list[str],
+) -> list[tuple[str, Callable[[str], Any], str]]:
+    functions = []
+    for module, name, flag in IOFILE_FLAG_FUNCTIONS:
+        try:
+            function = getattr(importlib.import_module(module), name)
+        except (ImportError, AttributeError):
+            missing.append(f"{module}.{name}")
+            continue
+        functions.append((f"{module}.{name}", function, flag))
+    return functions
+
+
 def check_shell_class(shell_cls: type) -> list[str]:
     return missing_attributes(shell_cls, SHELL_ATTRIBUTES, "shell")
 
@@ -117,7 +170,19 @@ def check_rules(rules: Iterable[Any]) -> list[str]:
 
 
 def check_workflow(workflow: Any) -> list[str]:
-    return missing_attributes(workflow, WORKFLOW_ATTRIBUTES, "workflow")
+    missing = missing_attributes(workflow, WORKFLOW_ATTRIBUTES, "workflow")
+    deployment = getattr(workflow, "deployment_settings", _MISSING)
+    if deployment is _MISSING:
+        missing.append("workflow.deployment_settings")
+    else:
+        missing.extend(
+            missing_attributes(
+                deployment,
+                DEPLOYMENT_SETTINGS_ATTRIBUTES,
+                "workflow.deployment_settings",
+            )
+        )
+    return missing
 
 
 def check_scheduler(scheduler: Any) -> list[str]:
@@ -138,15 +203,19 @@ def _import_class(module: str, name: str, missing: list[str]) -> type | None:
 
 def run_selftest(
     workflow: Any,
+    *,
     job_cls: type | None = None,
     iofile_cls: type | None = None,
     shell_cls: type | None = None,
+    env_cls: type | None = None,
+    flag_functions: Iterable[tuple[str, Callable[[str], Any], str]] | None = None,
 ) -> None:
     """Check the classes, rules and workflow (first stage).
 
-    ``job_cls``, ``iofile_cls`` and ``shell_cls`` default to Snakemake's own
-    classes. Raises WorkflowError listing everything that is missing. If the
-    scheduler already exists, it is checked as well.
+    ``job_cls``, ``iofile_cls``, ``shell_cls``, ``env_cls`` and
+    ``flag_functions`` default to Snakemake's own. Raises WorkflowError
+    listing everything that is missing. If the scheduler already exists, it is
+    checked as well.
     """
     missing: list[str] = []
     if job_cls is None:
@@ -155,12 +224,19 @@ def run_selftest(
         iofile_cls = _import_class("snakemake.io", "_IOFile", missing)
     if shell_cls is None:
         shell_cls = _import_class("snakemake.shell", "shell", missing)
+    if env_cls is None:
+        env_cls = _import_class("snakemake.deployment.conda", "Env", missing)
+    if flag_functions is None:
+        flag_functions = _default_flag_functions(missing)
     if job_cls is not None:
         missing.extend(check_job_class(job_cls))
     if iofile_cls is not None:
         missing.extend(check_iofile_class(iofile_cls))
     if shell_cls is not None:
         missing.extend(check_shell_class(shell_cls))
+    if env_cls is not None:
+        missing.extend(check_conda_env_class(env_cls))
+    missing.extend(check_iofile_flags(flag_functions))
     missing.extend(check_workflow(workflow))
     if inspect.getattr_static(workflow, "rules", _MISSING) is _MISSING:
         missing.append("workflow.rules")

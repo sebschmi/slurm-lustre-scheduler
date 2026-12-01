@@ -1,14 +1,22 @@
-"""Tests of the start-up self-test of Snakemake internals."""
+"""Tests of the self-test of Snakemake internals."""
 
+import inspect
+from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
 from snakemake_interface_common.exceptions import WorkflowError
 
 from snakemake_executor_plugin_slurm_lustre.selftest import (
+    CONDA_ENV_ATTRIBUTES,
+    IOFILE_ATTRIBUTES,
+    IOFILE_FLAG_FUNCTIONS,
     JOB_ATTRIBUTES,
     SCHEDULER_ATTRIBUTES,
     SHELL_ATTRIBUTES,
+    check_conda_env_class,
+    check_iofile_flags,
     check_job_class,
     check_scheduler,
     check_shell_class,
@@ -21,18 +29,31 @@ def _prop(self: Any) -> None:
     raise AssertionError("the self-test must not evaluate properties")
 
 
+def make_class(
+    name: str, attributes: tuple[str, ...], missing: tuple[str, ...] = ()
+) -> type:
+    return type(
+        name, (), {attr: property(_prop) for attr in attributes if attr not in missing}
+    )
+
+
 def make_job_class(missing: tuple[str, ...] = ()) -> type:
-    attrs = {name: property(_prop) for name in JOB_ATTRIBUTES if name not in missing}
-    return type("FakeJob", (), attrs)
+    return make_class("FakeJob", JOB_ATTRIBUTES, missing)
 
 
-class FakeIOFile:
-    @property
-    def flags(self) -> dict[str, Any]:
-        raise AssertionError("not evaluated")
-
-
+FakeIOFile = make_class("FakeIOFile", IOFILE_ATTRIBUTES)
+FakeEnv = make_class("FakeEnv", CONDA_ENV_ATTRIBUTES)
 FakeShell = type("FakeShell", (), dict.fromkeys(SHELL_ATTRIBUTES))
+
+
+def flag_function(flag: str) -> Callable[[str], Any]:
+    return lambda path: SimpleNamespace(flags={flag: True})
+
+
+FAKE_FLAG_FUNCTIONS = [
+    (f"{module}.{name}", flag_function(flag), flag)
+    for module, name, flag in IOFILE_FLAG_FUNCTIONS
+]
 
 
 class FakeRule:
@@ -49,9 +70,17 @@ class FakeScheduler:
 
 
 class FakeWorkflow:
-    def __init__(self, rules: list[Any], scheduler: Any = None) -> None:
+    def __init__(
+        self,
+        rules: list[Any],
+        scheduler: Any = None,
+        deployment_settings: Any = None,
+    ) -> None:
         self._rules = rules
         self._scheduler = scheduler
+        self.deployment_settings = deployment_settings or SimpleNamespace(
+            conda_not_block_search_path_envvars=False
+        )
 
     @property
     def rules(self) -> list[Any]:
@@ -62,22 +91,27 @@ class FakeWorkflow:
         return self._scheduler
 
 
+def fake_selftest(workflow: Any, **overrides: Any) -> None:
+    kwargs: dict[str, Any] = {
+        "job_cls": make_job_class(),
+        "iofile_cls": FakeIOFile,
+        "shell_cls": FakeShell,
+        "env_cls": FakeEnv,
+        "flag_functions": FAKE_FLAG_FUNCTIONS,
+    }
+    kwargs.update(overrides)
+    run_selftest(workflow, **kwargs)
+
+
 def test_fake_objects_pass() -> None:
-    run_selftest(
-        FakeWorkflow([FakeRule(), FakeRule()], FakeScheduler()),
-        job_cls=make_job_class(),
-        iofile_cls=FakeIOFile,
-        shell_cls=FakeShell,
-    )
+    fake_selftest(FakeWorkflow([FakeRule(), FakeRule()], FakeScheduler()))
 
 
 def test_missing_job_attributes_are_all_reported() -> None:
     with pytest.raises(WorkflowError) as excinfo:
-        run_selftest(
+        fake_selftest(
             FakeWorkflow([FakeRule()]),
             job_cls=make_job_class(missing=("shellcmd", "is_cwl")),
-            iofile_cls=FakeIOFile,
-            shell_cls=FakeShell,
         )
     message = str(excinfo.value)
     assert "Job.shellcmd" in message
@@ -85,14 +119,54 @@ def test_missing_job_attributes_are_all_reported() -> None:
     assert "snakemake>=9.27,<10" in message
 
 
-def test_missing_iofile_flags() -> None:
-    with pytest.raises(WorkflowError, match=r"IOFile\.flags"):
-        run_selftest(
+@pytest.mark.parametrize("attribute", IOFILE_ATTRIBUTES)
+def test_missing_iofile_attributes(attribute: str) -> None:
+    with pytest.raises(WorkflowError, match=rf"IOFile\.{attribute}"):
+        fake_selftest(
             FakeWorkflow([]),
-            job_cls=make_job_class(),
-            iofile_cls=type("F", (), {}),
-            shell_cls=FakeShell,
+            iofile_cls=make_class("OldIOFile", IOFILE_ATTRIBUTES, (attribute,)),
         )
+
+
+def test_iofile_flag_names() -> None:
+    assert {flag for _, _, flag in IOFILE_FLAG_FUNCTIONS} == {
+        "directory",
+        "pipe",
+        "service",
+        "protected",
+        "update",
+    }
+    assert check_iofile_flags(FAKE_FLAG_FUNCTIONS) == []
+    renamed = [("snakemake.io.pipe", flag_function("piped"), "pipe")]
+    assert check_iofile_flags(renamed) == ["snakemake.io.pipe() flag 'pipe'"]
+
+    def broken(path: str) -> Any:
+        raise TypeError("changed signature")
+
+    assert check_iofile_flags([("snakemake.io.service", broken, "service")]) == [
+        "snakemake.io.service()"
+    ]
+    with pytest.raises(WorkflowError, match="flag 'pipe'"):
+        fake_selftest(FakeWorkflow([]), flag_functions=renamed)
+
+
+def test_missing_conda_env_attributes() -> None:
+    assert check_conda_env_class(FakeEnv) == []
+    with pytest.raises(WorkflowError, match=r"conda\.Env\.is_externally_managed"):
+        fake_selftest(
+            FakeWorkflow([]),
+            env_cls=make_class(
+                "OldEnv", CONDA_ENV_ATTRIBUTES, ("is_externally_managed",)
+            ),
+        )
+
+
+def test_missing_deployment_setting() -> None:
+    with pytest.raises(
+        WorkflowError,
+        match=r"workflow\.deployment_settings\.conda_not_block_search_path_envvars",
+    ):
+        fake_selftest(FakeWorkflow([], deployment_settings=SimpleNamespace()))
 
 
 def test_missing_rule_attribute() -> None:
@@ -100,25 +174,16 @@ def test_missing_rule_attribute() -> None:
         pass
 
     with pytest.raises(WorkflowError, match=r"Rule\.shellcmd"):
-        run_selftest(
-            FakeWorkflow([FakeRule(), OldRule()]),
-            job_cls=make_job_class(),
-            iofile_cls=FakeIOFile,
-            shell_cls=FakeShell,
-        )
+        fake_selftest(FakeWorkflow([FakeRule(), OldRule()]))
 
 
 def test_missing_workflow_scheduler() -> None:
     class OldWorkflow:
         rules: ClassVar[list[Any]] = []
+        deployment_settings = SimpleNamespace(conda_not_block_search_path_envvars=False)
 
     with pytest.raises(WorkflowError, match=r"workflow\.scheduler"):
-        run_selftest(
-            OldWorkflow(),
-            job_cls=make_job_class(),
-            iofile_cls=FakeIOFile,
-            shell_cls=FakeShell,
-        )
+        fake_selftest(OldWorkflow())
 
 
 def test_scheduler_attributes() -> None:
@@ -133,41 +198,10 @@ def test_scheduler_attributes() -> None:
         "_executor_error",
     }
     with pytest.raises(WorkflowError, match=r"workflow\.scheduler\._errors"):
-        run_selftest(
-            FakeWorkflow([], scheduler=object()),
-            job_cls=make_job_class(),
-            iofile_cls=FakeIOFile,
-            shell_cls=FakeShell,
-        )
+        fake_selftest(FakeWorkflow([], scheduler=object()))
 
 
-def test_real_snakemake_classes_pass() -> None:
-    pytest.importorskip("snakemake")
-    from snakemake.io import _IOFile
-    from snakemake.jobs import Job
-
-    assert check_job_class(Job) == []
-    run_selftest(FakeWorkflow([FakeRule()]), job_cls=Job, iofile_cls=_IOFile)
-    # The defaults are Snakemake's own classes.
-    run_selftest(FakeWorkflow([FakeRule()]))
-
-
-def test_real_snakemake_rule_and_scheduler_attributes() -> None:
-    pytest.importorskip("snakemake")
-    import inspect
-
-    from snakemake.rules import Rule
-    from snakemake.scheduling.job_scheduler import JobScheduler
-
-    # Instance attributes are set in __init__; check the source as a cheap
-    # proxy (the end-to-end smoke test checks a real workflow).
-    assert "self.shellcmd" in inspect.getsource(Rule.__init__)
-    init = inspect.getsource(JobScheduler.__init__)
-    for name in SCHEDULER_ATTRIBUTES:
-        assert f"self.{name} =" in init, name
-
-
-def test_job_attributes_include_the_v4_additions() -> None:
+def test_job_attributes_include_the_plan_additions() -> None:
     for name in ("is_group", "container_img", "env_modules", "format_wildcards"):
         assert name in JOB_ATTRIBUTES
 
@@ -175,11 +209,8 @@ def test_job_attributes_include_the_v4_additions() -> None:
 def test_missing_shell_attributes() -> None:
     assert check_shell_class(FakeShell) == []
     with pytest.raises(WorkflowError, match=r"shell\._process_suffix"):
-        run_selftest(
-            FakeWorkflow([]),
-            job_cls=make_job_class(),
-            iofile_cls=FakeIOFile,
-            shell_cls=type("OldShell", (), {"_process_prefix": None}),
+        fake_selftest(
+            FakeWorkflow([]), shell_cls=type("OldShell", (), {"_process_prefix": None})
         )
 
 
@@ -193,8 +224,33 @@ def test_scheduler_selftest_waits_for_the_scheduler() -> None:
         run_scheduler_selftest(workflow)
 
 
-def test_real_snakemake_shell_class_passes() -> None:
+def test_real_snakemake_classes_pass() -> None:
     pytest.importorskip("snakemake")
+    from snakemake.deployment.conda import Env
+    from snakemake.io import _IOFile
+    from snakemake.jobs import Job
+    from snakemake.settings.types import DeploymentSettings
     from snakemake.shell import shell
 
+    assert check_job_class(Job) == []
     assert check_shell_class(shell) == []
+    assert check_conda_env_class(Env) == []
+    workflow = FakeWorkflow([FakeRule()], deployment_settings=DeploymentSettings())
+    run_selftest(
+        workflow, job_cls=Job, iofile_cls=_IOFile, shell_cls=shell, env_cls=Env
+    )
+    # The defaults are Snakemake's own classes and flag functions.
+    run_selftest(workflow)
+
+
+def test_real_snakemake_rule_and_scheduler_attributes() -> None:
+    pytest.importorskip("snakemake")
+    from snakemake.rules import Rule
+    from snakemake.scheduling.job_scheduler import JobScheduler
+
+    # Instance attributes are set in __init__; check the source as a cheap
+    # proxy (the smoke tests check a real workflow and scheduler).
+    assert "self.shellcmd" in inspect.getsource(Rule.__init__)
+    init = inspect.getsource(JobScheduler.__init__)
+    for name in SCHEDULER_ATTRIBUTES:
+        assert f"self.{name} =" in init, name
