@@ -21,6 +21,13 @@
       "const": "sls-history-compacted",
       "type": "string"
     },
+    "obsolete": {
+      "description": "Earlier compacted files that the next compaction deletes (a reader\nholding the previous pointer may still read them).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
     "rule": {
       "type": "string"
     },
@@ -41,6 +48,7 @@
     "version",
     "rule",
     "files",
+    "obsolete",
     "written_at",
     "written_by"
   ],

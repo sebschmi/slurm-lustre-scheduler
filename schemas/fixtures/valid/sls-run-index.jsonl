@@ -5,6 +5,8 @@
 {"event":"submitted","at":1764599436.25,"seq":3,"slurm_job_id":"4711"}
 {"event":"submitting","at":1764599465.25,"seq":4}
 {"event":"abandoned","at":1764600365.25,"seq":4}
+{"event":"submitted","at":1764600366.25,"seq":6,"slurm_job_id":"4701","run_id":"20261130T080000Z-fedcba9876543210"}
+{"event":"abandoned","at":1764600367.25,"seq":7,"run_id":"20261130T080000Z-fedcba9876543210"}
 {"event":"alive","at":1764599705.25}
 {"event":"collected","at":1764601905.25,"seq":3}
 {"event":"collected","at":1764602005.25,"seq":5,"run_id":"20261130T080000Z-fedcba9876543210"}

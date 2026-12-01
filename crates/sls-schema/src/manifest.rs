@@ -35,6 +35,8 @@ pub struct ManifestHeader {
     pub pid: u32,
     /// When the worker started (Unix seconds).
     pub started_at: f64,
+    /// The version of the binary that runs the worker.
+    pub plugin_version: String,
 }
 
 /// How a task ended (plan §3.3 step 7).
@@ -104,6 +106,8 @@ pub enum ManifestLine {
     Finished {
         task_id: TaskId,
         at: f64,
+        /// When the task was spawned (Unix seconds).
+        started_at: f64,
         outcome: Outcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         exit_code: Option<i32>,
@@ -115,6 +119,13 @@ pub enum ManifestLine {
         /// Preparation time (deleting old outputs, creating dirs), not part
         /// of `wall_s`.
         overhead_s: f64,
+        /// Bytes written to `tasks/<task_id>.out`; absent or 0: the lazily
+        /// created file does not exist.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_bytes: Option<u64>,
+        /// Bytes written to `tasks/<task_id>.err`; absent or 0: no file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr_bytes: Option<u64>,
     },
     /// The task was never started.
     NotStarted {
@@ -127,10 +138,15 @@ pub enum ManifestLine {
     Interrupted {
         task_id: TaskId,
         at: f64,
+        started_at: f64,
         wall_s: f64,
         cpu_s: f64,
         peak_rss_bytes: u64,
         overhead_s: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stderr_bytes: Option<u64>,
     },
     /// The worker is done (the last line of a complete manifest).
     WorkerDone { at: f64, reason: WorkerDoneReason },
@@ -152,7 +168,8 @@ impl Validate for ManifestHeader {
             ));
         }
         check_nonempty("host", &self.host)?;
-        check_seconds("started_at", self.started_at)
+        check_seconds("started_at", self.started_at)?;
+        check_nonempty("plugin_version", &self.plugin_version)
     }
 }
 
@@ -164,6 +181,7 @@ impl Validate for ManifestLine {
             | ManifestLine::WorkerDone { at, .. } => check_seconds("at", *at),
             ManifestLine::Finished {
                 at,
+                started_at,
                 outcome,
                 exit_code,
                 signal,
@@ -173,6 +191,7 @@ impl Validate for ManifestLine {
                 ..
             } => {
                 check_seconds("at", *at)?;
+                check_started_at(*started_at, *at)?;
                 check_seconds("wall_s", *wall_s)?;
                 check_seconds("cpu_s", *cpu_s)?;
                 check_seconds("overhead_s", *overhead_s)?;
@@ -189,18 +208,28 @@ impl Validate for ManifestLine {
             }
             ManifestLine::Interrupted {
                 at,
+                started_at,
                 wall_s,
                 cpu_s,
                 overhead_s,
                 ..
             } => {
                 check_seconds("at", *at)?;
+                check_started_at(*started_at, *at)?;
                 check_seconds("wall_s", *wall_s)?;
                 check_seconds("cpu_s", *cpu_s)?;
                 check_seconds("overhead_s", *overhead_s)
             }
         }
     }
+}
+
+fn check_started_at(started_at: f64, at: f64) -> Result<(), String> {
+    check_seconds("started_at", started_at)?;
+    if started_at > at {
+        return Err(format!("started_at {started_at} is after at {at}"));
+    }
+    Ok(())
 }
 
 impl ManifestLine {

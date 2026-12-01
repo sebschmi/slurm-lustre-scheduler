@@ -417,6 +417,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "fallback_tasks_per_worker": {
+          "description": "Q6: fallback tasks per worker; 1 (the default) gives every fallback\njob its own worker, more batches them sequentially.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
         "grace_s": {
           "format": "double",
           "type": "number"
@@ -527,6 +534,7 @@
         "max_worker_mem_bytes",
         "max_walltime_s",
         "max_tasks_per_worker",
+        "fallback_tasks_per_worker",
         "grace_s",
         "term_lead_s",
         "worker_overhead_base_bytes",
@@ -722,8 +730,16 @@
         "plugin_version": {
           "type": "string"
         },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "description": "The current run."
+        },
         "settings": {
           "$ref": "#/$defs/PlanSettings"
+        },
+        "state_dir": {
+          "description": "The plugin's absolute state dir (`.snakemake/slurm-lustre/`),\nwhere the co-process finds `history/`.",
+          "type": "string"
         },
         "version": {
           "const": 1,
@@ -736,6 +752,8 @@
         "version",
         "id",
         "plugin_version",
+        "state_dir",
+        "run_id",
         "settings"
       ],
       "type": "object"

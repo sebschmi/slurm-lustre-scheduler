@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::batch::{Output, TaskKind};
 use crate::common::{
-    check_absolute_path, check_nonempty, check_seconds, check_unique, format_tag, Enveloped,
-    Format, Line, RunId, Sha256Hex, SlurmJobId, TaskId, Validate, WorkerName, V1,
+    check_absolute_path, check_nonempty, check_pairs, check_seconds, check_unique, format_tag,
+    Enveloped, Format, Line, RunId, Sha256Hex, SlurmJobId, TaskId, Validate, WorkerName, V1,
 };
 
 format_tag!(
@@ -137,13 +137,22 @@ pub enum RunIndexLine {
     /// Written before `sbatch`.
     Submitting { at: f64, seq: u32 },
     /// `sbatch` returned the id, or the existence check found the job.
+    /// `run_id` is given for a worker of another run (an adopted one).
     Submitted {
         at: f64,
         seq: u32,
         slurm_job_id: SlurmJobId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
     },
-    /// The existence check found no job: its tasks are released.
-    Abandoned { at: f64, seq: u32 },
+    /// The existence check found no job: its tasks are released. `run_id`
+    /// as for `submitted`.
+    Abandoned {
+        at: f64,
+        seq: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
+    },
     /// The worker's results were collected. `run_id` is given for a worker
     /// of another run that this run adopted.
     Collected {
@@ -229,7 +238,9 @@ pub struct WorkerTasks {
     pub tasks: Vec<TaskPaths>,
 }
 
-/// The paths of one task, absolute and lexically normalized.
+/// One task of a worker: its paths (absolute and lexically normalized) and
+/// the history identity of the run, so that recovery can write history
+/// records for orphans (plan §2 step 7) without the Snakemake job.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskPaths {
@@ -238,11 +249,24 @@ pub struct TaskPaths {
     pub kind: TaskKind,
     pub outputs: Vec<Output>,
     pub logs: Vec<String>,
-    pub inputs: Vec<String>,
+    /// `directory()` inputs have `is_directory` (conflict subtrees).
+    pub inputs: Vec<Output>,
     /// `sha256(job.shellcmd)` as rendered in `run_jobs`; `shell` tasks only
     /// (fallback orphans are never reused).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shellcmd_sha256: Option<Sha256Hex>,
+    /// The history identity (as in `HistoryRecord`).
+    pub version_hash: String,
+    pub version_first_seen: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factor_group: Option<String>,
+    pub wildcards: Vec<(String, String)>,
+    pub params: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_key: Option<String>,
+    /// Snakemake's attempt (≥ 1).
+    pub attempt: u32,
+    pub threads: u32,
 }
 
 impl Enveloped for WorkerTasks {
@@ -268,8 +292,21 @@ impl Validate for WorkerTasks {
             for output in &task.outputs {
                 check_absolute_path("outputs.path", &output.path).map_err(ctx)?;
             }
-            for path in task.logs.iter().chain(&task.inputs) {
-                check_absolute_path("path", path).map_err(ctx)?;
+            for input in &task.inputs {
+                check_absolute_path("inputs.path", &input.path).map_err(ctx)?;
+            }
+            for path in &task.logs {
+                check_absolute_path("logs", path).map_err(ctx)?;
+            }
+            check_nonempty("version_hash", &task.version_hash).map_err(ctx)?;
+            check_seconds("version_first_seen", task.version_first_seen).map_err(ctx)?;
+            check_pairs("wildcard", &task.wildcards).map_err(ctx)?;
+            check_pairs("param", &task.params).map_err(ctx)?;
+            if task.attempt == 0 {
+                return Err(ctx("attempt must be >= 1".into()));
+            }
+            if task.threads == 0 {
+                return Err(ctx("threads must be >= 1".into()));
             }
             match (task.kind, &task.shellcmd_sha256) {
                 (TaskKind::Shell, None) => {
@@ -282,5 +319,73 @@ impl Validate for WorkerTasks {
             }
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Claim files (heartbeat mode)
+
+format_tag!(
+    /// `"sls-claim"`
+    ClaimFormat,
+    Format::Claim
+);
+
+/// What a claim file claims.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimPurpose {
+    /// `runs/<dead-id>.recovering.<n>`: recovery of a dead run; `target` is
+    /// its run id.
+    Recovery,
+    /// The heartbeat-mode compaction claim in `history/<rule>/`; `target` is
+    /// the rule.
+    Compaction,
+}
+
+/// A claim file, created with `O_EXCL` in heartbeat mode (plan §1.1,
+/// §5.3). It is stale when its claimant fails the liveness test, judged
+/// from the fields here as for a run index header.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(title = "sls-claim: a claim file (recovery or compaction)")]
+pub struct Claim {
+    pub format: ClaimFormat,
+    pub version: V1,
+    pub purpose: ClaimPurpose,
+    pub target: String,
+    /// The run that holds the claim.
+    pub claimant: RunId,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    pub pid: u32,
+    pub pid_start_ticks: u64,
+    pub at: f64,
+}
+
+impl Enveloped for Claim {
+    const FORMAT: Format = Format::Claim;
+}
+
+impl Validate for Claim {
+    fn validate(&self) -> Result<(), String> {
+        match self.purpose {
+            ClaimPurpose::Recovery => {
+                let target: RunId = self
+                    .target
+                    .parse()
+                    .map_err(|e| format!("recovery target: {e}"))?;
+                if target == self.claimant {
+                    return Err("a run cannot recover itself".into());
+                }
+            }
+            ClaimPurpose::Compaction => check_nonempty("target", &self.target)?,
+        }
+        check_nonempty("host", &self.host)?;
+        if let Some(boot_id) = &self.boot_id {
+            check_nonempty("boot_id", boot_id)?;
+        }
+        check_seconds("at", self.at)
     }
 }

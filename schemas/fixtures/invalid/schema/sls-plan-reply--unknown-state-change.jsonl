@@ -1,0 +1,2 @@
+{"op":"hello","format":"sls-plan-reply","version":1,"id":0,"binary_version":"0.1.0"}
+{"op":"pack","id":1,"workers":[],"changed_predictions":[],"model_token":"t","state_changes":[{"change":"reset"}]}
