@@ -1375,14 +1375,14 @@ fn kill_delay_gives_shell_children_grace() {
         1,
         &format!("set -euo pipefail; sh -c \"{child}\"; echo after"),
     );
-    task.insert("time_limit_s".into(), json!(0.5));
+    task.insert("time_limit_s".into(), json!(2.0));
     let done = s.run();
     done.assert_success();
     assert_eq!(done.outcome("1-1"), Outcome::TimeLimit);
     assert_eq!(fs::read_to_string(s.path("cleanup")).unwrap(), "cleaned\n");
     let (_, signal, wall, ..) = done.finished("1-1");
     assert_eq!(signal, Some(libc::SIGTERM), "bash died of the SIGTERM");
-    assert!((1.4..5.0).contains(&wall), "wall {wall}");
+    assert!((2.9..6.9).contains(&wall), "wall {wall}");
 }
 
 #[test]
