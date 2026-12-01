@@ -10,5 +10,7 @@ pub mod pack;
 pub mod planner;
 pub mod sim;
 
-pub use pack::{Cores, Fill, Item, PackConfig, Planned};
-pub use planner::{CalibrationOracle, FixedOracle, GroupKey, HoldConfig, PackOutcome, Planner};
+pub use pack::{Cores, Item, PackConfig, Planned};
+pub use planner::{
+    CalibrationOracle, FixedOracle, GroupKey, HoldConfig, Level, PackOutcome, Planner,
+};

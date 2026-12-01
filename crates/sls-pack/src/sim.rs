@@ -16,13 +16,27 @@ use std::collections::BinaryHeap;
 pub use sls_admission::{Capacity, Need, SimTask, Simulation};
 use sls_schema::manifest::NotStartedReason;
 
+/// The start margin of the packing simulation: it plans with 30 s less time
+/// than the worker admits with, so a worker that starts its first admission
+/// up to 30 s late still admits everything that was planned (P2 review:
+/// `sls_admission::START_MARGIN_S`; this copy goes when the revised P2 is
+/// merged).
+pub const START_MARGIN_S: f64 = 30.0;
+
+/// The packing simulation's budget for a worker of `walltime_s`:
+/// [`time_budget`] − [`START_MARGIN_S`] (P2's `plan_time_budget`).
+pub fn plan_time_budget(walltime_s: f64, grace_s: f64) -> f64 {
+    time_budget(walltime_s, grace_s) - START_MARGIN_S
+}
+
 /// The time a task may still plan to use in a worker with `walltime_s`
 /// left (the worker's rule, [`sls_admission::time_budget`]).
 pub fn time_budget(walltime_s: f64, grace_s: f64) -> f64 {
     sls_admission::time_budget(walltime_s, grace_s)
 }
 
-/// The smallest walltime whose [`time_budget`] is at least `budget_s`.
+/// The smallest walltime whose [`time_budget`] is at least `budget_s`
+/// (its exact inverse; add [`START_MARGIN_S`] to `budget_s` for a plan).
 pub fn walltime_for_budget(budget_s: f64, grace_s: f64) -> f64 {
     budget_s + grace_s + sls_admission::WALLTIME_MARGIN_S
 }

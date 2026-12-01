@@ -22,7 +22,7 @@
 use std::fs::File;
 use std::io::Write;
 
-use sls_pack::pack::{Cores, Fill, Item, PackConfig, Planned};
+use sls_pack::pack::{Cores, Item, PackConfig, Planned};
 use sls_pack::sim::{self, Capacity, Need, SimTask};
 use sls_predict::{Escalation, FitOptions, LimitKind, PredictSettings, Predictor};
 use sls_schema::history::HistoryRecord;
@@ -148,6 +148,7 @@ fn main() {
             .zip(&preds)
             .map(|(&i, p)| Item {
                 threads: runs[i].features.threads,
+                order_key: p.time.median * f64::from(runs[i].features.threads),
                 planned_time_s: p.planned_time_s,
                 admission_mem_bytes: p.admission_mem_bytes,
                 time_limit_s: p.time_limit_s,
@@ -167,12 +168,7 @@ fn main() {
             }
         }
         let normal_items: Vec<Item> = normal.iter().map(|&k| items[k].clone()).collect();
-        for w in cfg.pack(
-            &normal_items,
-            Cores::Shape,
-            Fill::Target,
-            cfg.max_tasks_per_worker,
-        ) {
+        for w in cfg.pack(&normal_items, Cores::Shape, cfg.max_tasks_per_worker) {
             let ks = w.tasks.iter().map(|&j| normal[j]).collect();
             workers.push((w, ks));
         }

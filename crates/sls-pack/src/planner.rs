@@ -17,11 +17,14 @@
 //!    calibration; tasks of a (rule, version, factor group) that needs
 //!    calibration (rule 5) are *pending* until the sample is drawn: they are
 //!    packable (their age counts) but no other rule packs them; once the
-//!    sample is drawn, the sample is packed at once into short workers
-//!    (every task starts at once) and the rest of the group *waits* (not
-//!    packable) until the calibration is done;
+//!    sample is drawn, the sample is packed at once into one short worker
+//!    (Q3; split only if it does not fit one worker) and the rest of the
+//!    group *waits* (not packable) until the calibration is done;
 //! 3. draws the sample of a pending group when its oldest packable age
-//!    reaches `hold_time`, or when rule 3 holds (`calibration_sampled`);
+//!    reaches `hold_time`, or when rule 3 holds (`calibration_sampled`). A
+//!    group whose need is still unknown (its history is being read) is
+//!    assumed to need calibration once its oldest packable age reaches
+//!    `hold_time` (with a warning), so it never waits without bound;
 //! 4. packs the other packable tasks when rule 1 (the packing yields a
 //!    full worker: filled to the target or to `max_tasks_per_worker`), rule
 //!    2 (the oldest packable age ≥ `hold_time`) or rule 3 (no worker queued
@@ -30,6 +33,14 @@
 //!    (Q6: a fallback worker is full when it holds
 //!    `fallback_tasks_per_worker` tasks, so with the default 1 each fallback
 //!    task leaves at once without flushing the shell tasks).
+//!
+//! A sample task counts as collected for its group's calibration when it
+//! is collected, removed, or held here but blocked or with a `not_before`
+//! more than `hold_time` away (it will not deliver a result soon).
+//!
+//! Own workers (`own_worker`, interrupted twice) carry the reason
+//! `long_run`: like long runs they get a worker of their own sized to the
+//! kill limit; the plugin knows the flag and names it in its message.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,7 +50,7 @@ use sls_schema::protocol::{
 };
 use sls_schema::TaskId;
 
-use crate::pack::{Cores, Fill, Item, PackConfig, Planned};
+use crate::pack::{Cores, Item, PackConfig, Planned};
 
 /// (rule, version hash, factor group).
 pub type GroupKey = (String, String, Option<String>);
@@ -83,8 +94,8 @@ impl From<&PlanSettings> for HoldConfig {
 struct Held {
     task: PlanTask,
     prediction: Prediction,
-    /// The prediction last sent to the plugin.
-    sent: Prediction,
+    /// The prediction last sent to the plugin (None: send it again).
+    sent: Option<Prediction>,
     packable_since: Option<f64>,
     /// What the plugin's mirror holds (`add`, then `state_changes`).
     reported: Option<f64>,
@@ -110,14 +121,25 @@ enum Class {
     Pending,
 }
 
+/// The level of a log message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Debug,
+    Info,
+    Warning,
+    Error,
+}
+
 /// The answer to `pack`, without the model token.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PackOutcome {
     pub workers: Vec<PackedWorker>,
     pub changed_predictions: Vec<TaskPrediction>,
     pub state_changes: Vec<StateChange>,
-    /// Info messages (calibration drawn and done) for the log.
-    pub messages: Vec<String>,
+    /// Log messages: one info per completed calibration, debug at the draw,
+    /// a warning when a group's need is assumed, errors for dropped
+    /// workers.
+    pub messages: Vec<(Level, String)>,
 }
 
 /// The held set.
@@ -127,6 +149,9 @@ pub struct Planner {
     pub hold: HoldConfig,
     tasks: BTreeMap<TaskId, Held>,
     groups: BTreeMap<GroupKey, Group>,
+    /// State changes of a reply that was not delivered, sent first with
+    /// the next `pack` ([`Planner::requeue`]).
+    unsent: Vec<StateChange>,
 }
 
 fn group_key(task: &PlanTask) -> GroupKey {
@@ -157,6 +182,7 @@ impl Planner {
             hold: HoldConfig::from(settings),
             tasks: BTreeMap::new(),
             groups: BTreeMap::new(),
+            unsent: Vec::new(),
         }
     }
 
@@ -210,7 +236,7 @@ impl Planner {
         self.tasks.insert(
             task.task_id.clone(),
             Held {
-                sent: prediction.clone(),
+                sent: Some(prediction.clone()),
                 prediction,
                 packable_since: since,
                 reported: task.packable_since,
@@ -355,6 +381,7 @@ impl Planner {
     fn item(h: &Held) -> Item {
         Item {
             threads: h.task.features.threads,
+            order_key: h.prediction.time.median * f64::from(h.task.features.threads),
             planned_time_s: h.prediction.planned_time_s,
             admission_mem_bytes: h.prediction.admission_mem_bytes,
             time_limit_s: h.prediction.time_limit_s,
@@ -394,7 +421,7 @@ impl Planner {
     /// Packs `ids` (shell tasks into normal workers, fallback tasks into
     /// their own or sequential batches). Returns each worker with its task
     /// ids in admission order (its `tasks` are then 0..n).
-    fn pack_pool<'a>(&self, ids: &[&'a TaskId], fill: Fill) -> Vec<(Planned, Vec<&'a TaskId>)> {
+    fn pack_pool<'a>(&self, ids: &[&'a TaskId]) -> Vec<(Planned, Vec<&'a TaskId>)> {
         fn split<'a>(mut w: Planned, ids: &[&'a TaskId]) -> (Planned, Vec<&'a TaskId>) {
             let mine = w.tasks.iter().map(|&i| ids[i]).collect();
             w.tasks = (0..w.tasks.len()).collect();
@@ -411,7 +438,7 @@ impl Planner {
                 .collect();
             for w in self
                 .pack
-                .pack(&items, Cores::Shape, fill, self.pack.max_tasks_per_worker)
+                .pack(&items, Cores::Shape, self.pack.max_tasks_per_worker)
             {
                 out.push(split(w, &shell));
             }
@@ -430,12 +457,10 @@ impl Planner {
                     .iter()
                     .map(|id| Self::item(&self.tasks[*id]))
                     .collect();
-                for w in self.pack.pack(
-                    &items,
-                    Cores::Largest,
-                    Fill::Target,
-                    self.pack.fallback_tasks_per_worker,
-                ) {
+                for w in self
+                    .pack
+                    .pack(&items, Cores::Largest, self.pack.fallback_tasks_per_worker)
+                {
                     out.push(split(w, &group));
                 }
             }
@@ -451,10 +476,24 @@ impl Planner {
         inbox_quiet: bool,
         oracle: &dyn CalibrationOracle,
     ) -> PackOutcome {
-        let mut out = PackOutcome::default();
+        let mut out = PackOutcome {
+            state_changes: std::mem::take(&mut self.unsent),
+            ..PackOutcome::default()
+        };
         let hold = self.hold.clone();
 
-        // 1. Complete calibrations.
+        // 1. Complete calibrations. A held sample task that is blocked or
+        // far from its `not_before` counts as collected (P5-11).
+        let tasks = &self.tasks;
+        let stalled = |id: &TaskId| {
+            tasks.get(id).is_some_and(|h| {
+                h.task.state == HeldState::Held
+                    && (h.task.flags.blocked
+                        || h.task
+                            .not_before
+                            .is_some_and(|nb| nb - now > hold.hold_time_s))
+            })
+        };
         for ((rule, version_hash, factor_group), g) in self.groups.iter_mut() {
             if let Group::Sampling {
                 outstanding,
@@ -463,13 +502,17 @@ impl Planner {
             } = g
             {
                 let timed_out = now >= *started_at + hold.calibration_max_wait_s;
-                if outstanding.is_empty() || timed_out {
-                    out.messages.push(format!(
-                        "calibration of rule {rule} version {version_hash}{} done: {} of {} sample runs collected{}",
-                        factor_group.as_deref().map(|f| format!(" group {f}")).unwrap_or_default(),
-                        sample.len() - outstanding.len(),
-                        sample.len(),
-                        if outstanding.is_empty() { "" } else { " (max wait reached)" },
+                let left = outstanding.iter().filter(|id| !stalled(id)).count();
+                if left == 0 || timed_out {
+                    out.messages.push((
+                        Level::Info,
+                        format!(
+                            "calibration of rule {rule} version {version_hash}{} done: {} of {} sample runs collected{}",
+                            factor_group.as_deref().map(|f| format!(" group {f}")).unwrap_or_default(),
+                            sample.len() - outstanding.len(),
+                            sample.len(),
+                            if left == 0 { "" } else { " (max wait reached)" },
+                        ),
                     ));
                     out.state_changes.push(StateChange::CalibrationDone {
                         rule: rule.clone(),
@@ -546,11 +589,22 @@ impl Planner {
         }
         let mut drawn: Vec<(GroupKey, Vec<TaskId>)> = Vec::new();
         for (key, members) in pending {
-            if needs.get(&key).copied().flatten() != Some(true) {
+            let need = needs.get(&key).copied().flatten();
+            if need == Some(false) {
                 continue;
             }
             let oldest = members.iter().map(|m| m.1).fold(f64::INFINITY, f64::min);
-            if now - oldest >= hold.hold_time_s || rule3 {
+            let due = now - oldest >= hold.hold_time_s;
+            if need.is_none() && due {
+                out.messages.push((
+                    Level::Warning,
+                    format!(
+                        "rule {}: the history is not read after the hold time; assuming version {} needs calibration",
+                        key.0, key.1
+                    ),
+                ));
+            }
+            if due || (rule3 && need == Some(true)) {
                 let mut ids: Vec<&TaskId> = members.iter().map(|m| m.0).collect();
                 ids.sort_by_key(|id| (shuffle_key(id), (*id).clone()));
                 ids.truncate(hold.calibration_runs as usize);
@@ -559,15 +613,18 @@ impl Planner {
         }
         for (key, mut sample) in drawn {
             sample.sort();
-            out.messages.push(format!(
-                "calibration of rule {} version {}{}: {} sample runs",
-                key.0,
-                key.1,
-                key.2
-                    .as_deref()
-                    .map(|f| format!(" group {f}"))
-                    .unwrap_or_default(),
-                sample.len()
+            out.messages.push((
+                Level::Debug,
+                format!(
+                    "calibration of rule {} version {}{}: {} sample runs drawn",
+                    key.0,
+                    key.1,
+                    key.2
+                        .as_deref()
+                        .map(|f| format!(" group {f}"))
+                        .unwrap_or_default(),
+                    sample.len()
+                ),
             ));
             out.state_changes.push(StateChange::CalibrationSampled {
                 rule: key.0.clone(),
@@ -612,10 +669,10 @@ impl Planner {
         }
         for id in packable(Class::Own) {
             let w = self.pack.single(&Self::item(&self.tasks[id]), true);
-            workers.push(self.worker(w, &[id], PackReason::Full));
+            workers.push(self.worker(w, &[id], PackReason::LongRun));
         }
         let sample = packable(Class::Sample);
-        for (w, ids) in self.pack_pool(&sample, Fill::OneWave) {
+        for (w, ids) in self.pack_pool(&sample) {
             workers.push(self.worker(w, &ids, PackReason::Calibration));
         }
         let normal = packable(Class::Normal);
@@ -625,7 +682,7 @@ impl Planner {
                 .filter_map(|id| self.tasks[*id].packable_since)
                 .fold(f64::INFINITY, f64::min);
             let rule2 = now - oldest >= hold.hold_time_s;
-            let planned = self.pack_pool(&normal, Fill::Target);
+            let planned = self.pack_pool(&normal);
             let (fb, shell): (Vec<_>, Vec<_>) = planned
                 .into_iter()
                 .partition(|(_, ids)| self.tasks[ids[0]].task.flags.fallback);
@@ -648,6 +705,20 @@ impl Planner {
                 }
             }
         }
+        // Never hand out an invalid worker: its tasks stay held (P5-6).
+        workers.retain(|w| match sls_schema::Validate::validate(w) {
+            Ok(()) => true,
+            Err(e) => {
+                out.messages.push((
+                    Level::Error,
+                    format!(
+                        "internal error: dropped an invalid worker ({e}); its {} tasks stay held",
+                        w.tasks.len()
+                    ),
+                ));
+                false
+            }
+        });
         for w in &workers {
             for t in &w.tasks {
                 let h = self.tasks.get_mut(&t.task_id).expect("packed task is held");
@@ -672,8 +743,8 @@ impl Planner {
                     packable_since: h.packable_since,
                 });
             }
-            if h.prediction != h.sent {
-                h.sent = h.prediction.clone();
+            if h.sent.as_ref() != Some(&h.prediction) {
+                h.sent = Some(h.prediction.clone());
                 out.changed_predictions.push(TaskPrediction {
                     task_id: id.clone(),
                     prediction: h.prediction.clone(),
@@ -681,5 +752,26 @@ impl Planner {
             }
         }
         out
+    }
+
+    /// Undoes the delivery of a `pack` reply that could not be sent: its
+    /// workers' tasks are held again, its state changes go out first with
+    /// the next `pack`, and its changed predictions are sent again.
+    pub fn requeue(&mut self, out: PackOutcome) {
+        for w in &out.workers {
+            for t in &w.tasks {
+                if let Some(h) = self.tasks.get_mut(&t.task_id) {
+                    h.task.state = HeldState::Held;
+                }
+            }
+        }
+        for p in &out.changed_predictions {
+            if let Some(h) = self.tasks.get_mut(&p.task_id) {
+                h.sent = None;
+            }
+        }
+        let mut changes = out.state_changes;
+        changes.append(&mut self.unsent);
+        self.unsent = changes;
     }
 }

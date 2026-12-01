@@ -6,7 +6,7 @@ mod common;
 use common::{settings, GIB, MIB};
 use proptest::prelude::*;
 use sls_admission::{Capacity, Need, SimTask};
-use sls_pack::pack::{ceil_minutes, Cores, Fill, Item, PackConfig, Planned};
+use sls_pack::pack::{ceil_minutes, Cores, Item, PackConfig, Planned};
 use sls_pack::sim;
 
 fn cfg() -> PackConfig {
@@ -16,6 +16,7 @@ fn cfg() -> PackConfig {
 fn item(threads: u32, planned: f64, mem: u64) -> Item {
     Item {
         threads,
+        order_key: planned * f64::from(threads),
         planned_time_s: planned,
         admission_mem_bytes: mem.div_ceil(MIB) * MIB,
         time_limit_s: (planned * 3.0).max(60.0),
@@ -24,7 +25,7 @@ fn item(threads: u32, planned: f64, mem: u64) -> Item {
 }
 
 fn pack(cfg: &PackConfig, items: &[Item]) -> Vec<Planned> {
-    cfg.pack(items, Cores::Shape, Fill::Target, cfg.max_tasks_per_worker)
+    cfg.pack(items, Cores::Shape, cfg.max_tasks_per_worker)
 }
 
 /// The worker's own admission (the reference of P2) with the packed
@@ -48,7 +49,8 @@ fn worker_simulation(cfg: &PackConfig, items: &[Item], w: &Planned) -> sim::Simu
             cores: w.admission_cores,
             mem_bytes: w.admission_mem_bytes_total,
         },
-        sim::time_budget(w.walltime_s, cfg.grace_s),
+        // The plan budget: admitted even if the worker starts 30 s late.
+        sim::plan_time_budget(w.walltime_s, cfg.grace_s),
         &tasks,
     )
 }
@@ -119,7 +121,7 @@ fn check_packing(cfg: &PackConfig, items: &[Item], workers: &[Planned], max_task
                     .collect();
                 let s = sim::simulate_reference(
                     cap,
-                    sim::time_budget(cfg.max_walltime_s, cfg.grace_s),
+                    sim::plan_time_budget(cfg.max_walltime_s, cfg.grace_s),
                     &tasks,
                 );
                 assert!(
@@ -190,6 +192,7 @@ fn long_run_walltime() {
     assert!(!cfg.is_long((3600.0 - 360.0) / 1.3));
     let it = Item {
         threads: 4,
+        order_key: 0.0,
         planned_time_s: 3000.0,
         admission_mem_bytes: 2 * GIB,
         time_limit_s: 9000.0,
@@ -366,24 +369,10 @@ fn hold_rule_task_cap_closes_workers() {
 }
 
 #[test]
-fn one_wave_starts_every_task_at_once() {
-    let cfg = cfg();
-    let items: Vec<Item> = (0..20)
-        .map(|i| item(1 + i % 3, 50.0 + i as f64, GIB))
-        .collect();
-    let workers = cfg.pack(&items, Cores::Shape, Fill::OneWave, 2000);
-    assert!(workers.len() > 1);
-    for w in &workers {
-        let sim = worker_simulation(&cfg, &items, w);
-        assert!(sim.starts.iter().all(|s| *s == Ok(0.0)));
-    }
-}
-
-#[test]
 fn sequential_fallback_batch_runs_one_at_a_time() {
     let cfg = cfg();
     let items: Vec<Item> = (0..5).map(|_| item(4, 100.0, GIB)).collect();
-    let workers = cfg.pack(&items, Cores::Largest, Fill::Target, 3);
+    let workers = cfg.pack(&items, Cores::Largest, 3);
     assert_eq!(workers.len(), 2);
     assert_eq!(workers[0].tasks.len(), 3);
     assert_eq!(workers[0].cores, 4);
@@ -415,9 +404,9 @@ proptest! {
         let mut cfg = cfg();
         cfg.shapes[0].cores = shape_cores;
         let items: Vec<Item> = items.into_iter().filter(|i| !cfg.is_long(i.planned_time_s)).collect();
-        let workers = cfg.pack(&items, Cores::Shape, Fill::Target, max_tasks);
+        let workers = cfg.pack(&items, Cores::Shape, max_tasks);
         check_packing(&cfg, &items, &workers, max_tasks);
-        prop_assert_eq!(&workers, &cfg.pack(&items, Cores::Shape, Fill::Target, max_tasks));
+        prop_assert_eq!(&workers, &cfg.pack(&items, Cores::Shape, max_tasks));
     }
 
     /// As few workers as possible: every worker but the last is closed only
@@ -450,4 +439,78 @@ proptest! {
         let sim = worker_simulation(&cfg, std::slice::from_ref(&it), &w);
         prop_assert!(sim.starts.iter().all(Result::is_ok));
     }
+}
+
+/// P5-2: a task whose planned time reaches or exceeds its kill limit is
+/// still admitted by its own worker, also when the worker starts late.
+#[test]
+fn long_run_with_planned_at_least_the_limit_is_admitted() {
+    let cfg = cfg();
+    for (limit, planned) in [
+        (3000.0, 3000.0),
+        (3000.0, 3000.5),
+        (2940.0, 3100.0),
+        (41_000.0, 45_000.0),
+    ] {
+        let it = Item {
+            time_limit_s: limit,
+            ..item(2, planned, GIB)
+        };
+        let w = cfg.single(&it, false);
+        let sim = worker_simulation(&cfg, std::slice::from_ref(&it), &w);
+        assert!(
+            sim.starts.iter().all(Result::is_ok),
+            "{limit} {planned} {w:?}"
+        );
+        assert!(w.walltime_s >= limit + 360.0 || w.walltime_s == cfg.max_walltime_s);
+    }
+}
+
+/// P5-3: cores that admission can never use are not requested, for full
+/// workers too.
+#[test]
+fn full_workers_request_only_the_cores_they_use() {
+    let cfg = cfg();
+    // 8 GiB tasks: memory allows 8 at a time in the 64 GiB shape.
+    let items: Vec<Item> = (0..200).map(|_| item(1, 300.0, 8 * GIB)).collect();
+    let workers = pack(&cfg, &items);
+    assert!(workers[0].full);
+    assert_eq!(workers[0].cores, 8);
+    assert_eq!(workers[0].admission_cores, 8);
+    check_packing(&cfg, &items, &workers, cfg.max_tasks_per_worker);
+}
+
+/// Q4: the fill and admission order is the median core-seconds, not the
+/// planned (mean) ones.
+#[test]
+fn order_is_by_median_core_seconds() {
+    let cfg = cfg();
+    let mut a = item(1, 100.0, MIB);
+    a.order_key = 10.0;
+    let mut b = item(1, 50.0, MIB);
+    b.order_key = 20.0;
+    let workers = pack(&cfg, &[a, b]);
+    assert_eq!(workers[0].tasks, [1, 0]);
+}
+
+/// P5-7: the hello cross-checks.
+#[test]
+fn settings_cross_checks() {
+    use sls_pack::pack::check_settings;
+    let s = settings();
+    assert_eq!(check_settings(&s), Ok(()));
+    let mut bad = s.clone();
+    bad.target_worker_time_s = bad.max_walltime_s - bad.grace_s - 60.0 - 29.0;
+    assert!(check_settings(&bad).is_err());
+    bad.target_worker_time_s -= 1.0;
+    assert_eq!(check_settings(&bad), Ok(()));
+    let mut bad = s.clone();
+    bad.target_worker_time_s = bad.walltime_extra_s;
+    assert!(check_settings(&bad).is_err());
+    let mut bad = s.clone();
+    bad.max_worker_overhead_bytes = bad.max_worker_mem_bytes;
+    assert!(check_settings(&bad).is_err());
+    let mut bad = s.clone();
+    bad.shapes[0].mem_bytes = bad.max_worker_mem_bytes;
+    assert!(check_settings(&bad).is_err());
 }
