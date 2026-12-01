@@ -739,7 +739,10 @@ fn slow_pss_read_is_not_a_hang() {
     let log = s.log();
     assert_eq!(done.outcome("1-1"), Outcome::Ok, "{log}");
     assert!(!log.contains("hangs"), "{log}");
-    assert!(pss_reads(&log) >= 4, "{log}");
+    // At least one PSS read (all 4 processes if the forks were done when
+    // the read was requested); no re-reads while the PSS is within the
+    // limit (S1).
+    assert!(pss_reads(&log) >= 1, "{log}");
 }
 
 #[test]
