@@ -294,3 +294,32 @@ def test_e2e_nothing_runs_after_exit(wf: Workflow) -> None:
     # The fixture checks that no process with the test's mark is left
     # (plan --serve, workers, Slurm calls).
     assert all(job.state == "COMPLETED" for job in wf.jobs())
+
+
+def test_e2e_fallback_tasks_share_a_worker(wf: Workflow) -> None:
+    """Q6: with fallback_tasks_per_worker = 2, one worker runs two fallback
+    jobs, each a separate inner Snakemake, one after another."""
+    wf.write(
+        """
+rule all:
+    input: expand("fb/{i}/out.txt", i=range(2))
+
+rule f:
+    output: "fb/{i}/out.txt"
+    run:
+        import time
+        with open(output[0], "w") as fh:
+            fh.write(f"{time.time()}\\n")
+        time.sleep(1)
+        with open(output[0], "a") as fh:
+            fh.write(f"{time.time()}\\n")
+"""
+    )
+    result = wf.run(settings={"fallback-tasks-per-worker": 2})
+    assert result.returncode == 0, result
+    assert len(wf.jobs()) == 1
+    spans = sorted(
+        [float(v) for v in (wf.dir / f"fb/{i}/out.txt").read_text().split()]
+        for i in range(2)
+    )
+    assert spans[1][0] >= spans[0][1]  # one after another

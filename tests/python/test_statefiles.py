@@ -218,3 +218,27 @@ def test_file_hash_cache(tmp_path: Path) -> None:
     assert cache.digest(str(f)) == first
     f.write_text("two!")
     assert cache.digest(str(f)) != first
+
+
+def test_heartbeat_thread_writes_alive_lines(tmp_path: Path) -> None:
+    import threading
+
+    from snakemake_executor_plugin_slurm_lustre.formats import RunIndexAlive
+    from snakemake_executor_plugin_slurm_lustre.statefiles import Heartbeat
+
+    state, run_id, index = make_index(tmp_path)
+    written = threading.Event()
+
+    def write() -> None:
+        index.append(RunIndexAlive(at=1.0))
+        written.set()
+
+    beat = Heartbeat(write, interval=0.05)
+    beat.start()
+    assert written.wait(5)
+    beat.stop()
+    read = read_with_header(
+        RunIndexHeader, RunIndexLine, state.run_index(run_id).read_bytes()
+    ).strict()
+    assert isinstance(read.lines[0], RunIndexAlive)
+    index.close()

@@ -78,7 +78,7 @@ rule hooked:
 """
 
 
-def test_conda_activation(wf: Workflow) -> None:
+def test_e2e_conda_activation(wf: Workflow) -> None:
     bin_dir = fake_conda(wf.dir.parent / "conda")
     wf.write(SNAKEFILE)
     (wf.dir / "envs").mkdir()
