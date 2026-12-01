@@ -17,51 +17,82 @@ from snakemake_executor_plugin_slurm_lustre.settings import (
     parse_settings,
 )
 
-# Settings the plan names (docs/plan.md), with their defaults.
+# Settings the plan names (docs/plan.md, v4), with their defaults.
 PLAN_DEFAULTS = {
     "keep_worker_dirs": "failed",
+    "per_task_tmpdir": False,
+    "recover_foreign_runs": "auto",
     "status_interval": 5,
     "slurm_poll_interval": 60,
-    "sbatch_max_failures": 3,
-    "max_consecutive_cycle_errors": 5,
-    "max_plan_crashes": 3,
+    "slurm_cmd_timeout": 120,
+    "sbatch_failure_budget": 900,
+    "max_cycle_error_time": 1800,
+    "fatal_pending_reasons": "BadConstraints,PartitionConfig,QOSMax*PerJob*",
     "constraint": "ukko&c",
     "signal_grace": 300,
+    "term_lead": 45,
     "mem_watchdog_interval": 0.5,
+    "fsync_interval": 30,
+    "io_buffer_bytes": 1_048_576,
     "worker_creates_dirs": False,
     "hold_time": 30,
     "target_worker_time": 3600,
-    "long_run_threshold": 3600,
     "calibration_runs": 20,
     "calibration_max_wait": 1200,
     "plan_time_statistic": "mean",
     "admission_memory": "limit",
     "worker_cores": 16,
     "worker_mem_gb": 64,
-    "worker_cores_step": 16,
-    "worker_mem_step_gb": 32,
     "max_worker_cores": 128,
     "max_worker_mem_gb": 500,
+    "worker_overhead_base": 512,
+    "max_tasks_per_worker": 2000,
     "slack": 1.3,
-    "walltime_extra": 300,
+    "walltime_extra": 360,
     "max_walltime": 41400,
     "fallback_tasks_per_worker": 1,
     "shared_dirs_ok": None,
     "time_quantile": 0.99,
     "mem_quantile": 0.8,
+    "cold_start_runtime": 3600,
     "input_wildcards": None,
     "version_inputs": None,
     "version_factor_by": None,
-    "history_max_records": 1_000_000,
     "max_limit_retries": 5,
     "max_interruptions": 3,
 }
+
+# Settings that plan v4 §8 removed or renamed.
+REMOVED_SETTINGS = (
+    "sbatch_max_failures",
+    "max_consecutive_cycle_errors",
+    "max_plan_crashes",
+    "long_run_threshold",
+    "worker_cores_step",
+    "worker_mem_step_gb",
+    "history_max_records",
+    "keep_empty_task_files",
+)
 
 
 def test_plan_defaults() -> None:
     settings = ExecutorSettings()
     for name, default in PLAN_DEFAULTS.items():
         assert getattr(settings, name) == default, name
+
+
+def test_plan_settings_and_nothing_else() -> None:
+    names = {thefield.name for thefield in fields(ExecutorSettings)}
+    # Every setting except the development override `binary` and `state_dir`
+    # (a path) is pinned above.
+    assert names - {"binary", "state_dir"} == set(PLAN_DEFAULTS)
+    assert not names & set(REMOVED_SETTINGS)
+
+
+def test_max_worker_mem_help_does_not_refuse_declared_memory() -> None:
+    (thefield,) = [f for f in fields(ExecutorSettings) if f.name == "max_worker_mem_gb"]
+    assert "refused" not in thefield.metadata["help"]
+    assert "escalated" in thefield.metadata["help"]
 
 
 def test_every_field_is_documented_and_has_a_default() -> None:
@@ -84,7 +115,7 @@ def test_provisional_settings_name_their_question() -> None:
         if "sls_question" in thefield.metadata
     }
     assert questions == {
-        "keep_empty_task_files": "Q8",
+        "max_tasks_per_worker": "Q10",
         "worker_creates_dirs": "Q1",
         "calibration_runs": "Q3",
         "calibration_max_wait": "Q3",
@@ -161,7 +192,12 @@ def test_parse_settings_parses_rule_maps() -> None:
         ({"worker_cores": 256}, "worker_cores must not exceed"),
         ({"worker_mem_gb": 600}, "worker_mem_gb must not exceed"),
         ({"target_worker_time": 50000}, "target_worker_time must not exceed"),
-        ({"signal_grace": 41400}, "signal_grace must be below"),
+        ({"signal_grace": 41300}, "task time cap"),
+        ({"term_lead": 41000}, "task time cap"),
+        ({"walltime_extra": 3600}, "walltime_extra must be below"),
+        ({"recover_foreign_runs": "maybe"}, "recover_foreign_runs must be one of"),
+        ({"fatal_pending_reasons": "Bad Constraints"}, "Invalid pattern"),
+        ({"max_tasks_per_worker": 0}, "max_tasks_per_worker must be at least"),
     ],
 )
 def test_parse_settings_rejects(changes: dict[str, object], message: str) -> None:
@@ -174,6 +210,32 @@ def test_state_dir_is_relative_to_the_workdir() -> None:
     assert parsed.state_dir(Path("/work")) == Path("/work/.snakemake/slurm-lustre")
     parsed = parse_settings(ExecutorSettings(state_dir=Path("/abs/state")))
     assert parsed.state_dir(Path("/work")) == Path("/abs/state")
+
+
+def test_task_time_cap() -> None:
+    parsed = parse_settings(ExecutorSettings())
+    assert parsed.task_time_cap == 41400 - 300 - 60 - 45
+
+
+def test_fatal_pending_reasons() -> None:
+    parsed = parse_settings(ExecutorSettings())
+    assert parsed.fatal_pending_reasons == (
+        "BadConstraints",
+        "PartitionConfig",
+        "QOSMax*PerJob*",
+    )
+    assert parsed.is_fatal_pending_reason("BadConstraints")
+    assert parsed.is_fatal_pending_reason("QOSMaxCpuPerJob")
+    assert parsed.is_fatal_pending_reason("QOSMaxMemoryPerJob")
+    assert parsed.is_fatal_pending_reason("QOSMaxWallDurationPerJobLimit")
+    # Per-user limits resolve when the user's other jobs end.
+    assert not parsed.is_fatal_pending_reason("QOSMaxJobsPerUserLimit")
+    assert not parsed.is_fatal_pending_reason("QOSMaxCpuPerUserLimit")
+    assert not parsed.is_fatal_pending_reason("ReqNodeNotAvail")
+    assert not parsed.is_fatal_pending_reason("Priority")
+    none = parse_settings(ExecutorSettings(fatal_pending_reasons=""))
+    assert none.fatal_pending_reasons == ()
+    assert not none.is_fatal_pending_reason("BadConstraints")
 
 
 def test_effective_status_interval() -> None:
