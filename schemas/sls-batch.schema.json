@@ -43,6 +43,7 @@
         "admission_mem_bytes": {
           "description": "The memory admission reserves for the task (Q5: the kill limit by\ndefault; ≤ `mem_limit_bytes`).",
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -87,12 +88,14 @@
         "mem_limit_bytes": {
           "description": "The kill limit for the task's memory (RssAnon + RssShmem + VmSwap).",
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
         "order": {
           "description": "The admission order computed by `plan` (smaller first).",
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
@@ -121,6 +124,7 @@
         },
         "threads": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
@@ -186,18 +190,21 @@
         "admission_cores": {
           "description": "The cores the worker may hand out to tasks (the simulated peak,\n≤ `cores`).",
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
         "admission_mem_bytes": {
           "description": "The memory the worker may hand out to tasks (the simulated peak,\n≤ `mem_bytes`).",
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
         "cores": {
           "description": "`--cpus-per-task`.",
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
@@ -214,12 +221,14 @@
         "io_buffer_bytes": {
           "description": "The bound of each per-task stdout/stderr buffer.",
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
         "mem_bytes": {
           "description": "`--mem`, in bytes (a whole number of MiB).",
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
@@ -247,6 +256,7 @@
         },
         "seq": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },

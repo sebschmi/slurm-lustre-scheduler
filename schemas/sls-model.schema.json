@@ -22,6 +22,7 @@
     "n_records": {
       "description": "The number of records the fit used.",
       "format": "uint64",
+      "maximum": 18446744073709551615,
       "minimum": 0,
       "type": "integer"
     },

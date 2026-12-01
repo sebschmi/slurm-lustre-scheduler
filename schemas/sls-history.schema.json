@@ -45,6 +45,7 @@
     "attempt": {
       "description": "Snakemake's attempt (≥ 1).",
       "format": "uint32",
+      "maximum": 4294967295,
       "minimum": 0,
       "type": "integer"
     },
@@ -72,6 +73,7 @@
     },
     "mem_limit_bytes": {
       "format": "uint64",
+      "maximum": 18446744073709551615,
       "minimum": 0,
       "type": "integer"
     },
@@ -101,6 +103,7 @@
     },
     "peak_rss_bytes": {
       "format": "uint64",
+      "maximum": 18446744073709551615,
       "minimum": 0,
       "type": "integer"
     },
@@ -126,6 +129,7 @@
     },
     "threads": {
       "format": "uint32",
+      "maximum": 4294967295,
       "minimum": 0,
       "type": "integer"
     },

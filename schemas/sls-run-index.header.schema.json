@@ -45,12 +45,14 @@
     },
     "pid": {
       "format": "uint32",
+      "maximum": 4294967295,
       "minimum": 0,
       "type": "integer"
     },
     "pid_start_ticks": {
       "description": "Field 22 (`starttime`, clock ticks since boot) of\n`/proc/<pid>/stat`: together with the pid it identifies the process.",
       "format": "uint64",
+      "maximum": 18446744073709551615,
       "minimum": 0,
       "type": "integer"
     },

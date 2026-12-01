@@ -48,8 +48,13 @@ enum RawLine<'a> {
     Text(&'a str),
     /// Bytes after the last newline, or not UTF-8: torn.
     Torn,
-    /// An empty (or whitespace-only) line.
+    /// An empty line, or one of JSON whitespace only.
     Blank,
+}
+
+/// Whether a line holds only JSON whitespace (space, tab, CR).
+pub(crate) fn is_blank(line: &[u8]) -> bool {
+    line.iter().all(|b| matches!(b, b' ' | b'\t' | b'\r'))
 }
 
 /// Splits a JSONL file into numbered raw lines.
@@ -65,7 +70,7 @@ fn raw_lines(bytes: &[u8]) -> impl Iterator<Item = (usize, RawLine<'_>)> {
         .map(|(i, part)| {
             let raw = match std::str::from_utf8(part) {
                 Err(_) => RawLine::Torn,
-                Ok(text) if text.trim().is_empty() => RawLine::Blank,
+                Ok(text) if is_blank(text.as_bytes()) => RawLine::Blank,
                 Ok(text) => RawLine::Text(text),
             };
             (i + 1, raw)

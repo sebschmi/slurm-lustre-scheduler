@@ -103,6 +103,7 @@
         },
         "pid": {
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         },
@@ -136,6 +137,8 @@
         },
         "exit_code": {
           "format": "int32",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
           "type": [
             "integer",
             "null"
@@ -151,11 +154,14 @@
         },
         "peak_rss_bytes": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },
         "signal": {
           "format": "int32",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
           "type": [
             "integer",
             "null"
@@ -230,6 +236,7 @@
         },
         "peak_rss_bytes": {
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 0,
           "type": "integer"
         },

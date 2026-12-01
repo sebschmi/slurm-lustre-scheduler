@@ -60,7 +60,7 @@ fn detect(bytes: &[u8]) -> Result<Format, Error> {
     }
     let first = bytes
         .split(|&b| b == b'\n')
-        .find(|line| !line.iter().all(u8::is_ascii_whitespace));
+        .find(|line| !crate::jsonl::is_blank(line));
     let Some(first) = first else {
         return Err(Error::new(ErrorKind::Json, "the file is empty"));
     };

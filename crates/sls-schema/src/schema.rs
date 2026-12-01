@@ -50,7 +50,31 @@ pub const fn schema_files(format: Format) -> SchemaFiles {
 
 fn generate<T: JsonSchema>() -> serde_json::Value {
     let generator = SchemaSettings::draft2020_12().into_generator();
-    generator.into_root_schema_for::<T>().to_value()
+    let mut schema = generator.into_root_schema_for::<T>().to_value();
+    add_integer_bounds(&mut schema);
+    schema
+}
+
+/// schemars marks integer widths only with `format` (which validators
+/// ignore); add the bounds of the Rust types as `minimum`/`maximum`.
+fn add_integer_bounds(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let bounds: Option<(i64, u64)> = match map.get("format").and_then(|f| f.as_str()) {
+                Some("uint32") => Some((0, u64::from(u32::MAX))),
+                Some("uint64") => Some((0, u64::MAX)),
+                Some("int32") => Some((i64::from(i32::MIN), i32::MAX as u64)),
+                _ => None,
+            };
+            if let Some((min, max)) = bounds {
+                map.insert("minimum".into(), min.into());
+                map.insert("maximum".into(), max.into());
+            }
+            map.values_mut().for_each(add_integer_bounds);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(add_integer_bounds),
+        _ => {}
+    }
 }
 
 /// Every schema file: (file name, schema).
