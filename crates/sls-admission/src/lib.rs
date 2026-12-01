@@ -5,21 +5,22 @@
 //!
 //! Placeholder: implemented in part P2. It depends only on `sls-schema`.
 
-/// Free resources of a worker at one moment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Free resources of a worker at one moment. Seconds are f64, as in all
+/// formats (`sls-schema`).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Free {
     pub cores: u32,
     pub mem_bytes: u64,
     /// Remaining walltime − grace − 60 s, in seconds.
-    pub time_s: u64,
+    pub time_s: f64,
 }
 
 /// What a task needs to be admitted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Need {
     pub threads: u32,
     pub admission_mem_bytes: u64,
-    pub planned_time_s: u64,
+    pub planned_time_s: f64,
 }
 
 /// Whether a task fits the free resources (plan §3.3 step 1).
@@ -38,12 +39,12 @@ mod tests {
         let free = Free {
             cores: 4,
             mem_bytes: 1000,
-            time_s: 600,
+            time_s: 600.0,
         };
         let need = Need {
             threads: 4,
             admission_mem_bytes: 1000,
-            planned_time_s: 600,
+            planned_time_s: 600.0,
         };
         assert!(fits(free, need));
         assert!(!fits(free, Need { threads: 5, ..need }));
@@ -57,7 +58,7 @@ mod tests {
         assert!(!fits(
             free,
             Need {
-                planned_time_s: 601,
+                planned_time_s: 601.0,
                 ..need
             }
         ));
