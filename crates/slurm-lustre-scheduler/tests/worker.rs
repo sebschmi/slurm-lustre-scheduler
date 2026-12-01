@@ -975,7 +975,7 @@ fn leftover_pids_killed() {
 fn memory_watchdog_kills_only_the_hog() {
     let mut s = Setup::new();
     s.task(1, &hog(80, 30.0))
-        .insert("mem_limit_bytes".into(), json!(50 * 1000 * 1000));
+        .insert("mem_limit_bytes".into(), json!(48 * MIB));
     s.task(2, "sleep 1");
     let done = s.run();
     done.assert_success();
@@ -997,7 +997,7 @@ fn forking_hog_is_caught() {
         hog(25, 30.0)
     );
     s.task(1, &script)
-        .insert("mem_limit_bytes".into(), json!(50 * 1000 * 1000));
+        .insert("mem_limit_bytes".into(), json!(48 * MIB));
     let done = s.run();
     done.assert_success();
     assert_eq!(done.outcome("1-1"), Outcome::MemLimit);
@@ -1017,7 +1017,7 @@ fn setsid_and_double_fork_are_tracked() {
         hog = hog(30, 30.0)
     );
     s.task(1, &script)
-        .insert("mem_limit_bytes".into(), json!(50 * 1000 * 1000));
+        .insert("mem_limit_bytes".into(), json!(48 * MIB));
     let done = s.run();
     done.assert_success();
     assert_eq!(done.outcome("1-1"), Outcome::MemLimit);
@@ -1042,7 +1042,7 @@ fn untagged_orphan_counts_as_worker_memory() {
     );
     let t = s.task(1, &script);
     t.insert("admission_mem_bytes".into(), json!(30 * MIB));
-    t.insert("mem_limit_bytes".into(), json!(50 * 1000 * 1000));
+    t.insert("mem_limit_bytes".into(), json!(48 * MIB));
     s.task(2, "true")
         .insert("admission_mem_bytes".into(), json!(60 * MIB));
     s.task(3, "true")
