@@ -474,6 +474,7 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "sls-admission",
+ "sls-predict",
  "sls-schema",
 ]
 
