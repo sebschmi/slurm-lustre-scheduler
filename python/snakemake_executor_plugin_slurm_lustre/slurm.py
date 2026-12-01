@@ -1,0 +1,349 @@
+"""The Slurm command line, as the plugin uses it (plan §1.1, §1.3).
+
+Every call runs in its own session (``start_new_session``: a Ctrl-C of the
+user's terminal does not kill it midway, R2) and has a timeout
+(``slurm_cmd_timeout``, S2); a timeout counts as a failure of that call.
+
+The plugin uses:
+
+- ``sbatch --parsable`` with the job script on stdin;
+- one ``squeue --me --noheader -o '%i|%j|%T|%r'`` per poll, filtered in the
+  plugin by name (R1);
+- ``squeue --me -t all`` and ``sacct --name ... -P`` for the existence check
+  (V1); ``sacct --jobs ... -P`` for diagnostics. sacct's fixed-width output
+  truncates states (``OUT_OF_ME+``), so it is always ``--parsable2``;
+- ``scancel`` by id or by ``--me --name``.
+
+The **worker state rule** (W1): a worker has ended when its state is
+terminal or it is absent from the default squeue listing; every other
+listed state (CONFIGURING, COMPLETING, SUSPENDED, ...) means not ended.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import signal
+import subprocess
+import time
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+
+#: Slurm's terminal job states (squeue %T long names).
+TERMINAL_STATES = frozenset(
+    {
+        "COMPLETED",
+        "FAILED",
+        "CANCELLED",
+        "TIMEOUT",
+        "NODE_FAIL",
+        "PREEMPTED",
+        "OUT_OF_MEMORY",
+        "BOOT_FAIL",
+        "DEADLINE",
+    }
+)
+
+
+def is_terminal(state: str) -> bool:
+    """Whether a squeue/sacct state is terminal. sacct writes
+    ``CANCELLED by <uid>``; only the first word counts."""
+    words = state.split()
+    return bool(words) and words[0].rstrip("+") in TERMINAL_STATES
+
+
+@dataclass(frozen=True)
+class CmdResult:
+    """The result of one Slurm command."""
+
+    argv: tuple[str, ...]
+    returncode: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0 and not self.timed_out and self.error is None
+
+    def describe(self) -> str:
+        """One line for the log."""
+        if self.timed_out:
+            what = "timed out"
+        elif self.error is not None:
+            what = self.error
+        else:
+            what = f"exit status {self.returncode}"
+        detail = self.stderr.strip().replace("\n", " | ")
+        return f"{self.argv[0]} {what}" + (f": {detail}" if detail else "")
+
+
+Runner = Callable[[Sequence[str], str | None, float], CmdResult]
+
+
+def run_command(argv: Sequence[str], stdin: str | None, timeout: float) -> CmdResult:
+    """Runs one command in a new session; kills its process group on timeout."""
+    try:
+        proc = subprocess.Popen(
+            list(argv),
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except OSError as e:
+        return CmdResult(tuple(argv), None, "", "", error=f"cannot start: {e}")
+    try:
+        out, err = proc.communicate(stdin, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+            proc.communicate(timeout=5)
+        return CmdResult(tuple(argv), None, "", "", timed_out=True)
+    return CmdResult(tuple(argv), proc.returncode, out, err)
+
+
+@dataclass(frozen=True)
+class QueueRow:
+    """One line of squeue."""
+
+    job_id: str
+    name: str
+    state: str
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class AcctRow:
+    """One line of sacct (-X, one row per job)."""
+
+    job_id: str
+    name: str
+    state: str
+    exit_code: str = ""
+
+
+def parse_squeue(text: str, with_reason: bool) -> list[QueueRow]:
+    """Parses ``%i|%j|%T[|%r]`` lines. Job names never contain ``|``
+    (``sls-<run-id>-<seq>``); other users' odd names are skipped."""
+    rows = []
+    fields = 4 if with_reason else 3
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.strip().split("|")
+        if len(parts) != fields:
+            continue
+        reason = parts[3] if with_reason else ""
+        rows.append(QueueRow(parts[0], parts[1], parts[2], reason))
+    return rows
+
+
+def parse_sacct(text: str) -> list[AcctRow]:
+    """Parses ``sacct -X -n -P -o JobID,JobName,State,ExitCode`` output.
+    Steps (``123.batch``) are skipped in case ``-X`` was ignored."""
+    rows = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("|")
+        if len(parts) < 3:
+            continue
+        job_id = parts[0]
+        if "." in job_id:
+            continue
+        exit_code = parts[3] if len(parts) > 3 else ""
+        rows.append(AcctRow(job_id, parts[1], parts[2], exit_code))
+    return rows
+
+
+def parse_sbatch_parsable(text: str) -> str | None:
+    """``sbatch --parsable`` prints ``<id>`` or ``<id>;<cluster>``."""
+    for line in text.splitlines():
+        first = line.strip().split(";")[0]
+        if first.isdigit():
+            return first
+    return None
+
+
+def sacct_time(unix: float) -> str:
+    """A time for ``sacct -S`` (local time, whole seconds, rounded down)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(int(unix)))
+
+
+class SlurmCli:
+    """The Slurm commands the plugin runs; ``runner`` is replaceable in tests."""
+
+    def __init__(self, timeout: float, runner: Runner = run_command) -> None:
+        self.timeout = timeout
+        self.runner = runner
+        #: Every call made (tests count them).
+        self.calls: list[tuple[str, ...]] = []
+
+    def _run(self, argv: Sequence[str], stdin: str | None = None) -> CmdResult:
+        self.calls.append(tuple(argv))
+        return self.runner(argv, stdin, self.timeout)
+
+    def sbatch(self, script: str) -> tuple[str | None, CmdResult]:
+        """Submits a job script given on stdin; returns the job id (None if
+        sbatch failed or printed no id)."""
+        result = self._run(["sbatch", "--parsable"], script)
+        if not result.ok:
+            return None, result
+        return parse_sbatch_parsable(result.stdout), result
+
+    def squeue_me(self) -> tuple[list[QueueRow] | None, CmdResult]:
+        """All of the user's jobs in the default listing (not ended)."""
+        result = self._run(["squeue", "--me", "--noheader", "-o", "%i|%j|%T|%r"])
+        if not result.ok:
+            return None, result
+        return parse_squeue(result.stdout, with_reason=True), result
+
+    def squeue_all_names(
+        self, names: Sequence[str]
+    ) -> tuple[list[QueueRow] | None, CmdResult]:
+        """The user's jobs with these exact names, ended ones included
+        (``-t all``, within MinJobAge)."""
+        result = self._run(
+            [
+                "squeue",
+                "--me",
+                "-t",
+                "all",
+                "--noheader",
+                "-o",
+                "%i|%j|%T",
+                f"--name={','.join(names)}",
+            ]
+        )
+        if not result.ok:
+            return None, result
+        wanted = set(names)
+        rows = [
+            r
+            for r in parse_squeue(result.stdout, with_reason=False)
+            if r.name in wanted
+        ]
+        return rows, result
+
+    def sacct_names(
+        self, names: Sequence[str], start: float
+    ) -> tuple[list[AcctRow] | None, CmdResult]:
+        """Accounting records of jobs with these exact names since ``start``."""
+        result = self._run(
+            [
+                "sacct",
+                f"--name={','.join(names)}",
+                "-S",
+                sacct_time(start),
+                "-X",
+                "-n",
+                "-P",
+                "-o",
+                "JobID,JobName,State,ExitCode",
+            ]
+        )
+        if not result.ok:
+            return None, result
+        wanted = set(names)
+        return [r for r in parse_sacct(result.stdout) if r.name in wanted], result
+
+    def sacct_ids(self, ids: Sequence[str]) -> tuple[list[AcctRow] | None, CmdResult]:
+        """Accounting records of these job ids (diagnostics only)."""
+        result = self._run(
+            [
+                "sacct",
+                f"--jobs={','.join(ids)}",
+                "-X",
+                "-n",
+                "-P",
+                "-o",
+                "JobID,JobName,State,ExitCode",
+            ]
+        )
+        if not result.ok:
+            return None, result
+        return parse_sacct(result.stdout), result
+
+    def scancel_ids(self, ids: Iterable[str]) -> CmdResult | None:
+        ids = sorted(set(ids), key=int)
+        if not ids:
+            return None
+        return self._run(["scancel", *ids])
+
+    def scancel_name(self, name: str) -> CmdResult:
+        return self._run(["scancel", "--me", f"--name={name}"])
+
+
+# ---------------------------------------------------------------------------
+# The existence check (plan §1.1, V1, W1, W2, W3, W6, #14 F1).
+
+
+class Existence(Enum):
+    RUNNING = "found, not ended"
+    ENDED = "found, ended"
+    NOT_FOUND = "not found"
+    INCONCLUSIVE = "inconclusive"
+
+
+@dataclass(frozen=True)
+class ExistenceVerdict:
+    kind: Existence
+    job_id: str | None = None
+    detail: str = ""
+
+
+def existence_verdict(
+    queue_rows: list[QueueRow] | None,
+    acct_rows: list[AcctRow] | None,
+    manifest_exists: bool,
+) -> ExistenceVerdict:
+    """Combines the answers of the existence check for one worker name.
+
+    ``queue_rows``/``acct_rows`` are None when the call failed. A positive
+    answer from any source means found; *ended* additionally needs an
+    answering squeue (a sacct hit alone never means ended, #14 F1).
+    """
+    if queue_rows:
+        live = [r for r in queue_rows if not is_terminal(r.state)]
+        if live:
+            return ExistenceVerdict(Existence.RUNNING, live[0].job_id, live[0].state)
+        row = queue_rows[0]
+        return ExistenceVerdict(Existence.ENDED, row.job_id, row.state)
+    acct_hit = acct_rows[0] if acct_rows else None
+    if acct_hit is not None or manifest_exists:
+        job_id = acct_hit.job_id if acct_hit is not None else None
+        detail = acct_hit.state if acct_hit is not None else "manifest exists"
+        if queue_rows is not None:
+            # squeue answered and does not list it: ended long ago.
+            return ExistenceVerdict(Existence.ENDED, job_id, detail)
+        return ExistenceVerdict(Existence.RUNNING, job_id, detail)
+    if queue_rows is not None and acct_rows is not None:
+        return ExistenceVerdict(Existence.NOT_FOUND)
+    return ExistenceVerdict(Existence.INCONCLUSIVE)
+
+
+@dataclass
+class ExistenceQuery:
+    """One batched existence check for several worker names (W8)."""
+
+    names: list[str]
+    start: float
+    manifest_exists: Mapping[str, bool] = field(default_factory=dict)
+
+    def run(self, cli: SlurmCli) -> dict[str, ExistenceVerdict]:
+        queue, _ = cli.squeue_all_names(self.names)
+        acct, _ = cli.sacct_names(self.names, self.start)
+        result = {}
+        for name in self.names:
+            q = None if queue is None else [r for r in queue if r.name == name]
+            a = None if acct is None else [r for r in acct if r.name == name]
+            result[name] = existence_verdict(
+                q, a, bool(self.manifest_exists.get(name, False))
+            )
+        return result
