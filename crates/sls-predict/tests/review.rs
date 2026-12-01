@@ -181,8 +181,8 @@ fn escalation_raises_the_planned_time() {
     apply_escalation(
         &mut p2,
         &Limits {
-            time_limit_s: None,
             mem_limit_bytes: Some(64 << 30),
+            ..Limits::default()
         },
         Some(2.0),
         &s,

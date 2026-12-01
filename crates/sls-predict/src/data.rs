@@ -52,7 +52,9 @@ pub struct Obs {
 ///
 /// - `ok`: both exact.
 /// - `time_limit`: time > max(wall, limit); memory > peak (cut short).
-/// - `mem_limit`, `oom_killed`: memory > max(peak, limit); time > wall.
+/// - `mem_limit`: memory > max(peak, limit); time > wall.
+/// - `oom_killed` (kernel kill): memory > max(peak, limit) if peak ≥ the
+///   run's own limit, else no memory information; time > wall.
 /// - `interrupted`: both above the measured values.
 pub fn observations(
     outcome: HistoryOutcome,
@@ -74,9 +76,15 @@ pub fn observations(
     match outcome {
         HistoryOutcome::Ok => Some([exact(wall), exact(peak)]),
         HistoryOutcome::TimeLimit => Some([above(wall.max(time_limit_s)), above(peak)]),
-        HistoryOutcome::MemLimit | HistoryOutcome::OomKilled => {
+        HistoryOutcome::MemLimit => Some([above(wall), above(peak.max(mem_limit_bytes as f64))]),
+        // Plan §3.4: a kernel OOM kill says the run needed more than its own
+        // limit only if its peak reached that limit. Otherwise the run gives
+        // no memory information: censored at the memory floor, which the
+        // Tobit E-step imputes as the fitted value (EM for a missing value).
+        HistoryOutcome::OomKilled if peak >= mem_limit_bytes as f64 => {
             Some([above(wall), above(peak.max(mem_limit_bytes as f64))])
         }
+        HistoryOutcome::OomKilled => Some([above(wall), above(MEM_FLOOR_BYTES)]),
         HistoryOutcome::Interrupted => Some([above(wall), above(peak)]),
         HistoryOutcome::Error => None,
     }
@@ -148,6 +156,8 @@ pub(crate) struct Run {
     pub(crate) version: u32,
     pub(crate) factor_group: u32,
     pub(crate) obs: [Obs; 2],
+    /// When the record was written (orders kills and later successes).
+    pub(crate) at: f64,
 }
 
 /// The features of a stored run (see [`HistoryData::run_features`]).
@@ -341,6 +351,7 @@ impl HistoryData {
             version,
             factor_group,
             obs,
+            at: r.at,
         });
         Added::Run
     }

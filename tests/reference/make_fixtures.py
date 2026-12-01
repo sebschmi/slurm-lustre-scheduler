@@ -95,6 +95,8 @@ def to_record(
             rec["outcome"] = "oom_killed" if u < 0.105 else "mem_limit"
             rec["mem_limit_bytes"] = max(int(peak * float(rng.uniform(0.3, 0.9))), 1)
             rec["peak_rss_bytes"] = rec["mem_limit_bytes"]
+            if u < 0.093:  # a kernel kill below the run's own limit
+                rec["peak_rss_bytes"] = rec["mem_limit_bytes"] // 3
             rec["wall_s"] = round(runtime * 0.5, 3)
         elif u < 0.15:
             rec["outcome"] = "interrupted"

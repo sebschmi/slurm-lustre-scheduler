@@ -119,38 +119,46 @@ fn import_history(state_dir: &Path, dry_run: bool, files: &[PathBuf]) -> ExitCod
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    // The random part of the run id is a hash of the imported bytes, so a
-    // second import of the same data is recognised and skipped.
-    let mut contents = Vec::new();
-    for file in files {
-        match std::fs::read(file) {
-            Ok(bytes) => contents.push(bytes),
-            Err(e) => {
-                eprintln!("{}: {e}", file.display());
-                return ExitCode::from(EXIT_INVALID);
-            }
-        }
-    }
-    let hash = sls_predict::import::content_hash(contents.iter().map(Vec::as_slice));
-    let run_id = sls_schema::RunId::from_parts(now.as_secs(), hash);
-    let mut records = Vec::new();
-    for (file, bytes) in files.iter().zip(&contents) {
-        match sls_predict::import::records_from_csv(bytes.as_slice(), &run_id, now.as_secs_f64()) {
-            Ok(mut r) => records.append(&mut r),
-            Err(e) => {
-                eprintln!("{}: {e}", file.display());
-                return ExitCode::from(EXIT_INVALID);
-            }
-        }
-    }
-    // Task ids must be unique across the files of one import.
-    for (i, r) in records.iter_mut().enumerate() {
-        r.task_id = sls_schema::TaskId::new(i as u64 + 1, 1);
-    }
+    // Each file is its own import: the random part of its run id is a hash
+    // of its bytes, so a file imported before is recognised and skipped.
     let history = state_dir.join("history");
+    let mut imports = Vec::new();
+    let mut undated = sls_predict::import::Undated::new();
+    for file in files {
+        let read = std::fs::read(file)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                let hash = sls_predict::import::content_hash([bytes.as_slice()]);
+                let run_id = sls_schema::RunId::from_parts(now.as_secs(), hash);
+                sls_predict::import::read_csv(bytes.as_slice(), &run_id, now.as_secs_f64())
+                    .map(|(records, u)| (run_id, records, u))
+                    .map_err(|e| e.to_string())
+            });
+        match read {
+            Ok((run_id, records, u)) => {
+                undated.extend(u);
+                imports.push((file, run_id, records));
+            }
+            Err(e) => {
+                eprintln!("{}: {e}", file.display());
+                return ExitCode::from(EXIT_INVALID);
+            }
+        }
+    }
+    let all: Vec<_> = imports
+        .iter()
+        .flat_map(|(_, _, r)| r.iter().cloned())
+        .collect();
+    let rules: std::collections::BTreeSet<String> =
+        undated.iter().map(|(r, _)| r.clone()).collect();
+    let existing = sls_predict::import::history_versions(&history, rules);
+    if let Err(e) = sls_predict::import::check_undated(&all, &undated, &existing) {
+        eprintln!("import-history: {e}");
+        return ExitCode::from(EXIT_INVALID);
+    }
     if dry_run {
         let mut by_rule = std::collections::BTreeMap::<&str, usize>::new();
-        for r in &records {
+        for r in &all {
             *by_rule.entry(&r.rule).or_default() += 1;
         }
         for (rule, n) in by_rule {
@@ -158,24 +166,30 @@ fn import_history(state_dir: &Path, dry_run: bool, files: &[PathBuf]) -> ExitCod
         }
         return ExitCode::SUCCESS;
     }
-    match sls_predict::import::write_imported(&history, &records, &run_id, now.as_secs_f64()) {
-        Ok(written) => {
-            for (rule, name, n) in written {
-                match name {
-                    Some(name) => println!(
-                        "{rule}: {n} records -> {}",
-                        history.join(&rule).join(name).display()
-                    ),
-                    None => println!("{rule}: already imported, skipped {n} records"),
+    for (file, run_id, records) in &imports {
+        match sls_predict::import::write_imported(&history, records, run_id, now.as_secs_f64()) {
+            Ok(written) => {
+                for (rule, name, n) in written {
+                    match name {
+                        Some(name) => println!(
+                            "{}: {rule}: {n} records -> {}",
+                            file.display(),
+                            history.join(&rule).join(name).display()
+                        ),
+                        None => println!(
+                            "{}: {rule}: already imported, skipped {n} records",
+                            file.display()
+                        ),
+                    }
                 }
             }
-            ExitCode::SUCCESS
-        }
-        Err(e) => {
-            eprintln!("import-history: {e}");
-            ExitCode::from(EXIT_INVALID)
+            Err(e) => {
+                eprintln!("import-history: {}: {e}", file.display());
+                return ExitCode::from(EXIT_INVALID);
+            }
         }
     }
+    ExitCode::SUCCESS
 }
 
 /// `check <file>`: prints a summary to stdout if the file is valid, else

@@ -38,11 +38,13 @@ TAU2_SINGLE_LEVEL = 1e-2
 TAU2_V_MIN = 0.25
 CALIBRATION_TAU2_MIN = 1e-3
 HETEROGENEITY_MIN_N = 10
-CALIBRATION_IMPUTE_ROUNDS = 10
+CALIBRATION_TOL = 1e-6
+CALIBRATION_MAX_ROUNDS = 500
 WITHIN_DF_MIN = 100
 CONVERGENCE_TOL = 1e-8
 MAX_SWEEPS = 200
 YOUNG_VERSION_RUNS = 200
+ALL_CENSORED_CAP = 2.0
 MILLS_ASYMPTOTIC_FROM = 35.0
 TARGETS = ("time", "mem")
 
@@ -56,6 +58,14 @@ def mills(alpha: float) -> float:
         return pdf / sf
     a2 = alpha * alpha
     return alpha * (1.0 + 1.0 / a2 - 2.0 / (a2 * a2) + 10.0 / (a2 * a2 * a2))
+
+
+def truncated_variance(alpha: float) -> float:
+    """Var[Z | Z > alpha] for Z ~ N(0, 1)."""
+    if alpha < MILLS_ASYMPTOTIC_FROM:
+        lam = mills(alpha)
+        return max(0.0, 1.0 + alpha * lam - lam * lam)
+    return 1.0 / (alpha * alpha)
 
 
 def z_of(q: float) -> float:
@@ -74,9 +84,16 @@ def target_values(rec: dict[str, Any]) -> dict[str, tuple[float, bool]] | None:
     if outcome == "time_limit":
         bound = max(wall, float(rec["time_limit_s"]))
         return {"time": (math.log(bound), True), "mem": (math.log(peak), True)}
-    if outcome in ("mem_limit", "oom_killed"):
+    if outcome == "mem_limit" or (
+        outcome == "oom_killed" and peak >= float(rec["mem_limit_bytes"])
+    ):
         bound = max(peak, float(rec["mem_limit_bytes"]))
         return {"time": (math.log(wall), True), "mem": (math.log(bound), True)}
+    if outcome == "oom_killed":  # below its own limit: no memory information
+        return {
+            "time": (math.log(wall), True),
+            "mem": (math.log(MEM_FLOOR_BYTES), True),
+        }
     if outcome == "interrupted":
         return {"time": (math.log(wall), True), "mem": (math.log(peak), True)}
     raise ValueError(outcome)
@@ -243,7 +260,10 @@ class Model:
                 f = (mu + total)[cens]
                 sd = np.sqrt(var[cens])
                 alpha = (bound - f) / sd
-                y[cens] = f + sd * np.array([mills(a) for a in alpha])
+                imp = f + sd * np.array([mills(a) for a in alpha])
+                if cens.all():  # no exact run: cap (ALL_CENSORED_CAP)
+                    imp = np.minimum(imp, bound + math.log(ALL_CENSORED_CAP))
+                y[cens] = imp
             # 2. the intercept
             mu = float(np.mean(y - total))
             # 3./4. the blocks in order
@@ -363,39 +383,54 @@ class Model:
         return mu, var
 
     def _calibration_from(
-        self, t: str, r: np.ndarray, expected: np.ndarray
+        self, t: str, r: np.ndarray, expected: np.ndarray, extra_sq: float
     ) -> tuple[float, float]:
+        """(shift, variance) from residuals r; extra_sq is added to sum(r^2)
+        (the conditional variances of imputed runs)."""
         fit = self.fit[t]
         n = len(r)
         if n == 0:
             return 0.0, fit["tau2_v"]
         tau2 = max(fit["tau2_v"], CALIBRATION_TAU2_MIN)
         sigma2 = fit["sigma2"]
+        mean = float(r.mean())
         w = n * tau2 / (n * tau2 + sigma2)
-        delta = float(w * r.mean())
+        delta = w * mean
         dv = float(tau2 * sigma2 / (n * tau2 + sigma2))
         extra = 0.0
         if n >= HETEROGENEITY_MIN_N:
-            extra = max(0.0, float(np.mean((r - delta) ** 2)) - float(expected.mean()))
+            m2 = (float(np.sum(r * r)) + extra_sq) / n
+            spread = m2 - 2.0 * delta * mean + delta * delta
+            extra = max(0.0, spread - float(expected.mean()))
         return delta, dv + extra
 
     def calibration_state(self, t: str, key: Any) -> tuple[float, float]:
-        """eval §6; censored runs (residual bounds) are imputed as
-        E[r | r > bound] under N(delta, expected + var) of the current state,
-        starting from the prior, for CALIBRATION_IMPUTE_ROUNDS rounds."""
+        """eval §6; censored runs (residual bounds) are imputed by EM under
+        N(delta, expected + var) of the current state: E[r | r > b] into the
+        sum, its square plus Var[r | r > b] into the sum of squares; from the
+        prior until |d delta| < CALIBRATION_TOL, at most
+        CALIBRATION_MAX_ROUNDS rounds."""
         entries = self.calibration[t].get(key, [])
         r = np.array([e[0] for e in entries], dtype=float)
         expected = np.array([e[1] for e in entries], dtype=float)
         cens = np.array([e[2] for e in entries], dtype=bool)
         if not cens.any():
-            return self._calibration_from(t, r, expected)
+            return self._calibration_from(t, r, expected, 0.0)
         delta, var = 0.0, self.fit[t]["tau2_v"]
-        for _ in range(CALIBRATION_IMPUTE_ROUNDS):
+        for _ in range(CALIBRATION_MAX_ROUNDS):
             imp = r.copy()
+            extra_sq = 0.0
             for i in np.nonzero(cens)[0]:
-                sd = math.sqrt(expected[i] + var)
-                imp[i] = delta + sd * mills((r[i] - delta) / sd)
-            delta, var = self._calibration_from(t, imp, expected)
+                s2 = expected[i] + var
+                sd = math.sqrt(s2)
+                a = (r[i] - delta) / sd
+                imp[i] = delta + sd * mills(a)
+                extra_sq += s2 * truncated_variance(a)
+            d, v = self._calibration_from(t, imp, expected, extra_sq)
+            done = abs(d - delta) < CALIBRATION_TOL
+            delta, var = d, v
+            if done:
+                break
         return delta, var
 
     def observe(self, records: list[dict[str, Any]]) -> None:

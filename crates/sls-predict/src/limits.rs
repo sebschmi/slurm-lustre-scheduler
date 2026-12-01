@@ -6,7 +6,7 @@ use sls_schema::protocol::{
     Prediction,
 };
 
-use crate::model::{LogNormal, ModelPrediction};
+use crate::model::{LogNormal, ModelPrediction, CENSORED_FLOOR_FACTOR};
 use crate::special;
 
 /// The log-scale sd of a cold-start time prediction.
@@ -172,10 +172,16 @@ pub fn prediction(
         (time, limit_bytes(mem, s.mem_cap_bytes))
     };
     let overhead = overhead_mean.unwrap_or(DEFAULT_OVERHEAD_S);
-    let planned = match s.plan_time_statistic {
+    let mut planned = match s.plan_time_statistic {
         PlanTimeStatistic::Mean => p.time.mean(),
         PlanTimeStatistic::Median => p.time.median(),
     };
+    // A cell with an unresolved time kill: the run takes longer than that
+    // bound (consistent with the planned time after an escalation).
+    if let Some(floor) = p.time_floor {
+        let bound = floor / CENSORED_FLOOR_FACTOR;
+        planned = planned.max(lognormal_mean_above(p.time.mu, p.time.sd, bound));
+    }
     let admission_mem_bytes = match s.admission_memory {
         AdmissionMemory::Limit => mem_limit_bytes,
         AdmissionMemory::Median => limit_bytes(p.mem.median(), mem_limit_bytes),
@@ -276,11 +282,13 @@ impl Escalation {
             LimitKind::Time => {
                 let new = escalate(old_limit, peak, s.time_cap_s)?;
                 self.limits.time_limit_s = Some(new);
+                self.limits.time_exceeded_s = Some(old_limit.max(peak));
             }
             LimitKind::Mem => {
                 let cap = mem_cap_whole_mib(s);
                 let new = escalate(old_limit, peak, cap as f64)?;
                 self.limits.mem_limit_bytes = Some(limit_bytes(new, cap));
+                self.limits.mem_exceeded_bytes = Some(old_limit.max(peak).ceil().max(1.0) as u64);
             }
         }
         self.retries += 1;
@@ -292,9 +300,9 @@ impl Escalation {
 /// the escalated value and the current prediction (S9). With
 /// `AdmissionMemory::Limit`, the admission memory follows the memory limit.
 ///
-/// After a time escalation the run is known to take longer than the limit
-/// it hit, L = escalated / 2 (escalation doubles max(old limit, peak), and a
-/// time-killed run's wall time is its limit). The planned time becomes
+/// After a time escalation the run is known to take longer than
+/// L = `time_exceeded_s` = max(the limit it hit, its wall time); without it
+/// (an older caller), L = escalated / 2. The planned time becomes
 /// min(new limit, max(planned, E[T | T > L], L)) + overhead, with the
 /// prediction's log-normal time distribution and the rule's mean overhead
 /// (`overhead_mean`, as for [`prediction`]).
@@ -307,7 +315,9 @@ pub fn apply_escalation(
     if let Some(t) = escalated.time_limit_s {
         p.time_limit_s = p.time_limit_s.max(t);
         let overhead = overhead_mean.unwrap_or(DEFAULT_OVERHEAD_S);
-        let hit = t / LIMIT_ESCALATION_FACTOR;
+        let hit = escalated
+            .time_exceeded_s
+            .unwrap_or(t / LIMIT_ESCALATION_FACTOR);
         let planned = (p.planned_time_s - overhead).max(0.0);
         let above = lognormal_mean_above(p.time.median.ln(), p.time.sd_log, hit);
         p.planned_time_s = planned.max(above).max(hit).min(p.time_limit_s) + overhead;
@@ -394,6 +404,7 @@ mod tests {
         let esc = Limits {
             time_limit_s: Some(predicted_time / 2.0),
             mem_limit_bytes: Some(p.mem_limit_bytes * 3),
+            ..Limits::default()
         };
         apply_escalation(&mut p, &esc, None, &s);
         assert_eq!(p.time_limit_s, predicted_time);

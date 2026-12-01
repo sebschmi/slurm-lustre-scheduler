@@ -249,8 +249,10 @@ pub(crate) struct Calibration {
     pub(crate) state: Option<(f64, f64)>,
 }
 
-/// Rounds of the Tobit imputation of censored calibration runs.
-pub const CALIBRATION_IMPUTE_ROUNDS: usize = 10;
+/// The EM of censored calibration runs stops when δ moves less than this,
+/// or after [`CALIBRATION_MAX_ROUNDS`] rounds.
+pub const CALIBRATION_TOL: f64 = 1e-6;
+pub const CALIBRATION_MAX_ROUNDS: usize = 500;
 
 impl Calibration {
     pub(crate) fn new(version: &str, factor_group: &str) -> Self {
@@ -325,23 +327,33 @@ impl TargetFit {
     }
 
     /// (shift, variance) of a calibrated version. Censored runs are imputed
-    /// as E[r | r > bound] under N(δ, expected + variance) of the current
-    /// state, starting from the prior, for a fixed number of rounds.
+    /// by EM: with s² = expected + variance of the current state and
+    /// a = (bound − δ)/s, a run contributes δ + s·λ(a) to Σr and that squared
+    /// plus s²·Var[Z | Z > a] to Σr². It starts from the prior and iterates
+    /// until |Δδ| < [`CALIBRATION_TOL`], at most [`CALIBRATION_MAX_ROUNDS`]
+    /// rounds.
     pub(crate) fn calibration_state(&self, c: &Calibration) -> (f64, f64) {
         let n = c.n();
         if c.censored.is_empty() {
             return self.calibration_from_sums(n, c.sum_r, c.sum_r2, c.sum_expected);
         }
         let (mut delta, mut var) = (0.0, self.tau2_v);
-        for _ in 0..CALIBRATION_IMPUTE_ROUNDS {
+        for _ in 0..CALIBRATION_MAX_ROUNDS {
             let (mut sr, mut sr2) = (c.sum_r, c.sum_r2);
             for &(bound, expected) in &c.censored {
-                let sd = (expected + var).sqrt();
-                let r = delta + sd * crate::special::inverse_mills((bound - delta) / sd);
+                let s2 = expected + var;
+                let sd = s2.sqrt();
+                let a = (bound - delta) / sd;
+                let r = delta + sd * crate::special::inverse_mills(a);
                 sr += r;
-                sr2 += r * r;
+                sr2 += r * r + s2 * crate::special::truncated_variance(a);
             }
-            (delta, var) = self.calibration_from_sums(n, sr, sr2, c.sum_expected);
+            let (d, v) = self.calibration_from_sums(n, sr, sr2, c.sum_expected);
+            let done = (d - delta).abs() < CALIBRATION_TOL;
+            (delta, var) = (d, v);
+            if done {
+                break;
+            }
         }
         (delta, var)
     }
