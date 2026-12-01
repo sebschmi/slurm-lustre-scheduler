@@ -70,3 +70,7 @@ mypy
 PYTHONPATH=python pytest              # against the source tree
 SLS_REQUIRE_WHEEL=1 pytest            # against the installed wheel
 ```
+
+## License
+
+BSD 2-Clause, see [LICENSE](LICENSE).

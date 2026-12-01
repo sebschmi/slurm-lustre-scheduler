@@ -6,25 +6,32 @@
 //!   [`sls_predict::Predictor`]) and handles one event at a time: request
 //!   lines, history loaded, fit finished. It never waits for a fit, so a
 //!   `pack` is answered with the models installed at that moment.
-//! - **reader**: reads stdin lines; EOF ends the server.
+//! - **reader**: reads stdin lines (at most [`MAX_LINE_BYTES`], UTF-8); EOF
+//!   ends the server.
 //! - **loader** (not with `--no-history`): for each rule seen for the first
 //!   time, restores `history/<rule>/model.json` (predictions until the first
 //!   fit), then reads and indexes the rule's history (run files named by
 //!   `runs/active.jsonl`, then `compacted.json`); also writes `model.json`
-//!   after each fit (write + rename).
+//!   after each fit (write + rename). A panic or error while loading a rule
+//!   is logged and the rule gets empty history, so nothing waits for it.
 //! - **fitter**: runs fits one at a time. A rule is fitted once its history
 //!   is read, and refitted after `observe` brought new data, at most every
 //!   max(10 s, 2 × its last fit time) [plan choice: bounds the CPU use on
 //!   the login node; `observe` already updates the version calibration at
-//!   once].
+//!   once]. A panicking fit is logged and the rule keeps its model.
 //!
 //! With `--no-history` there are no reads, writes or fits: cold-start
 //! predictions only, and rule 5 (calibration) is off since it could not
 //! improve them.
+//!
+//! Logging (stderr, prefix `slurm-lustre-scheduler plan:`): errors and
+//! warnings always; one info line per completed calibration; debug lines
+//! (calibration draws, fit times) only with `SLS_PLAN_DEBUG=1`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -32,33 +39,62 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use sls_pack::{CalibrationOracle, GroupKey, Planner};
-use sls_predict::store::read_rule_history;
+use sls_pack::{CalibrationOracle, GroupKey, Level, Planner};
+use sls_predict::store::{read_history_file, read_pointer, run_file_name};
 use sls_predict::{
     FitJob, FitOptions, FitResult, HistoryData, PredictSettings, Predictor, RuleModel,
 };
-use sls_schema::history::ModelSnapshot;
+use sls_schema::history::{HistoryRecord, ModelSnapshot};
 use sls_schema::index::{ActiveEvent, ActiveLine};
 use sls_schema::jsonl::{read_self_describing, to_line};
 use sls_schema::protocol::{
     Features, HelloOp, HelloReply, HelloRequest, Limits, PlanReply, PlanRequest, Prediction,
     TaskPrediction,
 };
-use sls_schema::{parse_enveloped, parse_line, to_canonical, RunId};
+use sls_schema::{parse_enveloped, parse_line, to_canonical, RunId, Validate};
 
 /// Exit status after a failed `hello` (unreadable, invalid, or EOF first).
 pub const EXIT_BAD_HELLO: u8 = 1;
 /// Exit status when stdin cannot be read or stdout cannot be written.
 pub const EXIT_IO: u8 = 3;
+/// The longest request line accepted (an `add` of 50 000 tasks is ~25 MB).
+pub const MAX_LINE_BYTES: usize = 64 << 20;
 
 /// The smallest pause between two fits of a rule. The environment variable
 /// `SLS_PLAN_MIN_REFIT_S` overrides it (tests).
 const MIN_REFIT_INTERVAL_S: f64 = 10.0;
+/// How long the exit waits for the loader (pending `model.json` writes).
+const EXIT_WAIT: Duration = Duration::from_secs(5);
 
 const LOG: &str = "slurm-lustre-scheduler plan";
 
+fn debug_enabled() -> bool {
+    std::env::var("SLS_PLAN_DEBUG").is_ok_and(|v| v == "1")
+}
+
+fn log(level: Level, message: &str) {
+    if level == Level::Debug && !debug_enabled() {
+        return;
+    }
+    let tag = match level {
+        Level::Debug => "debug: ",
+        Level::Info => "",
+        Level::Warning => "warning: ",
+        Level::Error => "error: ",
+    };
+    eprintln!("{LOG}: {tag}{message}");
+}
+
+/// Fault injection for the tests of the loader and fitter threads
+/// (`SLS_PLAN_FAULT` = `loader-panic`, `loader-stall`, `fit-panic`).
+fn fault(name: &str) -> bool {
+    std::env::var("SLS_PLAN_FAULT").is_ok_and(|v| v.split(',').any(|f| f == name))
+}
+
 enum Event {
     Line(String),
+    /// A line that is too long or not UTF-8.
+    BadLine(String),
     Eof,
     InputError(io::Error),
     Snapshot {
@@ -73,6 +109,9 @@ enum Event {
         result: FitResult,
         seconds: f64,
     },
+    FitFailed {
+        rule: String,
+    },
 }
 
 enum IoJob {
@@ -86,7 +125,6 @@ struct Rule {
     fitting: bool,
     want_fit: bool,
     next_fit: Option<Instant>,
-    fits: u32,
 }
 
 /// Rule 5's oracle: a group needs calibration while it has fewer runs than
@@ -155,7 +193,7 @@ impl<W: Write> Server<W> {
         let line = match to_line(reply) {
             Ok(line) => line,
             Err(e) => {
-                eprintln!("{LOG}: internal error, invalid reply: {e}");
+                log(Level::Error, &format!("internal error, invalid reply: {e}"));
                 let fallback = PlanReply::Error {
                     id: reply.id(),
                     message: format!("internal error: invalid reply: {e}"),
@@ -166,7 +204,7 @@ impl<W: Write> Server<W> {
         match self.out.write_all(&line).and_then(|()| self.out.flush()) {
             Ok(()) => Flow::Continue,
             Err(e) => {
-                eprintln!("{LOG}: cannot write the reply: {e}");
+                log(Level::Error, &format!("cannot write the reply: {e}"));
                 self.status = EXIT_IO;
                 Flow::Stop
             }
@@ -237,12 +275,21 @@ impl<W: Write> Server<W> {
             .min()
     }
 
+    fn fit_ended(&mut self, rule: &str, pause: Duration) {
+        self.fit_busy = false;
+        if let Some(r) = self.rules.get_mut(rule) {
+            r.fitting = false;
+            r.next_fit = Some(Instant::now() + pause);
+        }
+    }
+
     fn on_event(&mut self, event: Event) -> Flow {
         match event {
             Event::Line(line) => return self.on_line(&line),
+            Event::BadLine(message) => return self.send(&PlanReply::Error { id: None, message }),
             Event::Eof => return Flow::Stop,
             Event::InputError(e) => {
-                eprintln!("{LOG}: cannot read stdin: {e}");
+                log(Level::Error, &format!("cannot read stdin: {e}"));
                 self.status = EXIT_IO;
                 return Flow::Stop;
             }
@@ -264,23 +311,29 @@ impl<W: Write> Server<W> {
             Event::Fitted { result, seconds } => {
                 let rule = result.rule.clone();
                 let again = self.predictor.install(result);
-                self.fit_busy = false;
                 self.dirty.insert(rule.clone());
                 let pause = self.min_refit.max(Duration::from_secs_f64(2.0 * seconds));
+                self.fit_ended(&rule, pause);
                 if let Some(r) = self.rules.get_mut(&rule) {
-                    r.fitting = false;
-                    r.fits += 1;
-                    r.next_fit = Some(Instant::now() + pause);
                     r.want_fit |= again;
-                    if r.fits == 1 {
-                        eprintln!("{LOG}: rule {rule}: first fit took {seconds:.2} s");
-                    }
                 }
+                log(
+                    Level::Debug,
+                    &format!("rule {rule}: fit took {seconds:.2} s"),
+                );
                 if let (Some(io), Some(snapshot)) =
                     (&self.io, self.predictor.snapshot(&rule, unix_now()))
                 {
                     let _ = io.send(IoJob::Write(rule, Box::new(snapshot)));
                 }
+            }
+            Event::FitFailed { rule } => {
+                log(
+                    Level::Error,
+                    &format!("rule {rule}: the fit failed (panic); the rule keeps its model"),
+                );
+                let pause = self.min_refit;
+                self.fit_ended(&rule, pause);
             }
         }
         Flow::Continue
@@ -317,17 +370,31 @@ impl<W: Write> Server<W> {
         let ack = Ok((PlanReply::Ack { id }, false));
         match request {
             PlanRequest::Add { tasks, .. } => {
+                // A task the co-process cannot plan is refused alone: it is
+                // missing from the reply's predictions, with an error on
+                // stderr naming it (P5-6); the plugin reports it as failed.
                 let max = self.planner.pack.max_worker_cores;
-                if let Some(t) = tasks.iter().find(|t| t.features.threads > max) {
-                    return Err(error(format!(
-                        "task {}: threads {} exceed max_worker_cores {max}",
-                        t.task_id, t.features.threads
-                    )));
-                }
                 let mut predictions = Vec::with_capacity(tasks.len());
                 for task in tasks {
+                    if task.features.threads > max {
+                        log(
+                            Level::Error,
+                            &format!(
+                                "task {} refused: threads {} exceed max_worker_cores {max}",
+                                task.task_id, task.features.threads
+                            ),
+                        );
+                        continue;
+                    }
                     self.discover(&task.features.rule);
                     let prediction = self.predict(&task.features, task.escalated.as_ref());
+                    if let Err(e) = prediction.validate() {
+                        log(
+                            Level::Error,
+                            &format!("task {} refused: invalid prediction: {e}", task.task_id),
+                        );
+                        continue;
+                    }
                     predictions.push(TaskPrediction {
                         task_id: task.task_id.clone(),
                         prediction: prediction.clone(),
@@ -346,7 +413,19 @@ impl<W: Write> Server<W> {
                 let Some(task) = self.planner.task(&task_id) else {
                     return Err(error(format!("unknown task {task_id}")));
                 };
-                let prediction = self.predict(&task.features.clone(), escalated.as_ref());
+                let mut prediction = self.predict(&task.features.clone(), escalated.as_ref());
+                if let Err(e) = prediction.validate() {
+                    // As for re-predictions: keep the old one (R2-2).
+                    log(
+                        Level::Error,
+                        &format!("task {task_id}: invalid prediction after update, kept the old one: {e}"),
+                    );
+                    prediction = self
+                        .planner
+                        .prediction(&task_id)
+                        .expect("known task")
+                        .clone();
+                }
                 self.planner
                     .update(&task_id, flags, not_before, escalated, prediction);
                 ack
@@ -382,11 +461,13 @@ impl<W: Write> Server<W> {
                     let predictor = &self.predictor;
                     let settings = &predictor.settings;
                     self.planner.repredict(|t| {
-                        dirty.contains(&t.features.rule).then(|| {
-                            let clamped =
-                                t.escalated.as_ref().map(|e| clamp_escalated(e, settings));
-                            predictor.predict_escalated(&t.features, clamped.as_ref())
-                        })
+                        if !dirty.contains(&t.features.rule) {
+                            return None;
+                        }
+                        let clamped = t.escalated.as_ref().map(|e| clamp_escalated(e, settings));
+                        let p = predictor.predict_escalated(&t.features, clamped.as_ref());
+                        // Keep the old prediction rather than an invalid one.
+                        p.validate().is_ok().then_some(p)
                     });
                 }
                 let oracle = Oracle {
@@ -395,25 +476,24 @@ impl<W: Write> Server<W> {
                     no_history: self.no_history,
                 };
                 let out = self.planner.pack(now, &running, inbox_quiet, &oracle);
-                for m in &out.messages {
-                    eprintln!("{LOG}: {m}");
+                for (level, m) in &out.messages {
+                    log(*level, m);
                 }
                 let reply = PlanReply::Pack {
                     id,
-                    workers: out.workers,
-                    changed_predictions: out.changed_predictions,
+                    workers: out.workers.clone(),
+                    changed_predictions: out.changed_predictions.clone(),
                     model_token: self.predictor.token(),
-                    state_changes: out.state_changes,
+                    state_changes: out.state_changes.clone(),
                 };
                 if let Err(e) = to_canonical(&reply) {
-                    // Never strand tasks in `submitting`.
-                    if let PlanReply::Pack { workers, .. } = &reply {
-                        let ids: Vec<_> = workers
-                            .iter()
-                            .flat_map(|w| w.tasks.iter().map(|t| t.task_id.clone()))
-                            .collect();
-                        self.planner.release(&ids, None);
-                    }
+                    // Never strand tasks in `submitting` or lose state
+                    // changes: undo, and send them with the next pack.
+                    self.planner.requeue(out);
+                    log(
+                        Level::Error,
+                        &format!("internal error: invalid pack reply: {e}"),
+                    );
                     return Err(error(format!("internal error: invalid pack reply: {e}")));
                 }
                 Ok((reply, false))
@@ -461,7 +541,7 @@ fn run_ids(state_dir: &Path, own: &RunId) -> Vec<RunId> {
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => eprintln!("{LOG}: cannot read runs/active.jsonl: {e}"),
+        Err(e) => log(Level::Error, &format!("cannot read runs/active.jsonl: {e}")),
     }
     if !ids.contains(own) {
         ids.push(own.clone());
@@ -475,7 +555,7 @@ fn read_snapshot(rule_dir: &Path, rule: &str) -> Option<RuleModel> {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
         Err(e) => {
-            eprintln!("{LOG}: {}: {e}", path.display());
+            log(Level::Error, &format!("{}: {e}", path.display()));
             return None;
         }
     };
@@ -491,29 +571,132 @@ fn read_snapshot(rule_dir: &Path, rule: &str) -> Option<RuleModel> {
     match restored {
         Ok(model) => Some(model),
         Err(e) => {
-            eprintln!("{LOG}: {}: ignored: {e}", path.display());
+            log(Level::Warning, &format!("{}: ignored: {e}", path.display()));
             None
         }
     }
 }
 
+/// Reads a rule's history like `sls_predict::store::read_rule_history`
+/// (run files, then the compacted files; deduplicated), checking `stop`
+/// between files and logging one line per file with skipped lines.
+fn read_history(rule_dir: &Path, runs: &[RunId], stop: &AtomicBool) -> Vec<HistoryRecord> {
+    let mut files: Vec<PathBuf> = runs
+        .iter()
+        .map(|r| rule_dir.join(run_file_name(r)))
+        .collect();
+    let mut records = Vec::new();
+    let read = |path: &Path, records: &mut Vec<HistoryRecord>| match read_history_file(path) {
+        Ok(None) => {}
+        Ok(Some((mut recs, torn, invalid))) => {
+            if torn + invalid.len() > 0 {
+                log(
+                    Level::Warning,
+                    &format!(
+                        "{}: skipped {} torn and {} invalid lines{}",
+                        path.display(),
+                        torn,
+                        invalid.len(),
+                        invalid
+                            .first()
+                            .map(|(e, _)| format!(" (first: {e})"))
+                            .unwrap_or_default()
+                    ),
+                );
+            }
+            records.append(&mut recs);
+        }
+        Err(e) => log(Level::Error, &format!("{}: {e}", path.display())),
+    };
+    for path in files.drain(..) {
+        if stop.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        read(&path, &mut records);
+    }
+    match read_pointer(rule_dir) {
+        Ok(Some(pointer)) => {
+            for name in &pointer.files {
+                if stop.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                read(&rule_dir.join(name), &mut records);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => log(Level::Error, &e.to_string()),
+    }
+    sls_schema::history::dedup_history(records)
+}
+
+/// Writes `model.json` by write + rename; the temporary file is named by
+/// the run and the pid, so no two co-processes share it, and is removed if
+/// the write fails. (Stale temporary files of crashed co-processes are not
+/// searched for: that would list the directory, which plan §5.3 forbids.)
 fn write_snapshot(rule_dir: &Path, run_id: &RunId, snapshot: &ModelSnapshot) -> io::Result<()> {
     let text = to_canonical(snapshot).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     fs::create_dir_all(rule_dir)?;
-    let tmp = rule_dir.join(format!(".model.json.{run_id}.tmp"));
-    {
+    let tmp = rule_dir.join(format!(".model.json.{run_id}.{}.tmp", std::process::id()));
+    let result = (|| {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.write_all(b"\n")?;
         f.sync_all()?;
+        fs::rename(&tmp, rule_dir.join("model.json"))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::rename(&tmp, rule_dir.join("model.json"))
+    result
+}
+
+fn load_rule(
+    history: &Path,
+    rule: &str,
+    runs: &mut Option<Vec<RunId>>,
+    state_dir: &Path,
+    run_id: &RunId,
+    stop: &AtomicBool,
+    events: &Sender<Event>,
+) -> bool {
+    if fault("loader-panic") {
+        panic!("injected loader panic");
+    }
+    if fault("loader-stall") {
+        while !stop.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        return true;
+    }
+    let valid = sls_predict::import::is_rule_dir_name(rule);
+    let dir = history.join(rule);
+    let model = valid.then(|| read_snapshot(&dir, rule)).flatten();
+    if events
+        .send(Event::Snapshot {
+            rule: rule.to_owned(),
+            model,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    let mut data = HistoryData::new(rule.to_owned());
+    if valid {
+        let ids = runs.get_or_insert_with(|| run_ids(state_dir, run_id));
+        data.extend(&read_history(&dir, ids, stop));
+    }
+    events
+        .send(Event::History {
+            rule: rule.to_owned(),
+            data,
+        })
+        .is_ok()
 }
 
 fn loader(
     state_dir: PathBuf,
     run_id: RunId,
-    stopping: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
     jobs: Receiver<IoJob>,
     events: Sender<Event>,
 ) {
@@ -521,36 +704,34 @@ fn loader(
     let mut runs: Option<Vec<RunId>> = None;
     for job in jobs {
         match job {
-            IoJob::Load(_) if stopping.load(Ordering::Relaxed) => {}
+            IoJob::Load(_) if stop.load(Ordering::Relaxed) => {}
             IoJob::Load(rule) => {
-                let valid = sls_predict::import::is_rule_dir_name(&rule);
-                let dir = history.join(&rule);
-                let model = valid.then(|| read_snapshot(&dir, &rule)).flatten();
-                if events
-                    .send(Event::Snapshot {
-                        rule: rule.clone(),
-                        model,
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-                let mut data = HistoryData::new(rule.clone());
-                if valid {
-                    let ids = runs.get_or_insert_with(|| run_ids(&state_dir, &run_id));
-                    let (records, report) = read_rule_history(&dir, ids);
-                    for (path, e) in report.bad_files.iter().chain(&report.bad_lines) {
-                        eprintln!("{LOG}: {}: {e}", path.display());
+                let loaded = catch_unwind(AssertUnwindSafe(|| {
+                    load_rule(
+                        &history, &rule, &mut runs, &state_dir, &run_id, &stop, &events,
+                    )
+                }));
+                match loaded {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(_) => {
+                        log(
+                            Level::Error,
+                            &format!("rule {rule}: reading the history failed (panic); using none"),
+                        );
+                        let data = HistoryData::new(rule.clone());
+                        if events.send(Event::History { rule, data }).is_err() {
+                            return;
+                        }
                     }
-                    data.extend(&records);
-                }
-                if events.send(Event::History { rule, data }).is_err() {
-                    return;
                 }
             }
             IoJob::Write(rule, snapshot) => {
                 if let Err(e) = write_snapshot(&history.join(&rule), &run_id, &snapshot) {
-                    eprintln!("{LOG}: rule {rule}: cannot write model.json: {e}");
+                    log(
+                        Level::Error,
+                        &format!("rule {rule}: cannot write model.json: {e}"),
+                    );
                 }
             }
         }
@@ -559,13 +740,59 @@ fn loader(
 
 fn fitter(jobs: Receiver<FitJob>, events: Sender<Event>) {
     for job in jobs {
+        let rule = job.rule.clone();
         let start = Instant::now();
-        let result = job.run();
-        let seconds = start.elapsed().as_secs_f64();
-        if events.send(Event::Fitted { result, seconds }).is_err() {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if fault("fit-panic") {
+                panic!("injected fit panic");
+            }
+            job.run()
+        }));
+        let event = match result {
+            Ok(result) => Event::Fitted {
+                result,
+                seconds: start.elapsed().as_secs_f64(),
+            },
+            Err(_) => Event::FitFailed { rule },
+        };
+        if events.send(event).is_err() {
             return;
         }
     }
+}
+
+/// Reads one line of at most [`MAX_LINE_BYTES`]: `Ok(None)` at EOF;
+/// `Err(message)` for a line that is too long (the rest of it is skipped)
+/// or not UTF-8.
+fn read_request_line<R: BufRead>(input: &mut R) -> io::Result<Option<Result<String, String>>> {
+    let mut buf = Vec::new();
+    let n = input
+        .by_ref()
+        .take(MAX_LINE_BYTES as u64 + 1)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.last() != Some(&b'\n') && buf.len() > MAX_LINE_BYTES {
+        // Skip the rest of the line.
+        let mut rest = Vec::new();
+        loop {
+            rest.clear();
+            let m = input.by_ref().take(1 << 20).read_until(b'\n', &mut rest)?;
+            if m == 0 || rest.last() == Some(&b'\n') {
+                break;
+            }
+        }
+        return Ok(Some(Err(format!(
+            "request line longer than {MAX_LINE_BYTES} bytes"
+        ))));
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Ok(Some(
+        String::from_utf8(buf).map_err(|e| format!("request line is not UTF-8: {e}")),
+    ))
 }
 
 /// Serves the protocol until `shutdown` or EOF on `input`. Returns the exit
@@ -575,25 +802,32 @@ where
     R: BufRead + Send + 'static,
     W: Write,
 {
-    let mut first = String::new();
-    match input.read_line(&mut first) {
-        Ok(0) => {
-            eprintln!("{LOG}: stdin closed before hello");
+    let first = match read_request_line(&mut input) {
+        Ok(None) => {
+            log(Level::Error, "stdin closed before hello");
             return EXIT_BAD_HELLO;
         }
-        Ok(_) => {}
-        Err(e) => {
-            eprintln!("{LOG}: cannot read hello: {e}");
+        Ok(Some(Ok(line))) => line,
+        Ok(Some(Err(e))) => {
+            log(Level::Error, &format!("invalid hello: {e}"));
             return EXIT_BAD_HELLO;
         }
-    }
-    let hello = match parse_enveloped::<HelloRequest>(first.trim_end_matches(['\n', '\r'])) {
-        Ok(h) => h,
         Err(e) => {
-            eprintln!("{LOG}: invalid hello: {e}");
+            log(Level::Error, &format!("cannot read hello: {e}"));
             return EXIT_BAD_HELLO;
         }
     };
+    let hello = match parse_enveloped::<HelloRequest>(&first) {
+        Ok(h) => h,
+        Err(e) => {
+            log(Level::Error, &format!("invalid hello: {e}"));
+            return EXIT_BAD_HELLO;
+        }
+    };
+    if let Err(e) = sls_pack::pack::check_settings(&hello.settings) {
+        log(Level::Error, &format!("invalid hello: settings: {e}"));
+        return EXIT_BAD_HELLO;
+    }
     let reply = HelloReply {
         op: HelloOp,
         format: Default::default(),
@@ -616,26 +850,16 @@ where
         let tx = events_tx.clone();
         thread::Builder::new()
             .name("plan-stdin".into())
-            .spawn(move || {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match input.read_line(&mut line) {
-                        Ok(0) => {
-                            let _ = tx.send(Event::Eof);
-                            return;
-                        }
-                        Ok(_) => {
-                            let text = line.trim_end_matches(['\n', '\r']).to_owned();
-                            if tx.send(Event::Line(text)).is_err() {
-                                return;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Event::InputError(e));
-                            return;
-                        }
-                    }
+            .spawn(move || loop {
+                let event = match read_request_line(&mut input) {
+                    Ok(None) => Event::Eof,
+                    Ok(Some(Ok(line))) => Event::Line(line),
+                    Ok(Some(Err(message))) => Event::BadLine(message),
+                    Err(e) => Event::InputError(e),
+                };
+                let last = matches!(event, Event::Eof | Event::InputError(_));
+                if tx.send(event).is_err() || last {
+                    return;
                 }
             })
             .expect("spawn the stdin thread");
@@ -705,12 +929,17 @@ where
             break;
         }
     }
-    // Let pending model.json writes finish (pending reads are skipped); a
-    // running fit is abandoned.
+    // Let pending model.json writes finish (pending and running history
+    // reads stop), for at most EXIT_WAIT; a running fit is abandoned.
     stopping.store(true, Ordering::Relaxed);
     drop(server.io.take());
     if let Some(h) = loader_handle {
-        let _ = h.join();
+        let (done_tx, done) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = h.join();
+            let _ = done_tx.send(());
+        });
+        let _ = done.recv_timeout(EXIT_WAIT);
     }
     server.status
 }

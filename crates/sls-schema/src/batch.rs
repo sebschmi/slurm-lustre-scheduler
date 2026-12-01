@@ -81,6 +81,21 @@ pub struct WorkerSpec {
     /// KillWait of 30 s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sigterm_wait_s: Option<f64>,
+    /// Which tasks get `tasks/<task_id>.out|.err` copied from the worker's
+    /// output streams (Q8 (ii)); default `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_output_files: Option<TaskOutputFiles>,
+}
+
+/// Which tasks get per-task output files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOutputFiles {
+    /// Tasks with any outcome other than `ok`.
+    #[default]
+    Failed,
+    /// Every task.
+    All,
 }
 
 impl WorkerSpec {
@@ -105,6 +120,11 @@ impl WorkerSpec {
     /// `sigterm_wait_s` or its default.
     pub fn sigterm_wait(&self) -> f64 {
         self.sigterm_wait_s.unwrap_or(Self::DEFAULT_SIGTERM_WAIT_S)
+    }
+
+    /// `task_output_files` or its default.
+    pub fn task_output_files(&self) -> TaskOutputFiles {
+        self.task_output_files.unwrap_or_default()
     }
 }
 

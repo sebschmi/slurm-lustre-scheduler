@@ -89,11 +89,8 @@ def target_values(rec: dict[str, Any]) -> dict[str, tuple[float, bool]] | None:
     ):
         bound = max(peak, float(rec["mem_limit_bytes"]))
         return {"time": (math.log(wall), True), "mem": (math.log(bound), True)}
-    if outcome == "oom_killed":  # below its own limit: no memory information
-        return {
-            "time": (math.log(wall), True),
-            "mem": (math.log(MEM_FLOOR_BYTES), True),
-        }
+    if outcome == "oom_killed":  # below its own limit: no memory observation
+        return {"time": (math.log(wall), True), "mem": (math.nan, False)}
     if outcome == "interrupted":
         return {"time": (math.log(wall), True), "mem": (math.log(peak), True)}
     raise ValueError(outcome)
@@ -238,54 +235,86 @@ class Model:
         self.calibration: dict[str, dict[Any, list[tuple[float, float]]]] = {}
 
     # ---------------------------------------------------------------- fitting
-    def fit_target(self, t: str, sweeps: int | None) -> None:
-        y = self.y0[t].copy()
+    def fit_target(self, t: str, sweeps: int | None) -> None:  # noqa: PLR0912, PLR0915
+        # A run without an observation of this target (y nan) has weight 0.
+        w = ~np.isnan(self.y0[t])
+        nw = float(w.sum())
+        y = np.where(w, self.y0[t], 0.0)
         cens = self.cens[t]
         bound = self.y0[t][cens]
-        mu = float(y.mean())
+        mu = float(y[w].mean()) if nw > 0 else 0.0
+        bn = [
+            np.bincount(b.levels, weights=w.astype(float), minlength=len(b.n))
+            for b in self.blocks
+        ]
         eff = [np.zeros(len(b.n)) for b in self.blocks]
         tau2 = [0.0 for _ in self.blocks]
-        sigma2 = max(SIGMA2_FLOOR, float(y.var()))
+        sigma2 = max(SIGMA2_FLOOR, float(y[w].var()) if nw > 0 else 0.0)
         total = np.zeros(len(y))
-        ncell = np.bincount(self.cells).astype(float)
-        df = float(np.sum(ncell - 1.0))
+        ncell = np.bincount(self.cells, weights=w.astype(float))
+        df = float(np.sum(ncell[ncell > 0] - 1.0))
+        exact_cells = set(self.cells[w & ~cens].tolist())
+        capped_cell = np.array(
+            [c not in exact_cells for c in self.cells[cens]], dtype=bool
+        )
+        extra = np.zeros(len(y))  # Var[y | y > bound] of imputed runs (EM)
         done = 0
         for _ in range(sweeps if sweeps is not None else MAX_SWEEPS):
+            if nw == 0:
+                break
             old_mu, old_eff = mu, [e.copy() for e in eff]
             # 1. impute the censored records
             if cens.any():
                 var = np.full(len(y), sigma2)
-                for b, tb in zip(self.blocks, tau2, strict=True):
-                    var += pv_of(tb, sigma2, b.n)[b.levels]
+                for b, n, tb in zip(self.blocks, bn, tau2, strict=True):
+                    var += pv_of(tb, sigma2, n)[b.levels]
                 f = (mu + total)[cens]
                 sd = np.sqrt(var[cens])
                 alpha = (bound - f) / sd
                 imp = f + sd * np.array([mills(a) for a in alpha])
-                if cens.all():  # no exact run: cap (ALL_CENSORED_CAP)
-                    imp = np.minimum(imp, bound + math.log(ALL_CENSORED_CAP))
+                ex = var[cens] * np.array([truncated_variance(a) for a in alpha])
+                # cells without an exact run: cap at max(2 x bound, fitted)
+                cap = np.maximum(bound + math.log(ALL_CENSORED_CAP), f)
+                hit = capped_cell & (imp > cap)
+                imp = np.where(hit, cap, imp)
                 y[cens] = imp
+                extra[cens] = ex
             # 2. the intercept
-            mu = float(np.mean(y - total))
+            mu = float(np.sum(w * (y - total)) / nw)
             # 3./4. the blocks in order
             for i, b in enumerate(self.blocks):
                 own = eff[i][b.levels]
-                partial = y - mu - (total - own)
-                s = np.bincount(b.levels, weights=partial)
-                m = s / b.n
-                if len(b.n) == 1:
+                partial = w * (y - mu - (total - own))
+                s = np.bincount(b.levels, weights=partial, minlength=len(b.n))
+                n = bn[i]
+                seen = n > 0
+                m = s[seen] / n[seen]
+                if seen.sum() <= 1:
                     tau2[i] = TAU2_SINGLE_LEVEL
                 else:
                     tau2[i] = max(
-                        float(np.var(m, ddof=1) - np.mean(sigma2 / b.n)), TAU2_MIN
+                        float(np.var(m, ddof=1) - np.mean(sigma2 / n[seen])), TAU2_MIN
                     )
-                eff[i] = s / (b.n + sigma2 / tau2[i])
+                eff[i] = s / (n + sigma2 / tau2[i])
                 total = total + eff[i][b.levels] - own
-            # 5. the noise variance
+            # 4b. recentring: each block's mean effect (levels with runs)
+            #     moves into mu; fitted values do not change
+            for i in range(len(self.blocks)):
+                seen = bn[i] > 0
+                if seen.any():
+                    m_b = float(eff[i][seen].mean())
+                    eff[i] = np.where(seen, eff[i] - m_b, eff[i])
+                    mu += m_b
+                    total = total - m_b * seen[self.blocks[i].levels]
+            # 5. the noise variance (with the conditional variances of the
+            #    imputed runs)
             if df >= WITHIN_DF_MIN:
-                cm = np.bincount(self.cells, weights=y) / ncell
-                s2 = float(np.sum((y - cm[self.cells]) ** 2)) / df
+                cm = np.bincount(self.cells, weights=w * y) / np.maximum(ncell, 1.0)
+                ss = float(np.sum(w * (y - cm[self.cells]) ** 2))
+                s2 = (ss + float(extra.sum())) / df
             else:
-                s2 = float(np.var(y - mu - total))
+                r = (y - mu - total)[w]
+                s2 = float(np.var(r)) + float(extra.sum()) / nw
             sigma2 = max(SIGMA2_FLOOR, s2)
             done += 1
             delta = abs(mu - old_mu)
@@ -301,6 +330,8 @@ class Model:
             "y": y,
             "total": total,
             "sweeps": done,
+            "n": bn,
+            "w": w,
         }
         self._version_prior(t)
         self._calibrate_after_fit(t)
@@ -333,14 +364,14 @@ class Model:
         var_wo_v = np.full(len(fit["y"]), fit["sigma2"])
         for i, b in enumerate(self.blocks):
             if i != self.vblock:
-                var_wo_v += pv_of(fit["tau2"][i], fit["sigma2"], b.n)[b.levels]
+                var_wo_v += pv_of(fit["tau2"][i], fit["sigma2"], fit["n"][i])[b.levels]
         fitted_wo_v = fit["mu"] + fit["total"] - fit["eff"][self.vblock][vb.levels]
         for g, vs in fit["by_group"].items():
             if len(vs) < 2:
                 continue
             h = sorted(vs)[-1][1]
             lev = vb.index[(h, g)]
-            sel = vb.levels == lev
+            sel = (vb.levels == lev) & fit["w"]
             r = fit["y"][sel] - fitted_wo_v[sel]
             # in-fit runs are imputed by the fit: exact here
             cal[(h, g)] = [
@@ -369,7 +400,7 @@ class Model:
     def _without_v(self, t: str, levels: list[int | None]) -> tuple[float, float]:
         fit = self.fit[t]
         mu, var = fit["mu"], fit["sigma2"]
-        for i, b in enumerate(self.blocks):
+        for i in range(len(self.blocks)):
             if i == self.vblock:
                 continue
             lev = levels[i]
@@ -378,7 +409,7 @@ class Model:
             else:
                 mu += float(fit["eff"][i][lev])
                 var += float(
-                    pv_of(fit["tau2"][i], fit["sigma2"], b.n[lev : lev + 1])[0]
+                    pv_of(fit["tau2"][i], fit["sigma2"], fit["n"][i][lev : lev + 1])[0]
                 )
         return mu, var
 
@@ -447,8 +478,10 @@ class Model:
                 cal = self.calibration[t]
                 if key in vb.index and key not in cal:
                     continue
-                mu, var = self._without_v(t, levels)
                 y, censored = tv[t]
+                if math.isnan(y):  # no observation of this target
+                    continue
+                mu, var = self._without_v(t, levels)
                 cal.setdefault(key, []).append((y - mu, var, censored))
 
     def predict(self, rec: dict[str, Any]) -> dict[str, dict[str, float]]:
@@ -463,7 +496,7 @@ class Model:
                 d, dv = self.calibration_state(t, key)
                 mu, var = mu + d, var + dv
             elif lev is not None:
-                n = self.blocks[self.vblock].n[lev : lev + 1]
+                n = fit["n"][self.vblock][lev : lev + 1]
                 mu += float(fit["eff"][self.vblock][lev])
                 var += float(pv_of(fit["tau2"][self.vblock], fit["sigma2"], n)[0])
             else:

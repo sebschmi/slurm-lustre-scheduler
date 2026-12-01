@@ -1,15 +1,24 @@
 //! Packing tasks into workers (plan §4.2): pure functions of the tasks'
 //! planned values and the settings.
 //!
-//! - Tasks are taken in planned core-seconds, largest first (ties by the
-//!   caller's order, so the result is deterministic).
+//! - Tasks are taken in median core-seconds, largest first (Q4: the median
+//!   only orders; sizes and walltimes use the planned mean; ties by the
+//!   caller's order, so the result is deterministic). This is also the
+//!   admission `order` within a worker.
 //! - Each worker takes a prefix of the remaining tasks. The prefix grows
 //!   while a lower bound of its makespan (core-seconds / cores,
 //!   memory-seconds / memory, the longest task) stays within the makespan
 //!   target (target − extra) / slack; the simulation is not run while
 //!   growing (S20). Then the largest prefix whose simulated makespan
 //!   satisfies makespan × slack + extra ≤ target is found by bisection:
-//!   O(log n) simulations per worker.
+//!   O(log n) simulations per worker, then a short linear extension (the
+//!   next [`LINEAR_EXTENSION`] prefixes). Bisection assumes that "fits" is
+//!   monotone in the prefix length; with skip-ahead first fit it nearly is
+//!   (a longer prefix can, rarely, simulate shorter), and the extension
+//!   catches the common near-misses. The result is always a prefix that
+//!   was simulated and fits.
+//! - Every simulation plans with the start margin (`sim::START_MARGIN_S`),
+//!   and every walltime leaves room for it.
 //! - The simulation is the worker's own admission rule ([`crate::sim`]).
 //! - The worker-level `admission_cores` / `admission_mem_bytes` are the
 //!   simulated peaks, which are exact for first fit: with the capacity
@@ -27,6 +36,8 @@ pub const OVERHEAD_SHARE: f64 = 0.03;
 /// Below this share of the makespan target (by the lower bound), tasks are
 /// added without simulating (S20).
 pub const SIMULATE_ABOVE: f64 = 0.9;
+/// After the bisection, the next prefixes tried one by one.
+pub const LINEAR_EXTENSION: usize = 4;
 
 /// Bytes rounded up to whole MiB.
 pub fn ceil_mib(bytes: u64) -> u64 {
@@ -47,6 +58,9 @@ pub fn ceil_minutes(s: f64) -> f64 {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub threads: u32,
+    /// The fill and admission order key: median core-seconds (Q4),
+    /// larger first.
+    pub order_key: f64,
     /// The planned time (predicted mean + overhead, Q4).
     pub planned_time_s: f64,
     /// The admission memory (the kill limit, Q5); whole MiB.
@@ -63,15 +77,11 @@ pub enum Cores {
     /// The largest threads: with equal threads, tasks run one at a time
     /// (sequential fallback batches, Q6).
     Largest,
-}
-
-/// The extra condition of a pack.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fill {
-    /// Fill to the target.
-    Target,
-    /// Additionally, every task starts at once (calibration samples: short
-    /// workers, rule 5).
+    /// One wave (calibration samples, rule 5 / Q3: one short worker): the
+    /// capacity is the sum of the tasks' threads and admission memory,
+    /// capped at `max_worker_cores` and the memory cap, and a prefix fits
+    /// only if every task starts at time 0. Past the caps the sample is
+    /// split into further one-wave workers.
     OneWave,
 }
 
@@ -143,6 +153,8 @@ struct Sums {
     max_planned: f64,
     max_threads: u32,
     max_mem: u64,
+    sum_threads: u32,
+    sum_mem: u64,
 }
 
 impl PackConfig {
@@ -191,6 +203,12 @@ impl PackConfig {
                 floor_mib(shape.mem_bytes).max(sums.max_mem),
             ),
             Cores::Largest => (sums.max_threads, sums.max_mem),
+            Cores::OneWave => (
+                sums.sum_threads
+                    .min(self.max_worker_cores)
+                    .max(sums.max_threads),
+                sums.sum_mem,
+            ),
         };
         Capacity {
             cores,
@@ -199,18 +217,24 @@ impl PackConfig {
     }
 
     /// The walltime of a normal worker: makespan × slack + extra, at least
-    /// enough for the admission time budget to cover the makespan, rounded
-    /// up to whole minutes, at most `max_walltime`.
+    /// enough for the planning budget (with the start margin) to cover the
+    /// makespan, rounded up to whole minutes, at most `max_walltime`.
     pub fn normal_walltime(&self, makespan_s: f64) -> f64 {
-        let w = (makespan_s * self.slack + self.extra_s)
-            .max(sim::walltime_for_budget(makespan_s, self.grace_s));
+        let w = (makespan_s * self.slack + self.extra_s).max(sim::walltime_for_budget(
+            makespan_s + sim::START_MARGIN_S,
+            self.grace_s,
+        ));
         ceil_minutes(w).min(self.max_walltime_s)
     }
 
-    /// The walltime of a long run or own worker: kill limit + grace + 60 s
-    /// (at least the planned time), whole minutes, at most `max_walltime`.
+    /// The walltime of a long run or own worker: max(kill limit + grace +
+    /// 60 s, planned + start margin + grace + 60 s), whole minutes, at most
+    /// `max_walltime`.
     pub fn single_walltime(&self, time_limit_s: f64, planned_time_s: f64) -> f64 {
-        let w = sim::walltime_for_budget(time_limit_s.max(planned_time_s), self.grace_s);
+        let w = sim::walltime_for_budget(time_limit_s, self.grace_s).max(sim::walltime_for_budget(
+            planned_time_s + sim::START_MARGIN_S,
+            self.grace_s,
+        ));
         ceil_minutes(w).min(self.max_walltime_s)
     }
 
@@ -239,7 +263,7 @@ impl PackConfig {
     /// walltime. A packed worker's own budget covers its makespan, so the
     /// worker makes the same decisions (no task is ever refused for time).
     fn packing_budget(&self) -> f64 {
-        sim::time_budget(self.max_walltime_s, self.grace_s)
+        sim::plan_time_budget(self.max_walltime_s, self.grace_s)
     }
 
     fn sim_tasks(&self, items: &[Item], prefix: &[usize]) -> Vec<SimTask> {
@@ -266,7 +290,6 @@ impl PackConfig {
         prefix: &[usize],
         shape: &WorkerShape,
         cores: Cores,
-        fill: Fill,
     ) -> (bool, Capacity, Simulation) {
         let mut sums = Sums::default();
         for &i in prefix {
@@ -277,7 +300,7 @@ impl PackConfig {
         let simulation = sim::simulate(cap, self.packing_budget(), &tasks);
         let mut ok = simulation.starts.iter().all(Result::is_ok)
             && simulation.makespan_s * self.slack + self.extra_s <= self.target_s;
-        if fill == Fill::OneWave {
+        if cores == Cores::OneWave {
             ok &= simulation.starts.iter().all(|s| *s == Ok(0.0));
         }
         (ok, cap, simulation)
@@ -286,13 +309,14 @@ impl PackConfig {
     /// Packs `items` into workers (plan §4.2). `max_tasks` is the task cap
     /// per worker. Every item is in exactly one worker. Long runs are not
     /// expected here (each would get a worker of its own anyway).
-    pub fn pack(&self, items: &[Item], cores: Cores, fill: Fill, max_tasks: usize) -> Vec<Planned> {
+    pub fn pack(&self, items: &[Item], cores: Cores, max_tasks: usize) -> Vec<Planned> {
         let mut order: Vec<usize> = (0..items.len()).collect();
-        // Largest planned core-seconds first; ties keep the caller's order.
+        // Largest median core-seconds first; ties keep the caller's order.
         order.sort_by(|&a, &b| {
-            let ka = items[a].planned_time_s * f64::from(items[a].threads);
-            let kb = items[b].planned_time_s * f64::from(items[b].threads);
-            kb.total_cmp(&ka).then(a.cmp(&b))
+            items[b]
+                .order_key
+                .total_cmp(&items[a].order_key)
+                .then(a.cmp(&b))
         });
         let max_tasks = max_tasks.max(1);
         let target = self.makespan_target();
@@ -326,7 +350,7 @@ impl PackConfig {
             let mut best = None;
             for candidate in [upper, below] {
                 if candidate >= lo && candidate < hi {
-                    let r = self.try_prefix(items, &rest[..candidate], &shape, cores, fill);
+                    let r = self.try_prefix(items, &rest[..candidate], &shape, cores);
                     if r.0 {
                         lo = candidate;
                         best = Some(r);
@@ -340,7 +364,7 @@ impl PackConfig {
             }
             while lo + 1 < hi {
                 let mid = lo + (hi - lo) / 2;
-                let r = self.try_prefix(items, &rest[..mid], &shape, cores, fill);
+                let r = self.try_prefix(items, &rest[..mid], &shape, cores);
                 if r.0 {
                     lo = mid;
                     best = Some(r);
@@ -348,22 +372,33 @@ impl PackConfig {
                     hi = mid;
                 }
             }
+            // A short linear extension past the bisection (non-monotone
+            // cases, see the module docs).
+            // It keeps going while it finds fitting prefixes, so the
+            // prefix after the chosen one always was tried and did not fit
+            // (or its lower bound already exceeds the target).
+            let mut candidate = lo + 2;
+            while candidate <= upper && candidate <= lo + LINEAR_EXTENSION {
+                let r = self.try_prefix(items, &rest[..candidate], &shape, cores);
+                if r.0 {
+                    lo = candidate;
+                    best = Some(r);
+                }
+                candidate += 1;
+            }
             let m = lo;
             // `best` is always the simulation of `lo`, if `lo` was tried.
-            let (_, cap, simulation) = match best {
+            let (_, _, simulation) = match best {
                 Some(r) => r,
-                None => self.try_prefix(items, &rest[..m], &shape, cores, fill),
+                None => self.try_prefix(items, &rest[..m], &shape, cores),
             };
             let tasks: Vec<usize> = rest[..m].to_vec();
             let last = pos + m == order.len();
             let full = m == max_tasks || !last;
             let max_threads = tasks.iter().map(|&i| items[i].threads).max().unwrap_or(1);
-            let worker_cores = if full {
-                cap.cores
-            } else {
-                max_threads.max(simulation.peak_cores)
-            };
-            let admission_cores = simulation.peak_cores.max(max_threads);
+            // Cores admission can never use are not requested (P5-3).
+            let worker_cores = max_threads.max(simulation.peak_cores);
+            let admission_cores = worker_cores;
             let admission_mem = simulation.peak_mem_bytes;
             let walltime_s = self.normal_walltime(simulation.makespan_s);
             workers.push(Planned {
@@ -395,7 +430,9 @@ impl PackConfig {
             item.admission_mem_bytes
         });
         let walltime_s = self.single_walltime(item.time_limit_s, item.planned_time_s);
-        let budget = sim::time_budget(walltime_s, self.grace_s);
+        // Only at the walltime cap can the planned time exceed the plan
+        // budget: it is then clamped, so the worker still admits it.
+        let budget = sim::plan_time_budget(walltime_s, self.grace_s);
         let planned = item.planned_time_s.min(budget.max(0.0));
         Planned {
             tasks: vec![0],
@@ -419,4 +456,53 @@ fn add(sums: &mut Sums, it: &Item, cfg: &PackConfig) {
     sums.max_planned = sums.max_planned.max(it.planned_time_s);
     sums.max_threads = sums.max_threads.max(it.threads);
     sums.max_mem = sums.max_mem.max(mem);
+    sums.sum_threads = sums.sum_threads.saturating_add(it.threads);
+    sums.sum_mem = sums.sum_mem.saturating_add(mem);
+}
+
+/// What packing assumes of the settings beyond their own validation
+/// (checked at `hello`, P5-7):
+/// - the target leaves room for the start margin, grace and the admission
+///   margin within `max_walltime` (else normal workers could exceed it);
+/// - the target exceeds `walltime_extra` (else every task is a long run);
+/// - the task time cap is positive, and the worst-case overhead leaves
+///   memory for tasks;
+/// - every shape fits the caps.
+pub fn check_settings(s: &PlanSettings) -> Result<(), String> {
+    let room =
+        s.max_walltime_s - s.grace_s - sls_admission::WALLTIME_MARGIN_S - sim::START_MARGIN_S;
+    if s.target_worker_time_s > room {
+        return Err(format!(
+            "target_worker_time_s {} exceeds max_walltime_s - grace_s - {} - {} = {room}",
+            s.target_worker_time_s,
+            sls_admission::WALLTIME_MARGIN_S,
+            sim::START_MARGIN_S
+        ));
+    }
+    if s.target_worker_time_s <= s.walltime_extra_s {
+        return Err(format!(
+            "target_worker_time_s {} must exceed walltime_extra_s {}",
+            s.target_worker_time_s, s.walltime_extra_s
+        ));
+    }
+    let task_cap = s.max_walltime_s - s.grace_s - sls_admission::WALLTIME_MARGIN_S - s.term_lead_s;
+    if task_cap <= 0.0 {
+        return Err(format!("the task time cap {task_cap} s is not positive"));
+    }
+    if s.max_worker_overhead_bytes.saturating_add(MIB) > s.max_worker_mem_bytes {
+        return Err("max_worker_overhead_bytes leaves no memory for tasks".into());
+    }
+    if s.worker_overhead_base_bytes > s.max_worker_overhead_bytes {
+        return Err("worker_overhead_base_bytes exceeds max_worker_overhead_bytes".into());
+    }
+    let cfg = PackConfig::from(s);
+    for shape in &s.shapes {
+        if shape.mem_bytes > cfg.mem_cap() {
+            return Err(format!(
+                "shape memory {} exceeds max_worker_mem_bytes - max_worker_overhead_bytes",
+                shape.mem_bytes
+            ));
+        }
+    }
+    Ok(())
 }

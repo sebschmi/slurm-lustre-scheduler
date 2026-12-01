@@ -116,17 +116,33 @@ pub enum ManifestLine {
         signal: Option<i32>,
         wall_s: f64,
         cpu_s: f64,
+        /// The sampled peak of an estimate of the memory the worker enforces
+        /// the limit on: the proportional `Pss_Anon + Pss_Shmem + SwapPss`
+        /// sum of the last read plus the growth of the status sum
+        /// `RssAnon + RssShmem + VmSwap` since then (never above the status
+        /// sum; the status sum before any read). 0 if the task ended before
+        /// the first sample.
         peak_rss_bytes: u64,
+        /// The largest `ru_maxrss` of the task's processes the worker reaped
+        /// (its main process includes its waited-for descendants): resident
+        /// memory including file pages, of one process. Not sampled, so
+        /// also known for short tasks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maxrss_bytes: Option<u64>,
         /// Preparation time (deleting old outputs, creating dirs), not part
         /// of `wall_s`.
         overhead_s: f64,
-        /// Bytes written to `tasks/<task_id>.out`; absent or 0: the lazily
-        /// created file does not exist.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stdout_bytes: Option<u64>,
-        /// Bytes written to `tasks/<task_id>.err`; absent or 0: no file.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stderr_bytes: Option<u64>,
+        /// Where the task's stdout is in the worker's `output.out`:
+        /// `[offset, length]` pairs, ascending, adjacent ones merged
+        /// (Q8 (ii)).
+        stdout_extents: Vec<(u64, u64)>,
+        /// Likewise in `output.err`.
+        stderr_extents: Vec<(u64, u64)>,
+        /// The extents cover all of the task's output. `false` only if the
+        /// line had to be written before its output was flushed (a hard
+        /// deadline, a SIGTERM, a pipe held open by an escaped process);
+        /// the listed extents are exact either way.
+        output_complete: bool,
     },
     /// The task was never started.
     NotStarted {
@@ -143,11 +159,14 @@ pub enum ManifestLine {
         wall_s: f64,
         cpu_s: f64,
         peak_rss_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        maxrss_bytes: Option<u64>,
         overhead_s: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stdout_bytes: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stderr_bytes: Option<u64>,
+        stdout_extents: Vec<(u64, u64)>,
+        stderr_extents: Vec<(u64, u64)>,
+        /// Always `false` for a running task's measurements so far, unless
+        /// its output ended already.
+        output_complete: bool,
     },
     /// The worker is done (the last line of a complete manifest).
     WorkerDone { at: f64, reason: WorkerDoneReason },
@@ -189,6 +208,8 @@ impl Validate for ManifestLine {
                 wall_s,
                 cpu_s,
                 overhead_s,
+                stdout_extents,
+                stderr_extents,
                 ..
             } => {
                 check_seconds("at", *at)?;
@@ -196,6 +217,8 @@ impl Validate for ManifestLine {
                 check_seconds("wall_s", *wall_s)?;
                 check_seconds("cpu_s", *cpu_s)?;
                 check_seconds("overhead_s", *overhead_s)?;
+                check_extents("stdout_extents", stdout_extents)?;
+                check_extents("stderr_extents", stderr_extents)?;
                 if exit_code.is_some() && signal.is_some() {
                     return Err("at most one of exit_code and signal".into());
                 }
@@ -213,16 +236,44 @@ impl Validate for ManifestLine {
                 wall_s,
                 cpu_s,
                 overhead_s,
+                stdout_extents,
+                stderr_extents,
                 ..
             } => {
                 check_seconds("at", *at)?;
                 check_started_at(*started_at, *at)?;
                 check_seconds("wall_s", *wall_s)?;
                 check_seconds("cpu_s", *cpu_s)?;
-                check_seconds("overhead_s", *overhead_s)
+                check_seconds("overhead_s", *overhead_s)?;
+                check_extents("stdout_extents", stdout_extents)?;
+                check_extents("stderr_extents", stderr_extents)
             }
         }
     }
+}
+
+/// Extents: each `[offset, length]` with length ≥ 1, ascending and not
+/// overlapping, adjacent ones merged (so each starts after the previous one
+/// ends), and the end within u64.
+fn check_extents(name: &str, extents: &[(u64, u64)]) -> Result<(), String> {
+    let mut previous_end: Option<u64> = None;
+    for &(offset, length) in extents {
+        if length == 0 {
+            return Err(format!("{name}: extent at {offset} has length 0"));
+        }
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| format!("{name}: extent at {offset} overflows"))?;
+        if previous_end.is_some_and(|p| offset <= p) {
+            return Err(format!(
+                "{name}: extents must ascend without overlap or adjacency, got {offset} after \
+                 an extent ending at {}",
+                previous_end.unwrap_or(0)
+            ));
+        }
+        previous_end = Some(end);
+    }
+    Ok(())
 }
 
 /// `started_at` is derived by the worker as `at − wall_s`, with `wall_s`

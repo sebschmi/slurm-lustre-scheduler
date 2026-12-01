@@ -585,8 +585,10 @@ checked_string!(
 
 checked_string!(
     /// The id of a task: `<snakemake jobid>-<try>`. The try starts at 1 and
-    /// is incremented each time the plugin packs the job into a new worker,
-    /// so a task id names one placement of a job in one worker.
+    /// is incremented only when the job is added to `plan` again after a
+    /// worker that may have run it (e.g. re-held at collection). A task
+    /// released after an abandoned worker keeps its id, since no task can
+    /// have run there. Task ids are unique within a run, not across runs.
     TaskId,
     "^(0|[1-9][0-9]*)-[1-9][0-9]*$",
     is_task_id,

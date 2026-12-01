@@ -753,7 +753,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "These tasks were collected (whatever their outcome); rule 5 counts\ncollected sample tasks. Sent for every collected task.",
+      "description": "These tasks were collected (whatever their outcome); rule 5 counts\ncollected sample tasks. Sent for every collected task of this run\nonly: orphans of dead runs are reported through `observe`, because\ntask ids are not unique across runs.",
       "properties": {
         "id": {
           "format": "uint64",

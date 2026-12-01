@@ -115,6 +115,8 @@ pub fn cold_start(resources: &ColdStartResources, s: &PredictSettings) -> ModelP
         mem: at(mem as f64, s.mem_quantile, COLD_START_SD_MEM),
         time_floor: None,
         mem_floor: None,
+        time_unobserved: false,
+        mem_unobserved: false,
     }
 }
 
@@ -150,18 +152,35 @@ pub fn prediction(
     s: &PredictSettings,
 ) -> Prediction {
     let cold = model.is_none();
-    let p = model.unwrap_or_else(|| cold_start(resources, s));
+    let cp = cold_start(resources, s);
+    let mut p = model.unwrap_or(cp);
+    // A target without any observation in the rule's history (e.g. every
+    // run so far an OOM kill below its limit) is predicted as a cold start.
+    let cold_time = cold || p.time_unobserved;
+    let cold_mem = cold || p.mem_unobserved;
+    if cold_time {
+        p.time = cp.time;
+        p.time_floor = None;
+    }
+    if cold_mem {
+        p.mem = cp.mem;
+        p.mem_floor = None;
+    }
     let cap_mib = mem_cap_whole_mib(s);
-    let (time_limit_s, mem_limit_bytes) = if cold {
-        // The declared values themselves, without the log round trip.
-        let (runtime, mem) = cold_values(resources, s);
-        let mem = whole_mib_up(mem.max(s.mem_floor_bytes))
-            .min(cap_mib)
-            .max(MIB);
-        (runtime.max(s.time_floor_s).min(s.time_cap_s), mem)
+    // Cold targets use the declared values themselves, without the log
+    // round trip.
+    let (runtime, mem) = cold_values(resources, s);
+    let time_limit_s = if cold_time {
+        runtime.max(s.time_floor_s).min(s.time_cap_s)
     } else {
         let time = limit(p.time, s.time_quantile, s.time_floor_s, s.time_cap_s);
-        let time = time.max(p.time_floor.unwrap_or(0.0)).min(s.time_cap_s);
+        time.max(p.time_floor.unwrap_or(0.0)).min(s.time_cap_s)
+    };
+    let mem_limit_bytes = if cold_mem {
+        whole_mib_up(mem.max(s.mem_floor_bytes))
+            .min(cap_mib)
+            .max(MIB)
+    } else {
         let mem = limit(
             p.mem,
             s.mem_quantile,
@@ -169,7 +188,7 @@ pub fn prediction(
             s.mem_cap_bytes as f64,
         )
         .max(p.mem_floor.unwrap_or(0.0));
-        (time, limit_bytes(mem, s.mem_cap_bytes))
+        limit_bytes(mem, s.mem_cap_bytes)
     };
     let overhead = overhead_mean.unwrap_or(DEFAULT_OVERHEAD_S);
     let mut planned = match s.plan_time_statistic {
@@ -451,6 +470,8 @@ mod tests {
             mem: LogNormal { mu: 5.0, sd: 0.1 },
             time_floor: None,
             mem_floor: None,
+            time_unobserved: false,
+            mem_unobserved: false,
         };
         let p = prediction(Some(tiny), &ColdStartResources::default(), None, &s);
         assert_eq!(p.time_limit_s, 60.0);
@@ -460,6 +481,8 @@ mod tests {
             mem: LogNormal { mu: 22.0, sd: 0.5 },
             time_floor: None,
             mem_floor: None,
+            time_unobserved: false,
+            mem_unobserved: false,
         };
         let p = prediction(Some(mid), &ColdStartResources::default(), None, &s);
         let want_t = (8.0 + 2.326_347_874_040_841 * 0.5f64).exp();
@@ -480,6 +503,8 @@ mod tests {
             mem: LogNormal { mu: 20.0, sd: 0.5 },
             time_floor: None,
             mem_floor: None,
+            time_unobserved: false,
+            mem_unobserved: false,
         };
         let r = ColdStartResources::default();
         let mean = (5.0f64 + 0.18).exp();

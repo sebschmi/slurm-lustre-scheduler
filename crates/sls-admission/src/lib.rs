@@ -10,6 +10,14 @@
 //! - free memory ≥ its `admission_mem_bytes`,
 //! - remaining walltime − grace − 60 s ≥ its `planned_time_s` (D3, R6).
 //!
+//! **Boundary (K12).** The worker starts some time after the job (Slurm
+//! start-up, reading the batch) and admission passes happen a little after
+//! the simulated instants. So the packing simulation plans with
+//! [`START_MARGIN_S`] less time than the worker admits with: a task the
+//! simulation starts is never refused by the worker for the walltime rule
+//! unless the worker is more than 30 s late. Both sides take their budget
+//! from this crate ([`time_budget`], [`plan_time_budget`]).
+//!
 //! The capacity is the worker's explicit `admission_cores` and
 //! `admission_mem_bytes` from `batch.json` (T4, U2), never derived from
 //! `--mem`. A task that can never start (it exceeds the capacity, or the
@@ -67,9 +75,18 @@ impl Capacity {
     }
 }
 
-/// The time a task may still plan to use: remaining walltime − grace − 60 s.
+/// How much later than simulated the worker may admit a task (K12).
+pub const START_MARGIN_S: f64 = 30.0;
+
+/// The worker's time budget: remaining walltime − grace − 60 s.
 pub fn time_budget(remaining_walltime_s: f64, grace_s: f64) -> f64 {
     remaining_walltime_s - grace_s - WALLTIME_MARGIN_S
+}
+
+/// The packing simulation's time budget at the worker's start:
+/// [`time_budget`] of the whole walltime minus [`START_MARGIN_S`].
+pub fn plan_time_budget(walltime_s: f64, grace_s: f64) -> f64 {
+    time_budget(walltime_s, grace_s) - START_MARGIN_S
 }
 
 /// Whether a task fits the free resources (plan §3.3 step 1).
@@ -100,8 +117,12 @@ pub fn admit(free: &mut Free, capacity: Capacity, waiting: &[Need]) -> Vec<Verdi
         .map(|&need| {
             if need.threads > capacity.cores || need.admission_mem_bytes > capacity.mem_bytes {
                 Verdict::Never(NotStartedReason::DoesNotFit)
-            } else if need.planned_time_s > free.time_s {
-                // The remaining time only shrinks.
+            } else if !need.planned_time_s.is_finite()
+                || !free.time_s.is_finite()
+                || need.planned_time_s > free.time_s
+            {
+                // The remaining time only shrinks. A non-finite planned time
+                // (or budget) never fits.
                 Verdict::Never(NotStartedReason::Walltime)
             } else if fits(*free, need) {
                 free.cores -= need.threads;
@@ -136,9 +157,33 @@ pub struct Simulation {
 }
 
 /// Simulates a worker that runs `tasks` (in `order`) with [`admit`]: one
-/// admission pass at time 0 and whenever tasks end. `time_budget_s` is the
-/// worker's [`time_budget`] at time 0; it shrinks as simulated time passes.
-pub fn simulate(capacity: Capacity, time_budget_s: f64, tasks: &[SimTask]) -> Simulation {
+/// admission pass at time 0 and whenever tasks end. The budget at time 0 is
+/// [`plan_time_budget`]`(walltime_s, grace_s)`; it shrinks as simulated time
+/// passes. Non-finite or negative durations are an error.
+pub fn simulate(
+    capacity: Capacity,
+    walltime_s: f64,
+    grace_s: f64,
+    tasks: &[SimTask],
+) -> Result<Simulation, String> {
+    for (i, task) in tasks.iter().enumerate() {
+        if !(task.duration_s.is_finite() && task.duration_s >= 0.0) {
+            return Err(format!(
+                "task {i}: duration {} is not a finite number >= 0",
+                task.duration_s
+            ));
+        }
+        if !task.need.planned_time_s.is_finite() {
+            return Err(format!(
+                "task {i}: planned time {} is not finite",
+                task.need.planned_time_s
+            ));
+        }
+    }
+    if !(walltime_s.is_finite() && grace_s.is_finite()) {
+        return Err("walltime and grace must be finite".into());
+    }
+    let time_budget_s = plan_time_budget(walltime_s, grace_s);
     let mut starts: Vec<Option<Result<f64, NotStartedReason>>> = vec![None; tasks.len()];
     let mut waiting: Vec<usize> = (0..tasks.len()).collect();
     // (end time, index) of the running tasks.
@@ -188,7 +233,7 @@ pub fn simulate(capacity: Capacity, time_budget_s: f64, tasks: &[SimTask]) -> Si
             }
         });
     }
-    Simulation {
+    Ok(Simulation {
         starts: starts
             .into_iter()
             .map(|s| s.unwrap_or(Err(NotStartedReason::DoesNotFit)))
@@ -196,7 +241,7 @@ pub fn simulate(capacity: Capacity, time_budget_s: f64, tasks: &[SimTask]) -> Si
         makespan_s,
         peak_cores,
         peak_mem_bytes,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -331,6 +376,66 @@ mod tests {
         assert_eq!(need.planned_time_s, task.planned_time_s);
     }
 
+    /// A simulation whose budget at time 0 is `budget`.
+    fn simulate_budget(budget: f64, tasks: &[SimTask]) -> Simulation {
+        let walltime = budget + WALLTIME_MARGIN_S + START_MARGIN_S;
+        simulate(CAP, walltime, 0.0, tasks).unwrap()
+    }
+
+    #[test]
+    fn non_finite_durations_are_refused() {
+        let t = |d: f64, p: f64| SimTask {
+            need: need(1, 1, p),
+            duration_s: d,
+        };
+        assert!(simulate(CAP, 3600.0, 0.0, &[t(f64::NAN, 1.0)]).is_err());
+        assert!(simulate(CAP, 3600.0, 0.0, &[t(f64::INFINITY, 1.0)]).is_err());
+        assert!(simulate(CAP, 3600.0, 0.0, &[t(1.0, f64::NAN)]).is_err());
+        assert!(simulate(CAP, f64::NAN, 0.0, &[t(1.0, 1.0)]).is_err());
+        let mut free = full(1e6);
+        assert_eq!(
+            admit(
+                &mut free,
+                CAP,
+                &[need(1, 1, f64::NAN), need(1, 1, f64::INFINITY)]
+            ),
+            [Verdict::Never(NotStartedReason::Walltime); 2]
+        );
+        let mut free = full(f64::NAN);
+        assert_eq!(
+            admit(&mut free, CAP, &[need(1, 1, 0.0)]),
+            [Verdict::Never(NotStartedReason::Walltime)]
+        );
+    }
+
+    #[test]
+    fn simulation_plans_with_the_start_margin() {
+        // A task that fills the worker's budget exactly is refused by the
+        // simulation, which keeps START_MARGIN_S in hand.
+        assert_eq!(
+            plan_time_budget(3600.0, 300.0),
+            3600.0 - 300.0 - 60.0 - 30.0
+        );
+        let worker_budget = time_budget(3600.0, 300.0);
+        let task = SimTask {
+            need: need(1, 1, worker_budget),
+            duration_s: 1.0,
+        };
+        let sim = simulate(CAP, 3600.0, 300.0, &[task]).unwrap();
+        assert_eq!(sim.starts, [Err(NotStartedReason::Walltime)]);
+        let mut free = full(worker_budget);
+        assert_eq!(admit(&mut free, CAP, &[task.need]), [Verdict::Start]);
+        // With the margin used up, both agree.
+        let fits = SimTask {
+            need: need(1, 1, worker_budget - START_MARGIN_S),
+            ..task
+        };
+        assert_eq!(
+            simulate(CAP, 3600.0, 300.0, &[fits]).unwrap().starts,
+            [Ok(0.0)]
+        );
+    }
+
     #[test]
     fn simulation_uses_the_same_rule() {
         let t = |threads, mem, d| SimTask {
@@ -339,8 +444,7 @@ mod tests {
         };
         // 2 + 2 use all 4 cores; at t=10 both end, the 4 starts, and the 1
         // (after it in order) waits until t=30.
-        let sim = simulate(
-            CAP,
+        let sim = simulate_budget(
             1e6,
             &[
                 t(2, 100, 10.0),
@@ -354,16 +458,12 @@ mod tests {
         assert_eq!(sim.peak_cores, 4);
         assert_eq!(sim.peak_mem_bytes, 200);
         // Skip-ahead: the 1 starts next to the 3, before the 4.
-        let sim = simulate(
-            CAP,
-            1e6,
-            &[t(3, 100, 10.0), t(4, 100, 10.0), t(1, 100, 10.0)],
-        );
+        let sim = simulate_budget(1e6, &[t(3, 100, 10.0), t(4, 100, 10.0), t(1, 100, 10.0)]);
         assert_eq!(sim.starts, [Ok(0.0), Ok(10.0), Ok(0.0)]);
         // The time budget shrinks with simulated time.
-        let sim = simulate(CAP, 25.0, &[t(4, 1, 20.0), t(4, 1, 10.0)]);
+        let sim = simulate_budget(25.0, &[t(4, 1, 20.0), t(4, 1, 10.0)]);
         assert_eq!(sim.starts, [Ok(0.0), Err(NotStartedReason::Walltime)]);
-        let sim = simulate(CAP, 30.0, &[t(4, 1, 20.0), t(4, 1, 10.0), t(5, 1, 1.0)]);
+        let sim = simulate_budget(30.0, &[t(4, 1, 20.0), t(4, 1, 10.0), t(5, 1, 1.0)]);
         assert_eq!(
             sim.starts,
             [Ok(0.0), Ok(20.0), Err(NotStartedReason::DoesNotFit)]

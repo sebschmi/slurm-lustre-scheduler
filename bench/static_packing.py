@@ -177,8 +177,10 @@ def main() -> None:
     agg = df.groupby("scenario", sort=False).sum(numeric_only=True).reset_index()
     lines = [
         "Static packing (D15): all test runs held at once, default settings, x2 escalation, F = 0.5.",
+        "All columns in blocked core-hours (max(cores, memory / 3.9 GiB) x time), except",
+        "'packed cores x time' (cores only, for reference). Ratios compare blocked with blocked.",
         "",
-        "| scenario | runs | workers | ideal | per-task hand | per-task sls | packed core-h | packed blocked | packed / hand | packed / per-task sls | kills t/m | interrupted | failed (retries/cap) | rounds |",
+        "| scenario | runs | workers | ideal | per-task hand (blocked) | per-task sls (blocked) | packed cores x time | packed (blocked) | packed / hand | packed / per-task sls | kills t/m | interrupted | failed (retries/cap) | rounds |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in agg.itertuples():
@@ -187,6 +189,16 @@ def main() -> None:
             f"{r.core_h:.1f} | {r.blocked_core_h:.1f} | {r.blocked_core_h / r.per_task_hand:.2f} | "
             f"{r.blocked_core_h / r.per_task_sls:.2f} | {r.time_kills}/{r.mem_kills} | {r.interruptions} | {r.failed} ({r.failed_retries}/{r.failed_at_cap}) | {r.rounds} |"
         )
+    lines += [
+        "",
+        "Interpretation: packing costs some blocked core-hours against per-task jobs",
+        "with the same limits (idle tails of workers, and --mem sized to the kill",
+        "limits of all tasks running together), but the per-task baseline omits the",
+        "per-job overhead (~5 s, 130 MB per Slurm job) and the queue wait of tens of",
+        "thousands of jobs, which packing avoids and which this static simulation does",
+        "not model. Workers request only the cores admission can use (P5-3), so",
+        "memory-bound workers do not reserve idle cores.",
+    ]
     text = "\n".join(lines)
     print(text)
     with open(os.path.join(args.out, "static_packing.md"), "w") as f:

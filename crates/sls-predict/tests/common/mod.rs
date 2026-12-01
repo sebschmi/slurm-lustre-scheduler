@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::ops::Add;
 
 use sls_predict::special::inverse_mills;
 use sls_schema::history::{HistoryFormat, HistoryOutcome, HistoryRecord};
@@ -272,6 +273,13 @@ pub fn record_level_fit(records: &[HistoryRecord], sweeps: usize) -> (f64, f64, 
         cell_n[c] += 1.0;
     }
     let df: f64 = cell_n.iter().map(|c| c - 1.0).sum();
+    let mut exact_cell = vec![false; n_cells];
+    for i in 0..n {
+        if !obs[i].1 {
+            exact_cell[cells[i]] = true;
+        }
+    }
+    let mut extra = vec![0.0; n];
     for _ in 0..sweeps {
         for i in 0..n {
             if !obs[i].1 {
@@ -284,8 +292,17 @@ pub fn record_level_fit(records: &[HistoryRecord], sweeps: usize) -> (f64, f64, 
             }
             let f = mu + total[i];
             let sd = var.sqrt();
-            y[i] = f + sd * inverse_mills((obs[i].0 - f) / sd);
+            let a = (obs[i].0 - f) / sd;
+            y[i] = f + sd * inverse_mills(a);
+            extra[i] = var * sls_predict::special::truncated_variance(a);
+            if !exact_cell[cells[i]] {
+                let cap = (obs[i].0 + sls_predict::fit::ALL_CENSORED_CAP.ln()).max(f);
+                if y[i] > cap {
+                    y[i] = cap;
+                }
+            }
         }
+        let extra_sum: f64 = extra.iter().sum();
         mu = (0..n).map(|i| y[i] - total[i]).sum::<f64>() / nf;
         for (b, (lv, nl)) in blocks.iter().enumerate() {
             let mut s = vec![0.0; *nl];
@@ -311,6 +328,16 @@ pub fn record_level_fit(records: &[HistoryRecord], sweeps: usize) -> (f64, f64, 
             }
             eff[b] = new;
         }
+        for (b, (_, _)) in blocks.iter().enumerate() {
+            let m_b = eff[b].iter().sum::<f64>() / eff[b].len() as f64;
+            for e in &mut eff[b] {
+                *e -= m_b;
+            }
+            mu += m_b;
+            for t in &mut total {
+                *t -= m_b;
+            }
+        }
         let s2 = if df >= 100.0 {
             let mut sums = vec![0.0; n_cells];
             for i in 0..n {
@@ -319,11 +346,12 @@ pub fn record_level_fit(records: &[HistoryRecord], sweeps: usize) -> (f64, f64, 
             (0..n)
                 .map(|i| (y[i] - sums[cells[i]] / cell_n[cells[i]]).powi(2))
                 .sum::<f64>()
+                .add(extra_sum)
                 / df
         } else {
             let r: Vec<f64> = (0..n).map(|i| y[i] - mu - total[i]).collect();
             let m = r.iter().sum::<f64>() / nf;
-            r.iter().map(|x| (x - m).powi(2)).sum::<f64>() / nf
+            r.iter().map(|x| (x - m).powi(2)).sum::<f64>() / nf + extra_sum / nf
         };
         sigma2 = s2.max(0.05);
     }

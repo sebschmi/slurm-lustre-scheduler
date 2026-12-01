@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use common::{id, prediction, settings, task, GIB, MIB};
 use proptest::prelude::*;
-use sls_pack::planner::{CalibrationOracle, FixedOracle, GroupKey, PackOutcome, Planner};
+use sls_pack::planner::{CalibrationOracle, FixedOracle, GroupKey, Level, PackOutcome, Planner};
 use sls_schema::protocol::{
     CalibrationGroup, CalibrationState, HeldState, PackReason, PlanSettings, PlanTask, Prediction,
     RunningSummary, StateChange, TaskFlags,
@@ -180,6 +180,8 @@ fn own_worker_sized_to_kill_limit() {
     let out = p.pack(T0, &BUSY, false, &CAL);
     assert_eq!(out.workers.len(), 1);
     let w = &out.workers[0];
+    // Own workers carry the long-run reason (their own worker).
+    assert_eq!(w.reason, PackReason::LongRun);
     assert_eq!(w.admission_mem_bytes, 8 * GIB);
     assert_eq!(w.tasks[0].admission_mem_bytes, 8 * GIB);
     assert_eq!(w.walltime_s, 1560.0);
@@ -295,7 +297,10 @@ fn calibration_rest_waits_until_collected_or_timeout() {
         StateChange::CalibrationDone { at, .. } if *at == T0 + 200.0
     )));
     assert_eq!(
-        out.messages.len(),
+        out.messages
+            .iter()
+            .filter(|(l, _)| *l == Level::Info)
+            .count(),
         1,
         "one info message per calibration done"
     );
@@ -358,11 +363,119 @@ fn calibration_waits_while_the_history_is_read() {
     let mut p = planner();
     add(&mut p, 1, 1, 60.0);
     let unknown = FixedOracle(None);
+    // Not yet known: pending, even under rule 3.
     assert!(p.pack(T0, &IDLE, true, &unknown).workers.is_empty());
-    assert!(p.pack(T0 + 100.0, &IDLE, true, &unknown).workers.is_empty());
-    // Known: enough observations → normal (packable since T0: rule 2).
-    let out = p.pack(T0 + 101.0, &IDLE, true, &NO_CAL);
-    assert_eq!(reasons(&out), [PackReason::HoldTime]);
+    assert!(p.pack(T0 + 29.0, &IDLE, true, &unknown).workers.is_empty());
+    // Known in time: enough observations → normal.
+    let out = p.pack(T0 + 29.5, &IDLE, true, &NO_CAL);
+    assert_eq!(reasons(&out), [PackReason::NothingMore]);
+}
+
+/// P5-1: a group whose history is never read does not wait without bound:
+/// after the hold time it is assumed to need calibration (one warning).
+#[test]
+fn unknown_calibration_need_is_assumed_after_the_hold_time() {
+    let mut p = planner_with(|s| s.calibration_runs = 2);
+    for n in 0..4 {
+        add(&mut p, n, 1, 60.0);
+    }
+    let unknown = FixedOracle(None);
+    assert!(p.pack(T0, &BUSY, false, &unknown).workers.is_empty());
+    let out = p.pack(T0 + 30.0, &BUSY, false, &unknown);
+    assert_eq!(reasons(&out), [PackReason::Calibration]);
+    assert_eq!(packed_ids(&out).len(), 2);
+    let warnings: Vec<_> = out
+        .messages
+        .iter()
+        .filter(|(l, _)| *l == Level::Warning)
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    // Drawn once: no further warning.
+    let out = p.pack(T0 + 60.0, &BUSY, false, &unknown);
+    assert!(out.messages.iter().all(|(l, _)| *l != Level::Warning));
+}
+
+/// P5-11: a sample task that is blocked, or whose `not_before` is far
+/// away, counts as collected for its group.
+#[test]
+fn stalled_sample_task_counts_as_collected() {
+    let mut p = planner_with(|s| s.calibration_runs = 1);
+    for n in 0..3 {
+        add(&mut p, n, 1, 60.0);
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    let out = p.pack(T0 + 30.0, &BUSY, false, &CAL);
+    let sample: Vec<TaskId> = packed_ids(&out).into_iter().collect();
+    // The worker was abandoned: released with a short backoff → still
+    // outstanding; then blocked → collected.
+    p.release(&sample, Some(T0 + 40.0));
+    let out = p.pack(T0 + 31.0, &BUSY, false, &CAL);
+    assert!(!out
+        .state_changes
+        .iter()
+        .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
+    let t = p.task(&sample[0]).unwrap().clone();
+    let mut flags = t.flags.clone();
+    flags.blocked = true;
+    p.update(
+        &sample[0],
+        flags,
+        t.not_before,
+        None,
+        prediction(60.0, 100 * MIB),
+    );
+    let out = p.pack(T0 + 32.0, &BUSY, false, &CAL);
+    assert!(out
+        .state_changes
+        .iter()
+        .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
+    // A far not_before counts too.
+    let mut p = planner_with(|s| s.calibration_runs = 1);
+    add(&mut p, 0, 1, 60.0);
+    add(&mut p, 1, 1, 60.0);
+    p.pack(T0, &BUSY, false, &CAL);
+    let sample: Vec<TaskId> = packed_ids(&p.pack(T0 + 30.0, &BUSY, false, &CAL))
+        .into_iter()
+        .collect();
+    p.release(&sample, Some(T0 + 300.0));
+    let out = p.pack(T0 + 31.0, &BUSY, false, &CAL);
+    assert!(out
+        .state_changes
+        .iter()
+        .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
+}
+
+/// P5-6: an invalid worker is never handed out; its tasks stay held.
+#[test]
+fn invalid_worker_is_dropped_and_its_tasks_stay_held() {
+    let mut p = planner();
+    let mut bad = prediction(60.0, 100 * MIB);
+    bad.admission_mem_bytes = 2 * bad.mem_limit_bytes;
+    p.add(task(1, "align", 1), bad);
+    // A task with an invalid prediction is never packed (the worker
+    // validation behind it is a second guard); other tasks still go.
+    add(&mut p, 2, 1, 60.0);
+    let out = p.pack(T0, &IDLE, true, &NO_CAL);
+    assert_eq!(packed_ids(&out), [id(2)].into());
+    assert_eq!(p.state(&id(1)), Some(HeldState::Held));
+}
+
+/// P5-5: a reply that could not be delivered is undone and its changes
+/// are sent again.
+#[test]
+fn requeued_pack_reply_is_sent_again() {
+    let mut p = planner_with(|s| s.calibration_runs = 1);
+    add(&mut p, 1, 1, 60.0);
+    add(&mut p, 2, 1, 60.0);
+    p.pack(T0, &BUSY, false, &CAL);
+    let out = p.pack(T0 + 30.0, &BUSY, false, &CAL);
+    assert_eq!(out.workers.len(), 1);
+    let changes = out.state_changes.clone();
+    p.requeue(out.clone());
+    assert!(p.ids(HeldState::Submitting).is_empty());
+    let again = p.pack(T0 + 31.0, &BUSY, false, &CAL);
+    assert_eq!(again.workers, out.workers);
+    assert!(again.state_changes.starts_with(&changes));
 }
 
 #[test]
@@ -814,4 +927,177 @@ fn replay_after_restart_restores_state() {
     let b = q.pack(T0 + 50.0, &IDLE, true, &R0);
     assert_eq!(a, b);
     assert_eq!(packed_ids(&a).len(), 4);
+}
+
+/// R2-3: a sample drawn on an assumed need ends as soon as the history
+/// shows the group needs no calibration.
+#[test]
+fn assumed_calibration_ends_when_the_history_says_none_is_needed() {
+    let mut p = planner_with(|s| s.calibration_runs = 2);
+    for n in 0..4 {
+        add(&mut p, n, 1, 60.0);
+    }
+    let unknown = FixedOracle(None);
+    p.pack(T0, &BUSY, false, &unknown);
+    let out = p.pack(T0 + 30.0, &BUSY, false, &unknown);
+    assert_eq!(packed_ids(&out).len(), 2);
+    assert!(out
+        .messages
+        .iter()
+        .any(|(l, m)| *l == Level::Warning && m.contains("version v1")));
+    // Still unknown: the rest waits.
+    assert!(p.pack(T0 + 31.0, &IDLE, true, &unknown).workers.is_empty());
+    // Known now, enough runs: done at once, the rest goes.
+    let out = p.pack(T0 + 32.0, &IDLE, true, &NO_CAL);
+    assert!(out
+        .state_changes
+        .iter()
+        .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
+    // Any sampling group ends that way (also one drawn on a known need).
+    let mut p = planner_with(|s| s.calibration_runs = 2);
+    for n in 0..4 {
+        add(&mut p, n, 1, 60.0);
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    p.pack(T0 + 30.0, &BUSY, false, &CAL);
+    let out = p.pack(T0 + 31.0, &IDLE, true, &NO_CAL);
+    assert!(out
+        .state_changes
+        .iter()
+        .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
+}
+
+/// N3-1: a sample drawn on an assumed need, replayed into a fresh
+/// co-process, ends the same way as in the original.
+#[test]
+fn assumed_sample_replays_exactly() {
+    let s = {
+        let mut s = settings();
+        s.calibration_runs = 2;
+        s
+    };
+    let mut p = Planner::new(&s);
+    let mut mirror = Mirror::default();
+    for n in 0..5 {
+        let mut t = task(n, "r0", 1);
+        t.features.params = vec![("planned".into(), "60".into())];
+        mirror
+            .tasks
+            .insert(t.task_id.clone(), (t.clone(), HeldState::Held));
+        p.add(t.clone(), predict(&t));
+    }
+    let unknown = FixedOracle(None);
+    mirror.apply(&p.pack(T0, &BUSY, false, &unknown));
+    let out = p.pack(T0 + 30.0, &BUSY, false, &unknown);
+    assert_eq!(reasons(&out), [PackReason::Calibration]);
+    mirror.apply(&out);
+    let mut q = mirror.replay(&s, &predict);
+    assert_eq!(q.calibration_groups(), p.calibration_groups());
+    let a = p.pack(T0 + 31.0, &IDLE, true, &NO_CAL);
+    let b = q.pack(T0 + 31.0, &IDLE, true, &NO_CAL);
+    assert_eq!(a.workers, b.workers);
+    assert_eq!(a.state_changes, b.state_changes);
+    assert!(a
+        .state_changes
+        .iter()
+        .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
+    assert_eq!(packed_ids(&a).len(), 3);
+}
+
+/// N3-2: fallback sample tasks go one per worker, whatever
+/// `fallback_tasks_per_worker` says.
+#[test]
+fn fallback_sample_tasks_one_per_worker() {
+    let mut p = planner_with(|s| {
+        s.calibration_runs = 3;
+        s.fallback_tasks_per_worker = 5;
+    });
+    for n in 0..3 {
+        let mut t = task(n, "report", 1);
+        t.flags.fallback = true;
+        p.add(t, prediction(60.0, MIB));
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    let out = p.pack(T0 + 30.0, &BUSY, false, &CAL);
+    assert_eq!(out.workers.len(), 3);
+    assert!(out
+        .workers
+        .iter()
+        .all(|w| w.tasks.len() == 1 && w.reason == PackReason::Calibration));
+}
+
+/// R2-1: the sample worker is short: one wave, all sample tasks at once.
+#[test]
+fn calibration_sample_worker_is_one_wave() {
+    let mut p = planner_with(|s| s.calibration_runs = 20);
+    for n in 0..30 {
+        p.add(task(n, "align", 4), prediction(600.0, GIB));
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    let out = p.pack(T0 + 30.0, &BUSY, false, &CAL);
+    assert_eq!(reasons(&out), [PackReason::Calibration]);
+    let w = &out.workers[0];
+    assert_eq!(w.tasks.len(), 20);
+    assert_eq!((w.cores, w.admission_cores), (80, 80));
+    assert!(w.walltime_s <= 600.0 * 1.3 + 360.0 + 60.0);
+}
+
+/// R2-4: an escalated run is ordered by at least the bound it exceeded.
+#[test]
+fn escalated_runs_order_by_the_exceeded_bound() {
+    let mut p = planner();
+    p.add(task(1, "align", 1), prediction(100.0, MIB));
+    let mut t = task(2, "align", 1);
+    t.escalated = Some(sls_schema::protocol::Limits {
+        time_exceeded_s: Some(500.0),
+        ..Default::default()
+    });
+    p.add(t, prediction(50.0, MIB));
+    let out = p.pack(T0, &IDLE, true, &NO_CAL);
+    let ids: Vec<TaskId> = out.workers[0]
+        .tasks
+        .iter()
+        .map(|t| t.task_id.clone())
+        .collect();
+    assert_eq!(ids, [id(2), id(1)]);
+}
+
+/// R2-2: an invalid changed prediction is dropped alone, with an error, and
+/// does not stall packing.
+#[test]
+fn invalid_changed_prediction_is_dropped_alone() {
+    let mut p = planner();
+    add(&mut p, 1, 1, 60.0);
+    add(&mut p, 2, 1, 60.0);
+    p.repredict(|t| {
+        let mut q = prediction(70.0, MIB);
+        if t.task_id == id(1) {
+            q.time_limit_s = f64::NAN;
+        }
+        Some(q)
+    });
+    let out = p.pack(T0, &BUSY, false, &NO_CAL);
+    assert_eq!(out.changed_predictions.len(), 1);
+    assert_eq!(out.changed_predictions[0].task_id, id(2));
+    assert!(out
+        .messages
+        .iter()
+        .any(|(l, m)| *l == Level::Error && m.contains("1-1")));
+    // Not retried.
+    assert!(p.pack(T0 + 1.0, &BUSY, false, &NO_CAL).messages.is_empty());
+}
+
+/// R2-5: requeued state changes of tasks that are gone are not resent.
+#[test]
+fn requeued_changes_of_removed_tasks_are_dropped() {
+    let mut p = planner();
+    add(&mut p, 1, 1, 60.0);
+    let out = p.pack(T0, &BUSY, false, &NO_CAL);
+    assert_eq!(out.state_changes.len(), 1);
+    p.requeue(out);
+    p.remove(&[id(1)]);
+    assert!(p
+        .pack(T0 + 1.0, &BUSY, false, &NO_CAL)
+        .state_changes
+        .is_empty());
 }

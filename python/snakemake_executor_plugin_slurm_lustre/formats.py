@@ -208,7 +208,9 @@ class WorkerName(_CheckedStr):
 
 class TaskId(_CheckedStr):
     """``<snakemake jobid>-<try>``: the try starts at 1 and is incremented
-    each time the plugin packs the job into a new worker."""
+    only when the job is added to ``plan`` again after a worker that may have
+    run it (e.g. re-held at collection); a task released after an abandoned
+    worker keeps its id. Unique within a run, not across runs."""
 
     PATTERN = f"^{_DECIMAL}-[1-9][0-9]*$"
     WHAT = "task id (<snakemake jobid>-<try>, try >= 1)"
@@ -265,6 +267,22 @@ def _positive_seconds(name: str, value: float) -> None:
 def _opt_seconds(name: str, value: float | None) -> None:
     if value is not None:
         _seconds(name, value)
+
+
+def _extents(name: str, extents: Sequence[tuple[int, int]]) -> None:
+    previous_end: int | None = None
+    for offset, length in extents:
+        if length == 0:
+            raise ValueError(f"{name}: extent at {offset} has length 0")
+        end = offset + length
+        if end > U64_MAX:
+            raise ValueError(f"{name}: extent at {offset} overflows")
+        if previous_end is not None and offset <= previous_end:
+            raise ValueError(
+                f"{name}: extents must ascend without overlap or adjacency, got "
+                f"{offset} after an extent ending at {previous_end}"
+            )
+        previous_end = end
 
 
 def _whole_minutes(name: str, value: float) -> None:
@@ -357,6 +375,7 @@ class _Record:
 # batch.json
 
 TaskKind = Literal["shell", "fallback"]
+TaskOutputFiles = Literal["failed", "all"]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -380,6 +399,7 @@ class WorkerSpec(_Record):
     kill_delay_s: float | None = None
     term_lead_kill_delay_s: float | None = None
     sigterm_wait_s: float | None = None
+    task_output_files: TaskOutputFiles | None = None
 
     DEFAULT_KILL_DELAY_S: ClassVar[float] = 10.0
     DEFAULT_TERM_LEAD_KILL_DELAY_S: ClassVar[float] = 15.0
@@ -606,9 +626,11 @@ class ManifestFinished(_Record):
     wall_s: float
     cpu_s: float
     peak_rss_bytes: U64
+    maxrss_bytes: U64 | None = None
     overhead_s: float
-    stdout_bytes: U64 | None = None
-    stderr_bytes: U64 | None = None
+    stdout_extents: list[tuple[U64, U64]]
+    stderr_extents: list[tuple[U64, U64]]
+    output_complete: bool
 
     def validate(self) -> None:
         _seconds("at", self.at)
@@ -616,6 +638,8 @@ class ManifestFinished(_Record):
         _seconds("wall_s", self.wall_s)
         _seconds("cpu_s", self.cpu_s)
         _seconds("overhead_s", self.overhead_s)
+        _extents("stdout_extents", self.stdout_extents)
+        _extents("stderr_extents", self.stderr_extents)
         if self.exit_code is not None and self.signal is not None:
             raise ValueError("at most one of exit_code and signal")
         if self.outcome == "ok" and self.exit_code != 0:
@@ -646,9 +670,11 @@ class ManifestInterrupted(_Record):
     wall_s: float
     cpu_s: float
     peak_rss_bytes: U64
+    maxrss_bytes: U64 | None = None
     overhead_s: float
-    stdout_bytes: U64 | None = None
-    stderr_bytes: U64 | None = None
+    stdout_extents: list[tuple[U64, U64]]
+    stderr_extents: list[tuple[U64, U64]]
+    output_complete: bool
 
     def validate(self) -> None:
         _seconds("at", self.at)
@@ -656,6 +682,8 @@ class ManifestInterrupted(_Record):
         _seconds("wall_s", self.wall_s)
         _seconds("cpu_s", self.cpu_s)
         _seconds("overhead_s", self.overhead_s)
+        _extents("stdout_extents", self.stdout_extents)
+        _extents("stderr_extents", self.stderr_extents)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1223,6 +1251,11 @@ class PlanSettings(_Record):
         _seconds("term_lead_s", self.term_lead_s)
         _quantile("time_quantile", self.time_quantile)
         _quantile("mem_quantile", self.mem_quantile)
+        for shape in self.shapes:
+            _whole_mib("shapes.mem_bytes", shape.mem_bytes)
+        _whole_mib("max_worker_mem_bytes", self.max_worker_mem_bytes)
+        _whole_mib("mem_floor_bytes", self.mem_floor_bytes)
+        _whole_mib("default_mem_bytes", self.default_mem_bytes)
         _seconds("time_floor_s", self.time_floor_s)
         _seconds("calibration_max_wait_s", self.calibration_max_wait_s)
         _positive_seconds("cold_start_runtime_s", self.cold_start_runtime_s)
@@ -1476,6 +1509,18 @@ class ReplayMirror:
         """Tasks that left the held set (submitted or removed)."""
         for task_id in task_ids:
             self.packable_since.pop(task_id, None)
+
+    def removed(self, task_ids: Iterable[TaskId]) -> None:
+        """Tasks sent with ``remove``: forgotten, and, like ``plan --serve``
+        does, no longer outstanding in a calibration sample (a removed
+        sample task will never be collected)."""
+        ids = set(task_ids)
+        for key, group in self.groups.items():
+            if any(t in ids for t in group.outstanding):
+                self.groups[key] = dataclasses.replace(
+                    group, outstanding=[t for t in group.outstanding if t not in ids]
+                )
+        self.forget(ids)
 
     def calibration_request(self, request_id: int) -> CalibrationRequest:
         return CalibrationRequest(id=request_id, groups=list(self.groups.values()))
