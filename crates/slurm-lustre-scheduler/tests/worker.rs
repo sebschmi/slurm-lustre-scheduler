@@ -340,6 +340,27 @@ impl Done {
         }
     }
 
+    /// `(started_at, at, stdout_bytes, stderr_bytes)` of the last line.
+    fn times_and_bytes(&self, task_id: &str) -> (f64, f64, Option<u64>, Option<u64>) {
+        match self.last(task_id) {
+            ManifestLine::Finished {
+                started_at,
+                at,
+                stdout_bytes,
+                stderr_bytes,
+                ..
+            }
+            | ManifestLine::Interrupted {
+                started_at,
+                at,
+                stdout_bytes,
+                stderr_bytes,
+                ..
+            } => (*started_at, *at, *stdout_bytes, *stderr_bytes),
+            other => panic!("{task_id}: not finished: {other:?}"),
+        }
+    }
+
     fn not_started(&self, task_id: &str) -> NotStartedReason {
         match self.last(task_id) {
             ManifestLine::NotStarted { reason, .. } => *reason,
@@ -413,6 +434,12 @@ fn worker_runs_batch() {
     assert_eq!(done.worker_done(), WorkerDoneReason::Completed);
     assert_eq!(s.read_task_file("1-1", "out"), "hello\n");
     assert_eq!(s.read_task_file("1-1", "err"), "oops\n");
+    let header = done.manifest.header.as_ref().unwrap();
+    assert_eq!(header.plugin_version, env!("CARGO_PKG_VERSION"));
+    let (started_at, at, out, err) = done.times_and_bytes("1-1");
+    assert!(header.started_at <= started_at && started_at <= at);
+    assert_eq!((out, err), (Some(6), Some(5)));
+    assert_eq!(done.times_and_bytes("2-1").2, None);
 }
 
 #[test]
@@ -449,6 +476,14 @@ fn task_files_created_lazily() {
     assert_eq!(s.read_task_file("2-1", "err"), "e\n");
     assert_eq!(s.read_task_file("3-1", "out"), "o\n");
     assert!(!s.task_file("3-1", "err").exists());
+    // The manifest says which files exist, so the plugin need not stat.
+    let bytes = |id| {
+        let (_, _, out, err) = done.times_and_bytes(id);
+        (out, err)
+    };
+    assert_eq!(bytes("1-1"), (None, None));
+    assert_eq!(bytes("2-1"), (None, Some(2)));
+    assert_eq!(bytes("3-1"), (Some(2), None));
     // No task writes anything: no tasks/ directory at all.
     let mut s = Setup::new();
     s.task(1, "true");
@@ -865,6 +900,7 @@ fn high_output_task_with_slow_writes() {
         fs::metadata(s.task_file("1-1", "out")).unwrap().len(),
         100_000_000
     );
+    assert_eq!(done.times_and_bytes("1-1").2, Some(100_000_000));
     assert_eq!(s.read_task_file("1-1", "err"), "done\n");
     let (_, _, wall, _, _, _) = done.finished("1-1");
     assert!(wall >= 1.0, "the task was not slowed down: {wall} s");

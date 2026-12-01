@@ -2,7 +2,7 @@
   "$defs": {
     "Output": {
       "additionalProperties": false,
-      "description": "An output file or directory of a task.",
+      "description": "A file or directory path of a task (outputs; inputs in `.tasks.json`).",
       "properties": {
         "is_directory": {
           "description": "A `directory()` output, deleted with `rm -rf`.",
@@ -29,11 +29,21 @@
       "description": "One task (plan §3.1 `tasks[]`). The worker runs `executable` with\n`argv[0] = argv0` and either the arguments `args`, or the single\nargument `script_file`.",
       "oneOf": [
         {
+          "properties": {
+            "args": {
+              "type": "array"
+            }
+          },
           "required": [
             "args"
           ]
         },
         {
+          "properties": {
+            "script_file": {
+              "type": "string"
+            }
+          },
           "required": [
             "script_file"
           ]
@@ -73,7 +83,7 @@
           "additionalProperties": {
             "type": "string"
           },
-          "description": "Variables to set; values are literal.",
+          "description": "Variables to set; values are literal. Duplicate keys are an error.",
           "type": "object"
         },
         "env_unset": {

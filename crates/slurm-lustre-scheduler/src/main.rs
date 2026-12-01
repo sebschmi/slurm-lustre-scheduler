@@ -42,8 +42,13 @@ enum Command {
     /// The format is detected from its `format`/`version` envelope. Exit
     /// status 0: valid, 1: invalid.
     Check {
-        /// The file to validate.
-        file: PathBuf,
+        /// Print one JSON object per file (valid, format, error kind and
+        /// line, torn lines, canonical lines) instead of a summary.
+        #[arg(long)]
+        json: bool,
+        /// The files to validate.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
     /// Import existing runtime and memory measurements into the history, so
     /// a pipeline can start with warm predictions.
@@ -68,7 +73,17 @@ impl Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match &cli.command {
-        Command::Check { file } => check(file),
+        Command::Check { json, files } => {
+            let mut all_valid = true;
+            for file in files {
+                all_valid &= check(file, *json);
+            }
+            if all_valid {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EXIT_INVALID)
+            }
+        }
         Command::Run { worker_dir } => {
             ExitCode::from(u8::try_from(sls_worker::run(worker_dir)).unwrap_or(1))
         }
@@ -83,12 +98,33 @@ fn main() -> ExitCode {
 }
 
 /// `check <file>`: prints a summary to stdout if the file is valid, else
-/// the error to stderr.
-fn check(file: &Path) -> ExitCode {
+/// the error to stderr; with `--json`, one JSON object to stdout. Returns
+/// whether the file is valid.
+fn check(file: &Path, json: bool) -> bool {
     let shown = file.display();
     let result = std::fs::read(file)
         .map_err(|e| sls_schema::Error::new(sls_schema::ErrorKind::Io, e.to_string()))
         .and_then(|bytes| sls_schema::check::check_bytes(&bytes));
+    if json {
+        let object = match &result {
+            Ok(summary) => serde_json::json!({
+                "file": shown.to_string(),
+                "valid": true,
+                "format": summary.format.name(),
+                "torn": summary.torn,
+                "canonical": summary.canonical,
+            }),
+            Err(error) => serde_json::json!({
+                "file": shown.to_string(),
+                "valid": false,
+                "kind": error.kind.name(),
+                "line": error.line,
+                "message": error.message,
+            }),
+        };
+        println!("{object}");
+        return result.is_ok();
+    }
     match result {
         Ok(summary) => {
             println!(
@@ -99,11 +135,11 @@ fn check(file: &Path) -> ExitCode {
             for line in &summary.lines {
                 println!("  {line}");
             }
-            ExitCode::SUCCESS
+            true
         }
         Err(error) => {
             eprintln!("{shown}: invalid: {error}");
-            ExitCode::from(EXIT_INVALID)
+            false
         }
     }
 }

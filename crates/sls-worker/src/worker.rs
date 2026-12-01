@@ -23,7 +23,7 @@ use sls_schema::manifest::{
 };
 use sls_schema::{SlurmJobId, V1};
 
-use crate::io::IoHub;
+use crate::io::{IoHub, Token};
 use crate::manifest::Manifest;
 use crate::outcome::{classify, job_end_time, EndFacts};
 use crate::procfs::{self, Stat};
@@ -43,6 +43,10 @@ enum Owner {
 struct Run {
     pid: i32,
     started: Instant,
+    started_unix: f64,
+    /// The stdout and stderr streams.
+    out: Option<Token>,
+    err: Option<Token>,
     overhead_s: f64,
     /// When the time-limit SIGTERM was sent.
     term_sent: Option<Instant>,
@@ -89,6 +93,20 @@ struct Recent {
     at: Instant,
     line: ManifestLine,
 }
+
+/// A `finished` line waiting until the task's output is written, so that
+/// `stdout_bytes`/`stderr_bytes` are final (at most [`OUTPUT_WAIT`]).
+struct Pending {
+    line: ManifestLine,
+    out: Option<Token>,
+    err: Option<Token>,
+    reaped: Instant,
+}
+
+/// How long a `finished` line waits for the task's output streams to end
+/// (a process that escaped the kill, e.g. an untagged orphan, can hold a
+/// pipe open until the worker exits).
+const OUTPUT_WAIT: Duration = Duration::from_secs(2);
 
 /// The pid → owner map, keyed by (pid, starttime).
 #[derive(Default)]
@@ -176,6 +194,7 @@ struct Worker {
     phase: Phase,
     worker_done_written: bool,
     recent: Vec<Recent>,
+    pending: Vec<Pending>,
     watchdog: Duration,
     next_tick: Instant,
 }
@@ -259,6 +278,7 @@ impl Worker {
             host: sys::hostname(),
             pid: std::process::id(),
             started_at: started_unix,
+            plugin_version: env!("CARGO_PKG_VERSION").into(),
         };
         let manifest = Manifest::create(
             &dir.join(crate::MANIFEST_FILE_NAME),
@@ -314,6 +334,7 @@ impl Worker {
             phase: Phase::Normal,
             worker_done_written: false,
             recent: Vec::new(),
+            pending: Vec::new(),
             watchdog,
             next_tick: started,
             batch,
@@ -355,6 +376,7 @@ impl Worker {
                 }
             }
             self.reap_all();
+            self.flush_pending(false);
             let now = Instant::now();
             if now >= self.next_tick {
                 self.next_tick = now + self.watchdog;
@@ -370,7 +392,7 @@ impl Worker {
             if self.phase == Phase::Normal {
                 self.admit();
             }
-            if !self.any_running() && !self.any_waiting() {
+            if !self.any_running() && !self.any_waiting() && self.pending.is_empty() {
                 break;
             }
         }
@@ -392,6 +414,9 @@ impl Worker {
                 Some(_) => {}
             }
         }
+        for pending in &self.pending {
+            deadline = deadline.min(pending.reaped + OUTPUT_WAIT);
+        }
         match self.phase {
             Phase::Normal | Phase::NoAdmission => deadline = deadline.min(self.term_lead_at),
             Phase::TermLead {
@@ -409,7 +434,14 @@ impl Worker {
         let timeout = deadline.saturating_duration_since(Instant::now());
         // Round up, so the deadline has passed when poll returns.
         let ms = (timeout.as_micros().div_ceil(1000)).min(i32::MAX as u128) as i32;
-        sys::poll_readable(self.signals.as_raw_fd(), Some(ms));
+        let mut fds = vec![self.signals.as_raw_fd()];
+        if let Some(io) = &self.io {
+            fds.push(io.done_fd());
+        }
+        sys::poll_readable(&fds, Some(ms));
+        if let Some(io) = &self.io {
+            io.drain_done();
+        }
     }
 
     fn run_mut(&mut self, idx: usize) -> Option<&mut Run> {
@@ -591,6 +623,12 @@ impl Worker {
             let _ = fs::remove_dir_all(tmpdir);
         }
         if run.interrupted {
+            if let Some(io) = &self.io {
+                run.out
+                    .into_iter()
+                    .chain(run.err)
+                    .for_each(|t| io.forget(t));
+            }
             return;
         }
         let oom_after = self.oom_kill_count();
@@ -608,6 +646,7 @@ impl Worker {
         let line = ManifestLine::Finished {
             task_id: self.task(idx).task_id.clone(),
             at: now_unix(),
+            started_at: run.started_unix,
             outcome,
             exit_code,
             signal,
@@ -618,8 +657,9 @@ impl Worker {
                 .max(reaped.maxrss_bytes)
                 .max(run.maxrss_reaped),
             overhead_s: run.overhead_s,
+            stdout_bytes: None,
+            stderr_bytes: None,
         };
-        self.manifest.write(&line);
         if outcome != Outcome::Ok {
             log(&format!(
                 "task {} ended: {outcome:?} ({:?})",
@@ -627,17 +667,77 @@ impl Worker {
                 reaped.exit
             ));
         }
-        // A failure the worker did not cause itself may be the start of a
-        // termination (Slurm signals all processes): R16.
-        if !matches!(
-            outcome,
-            Outcome::Ok | Outcome::MemLimit | Outcome::TimeLimit
-        ) {
-            self.recent.push(Recent {
-                at: Instant::now(),
-                line,
-            });
+        self.pending.push(Pending {
+            line,
+            out: run.out,
+            err: run.err,
+            reaped: Instant::now(),
+        });
+    }
+
+    /// The bytes written so far to a task's stdout/stderr file (`None`: no
+    /// file).
+    fn written(&self, token: Option<Token>) -> Option<u64> {
+        let io = self.io.as_ref()?;
+        Some(io.status(token?).written).filter(|&n| n > 0)
+    }
+
+    fn output_done(&self, token: Option<Token>) -> bool {
+        match (&self.io, token) {
+            (Some(io), Some(token)) => io.status(token).done,
+            _ => true,
         }
+    }
+
+    /// Writes the pending `finished` lines whose output is complete, or
+    /// that waited [`OUTPUT_WAIT`], or all of them with `force`.
+    fn flush_pending(&mut self, force: bool) {
+        let now = Instant::now();
+        let mut keep = Vec::new();
+        for mut pending in std::mem::take(&mut self.pending) {
+            let complete = self.output_done(pending.out) && self.output_done(pending.err);
+            if !(force || complete || now >= pending.reaped + OUTPUT_WAIT) {
+                keep.push(pending);
+                continue;
+            }
+            let (out, err) = (self.written(pending.out), self.written(pending.err));
+            if let ManifestLine::Finished {
+                task_id,
+                stdout_bytes,
+                stderr_bytes,
+                outcome,
+                ..
+            } = &mut pending.line
+            {
+                (*stdout_bytes, *stderr_bytes) = (out, err);
+                if !complete {
+                    log(&format!(
+                        "task {}: its output was still open {OUTPUT_WAIT:?} after it ended",
+                        task_id
+                    ));
+                }
+                // A failure the worker did not cause itself may be the
+                // start of a termination (Slurm signals all processes): R16.
+                if !matches!(
+                    outcome,
+                    Outcome::Ok | Outcome::MemLimit | Outcome::TimeLimit
+                ) {
+                    self.recent.push(Recent {
+                        at: pending.reaped,
+                        line: pending.line.clone(),
+                    });
+                }
+            }
+            self.manifest.write(&pending.line);
+            if let Some(io) = &self.io {
+                pending
+                    .out
+                    .into_iter()
+                    .chain(pending.err)
+                    .for_each(|t| io.forget(t));
+            }
+        }
+        self.pending = keep;
     }
 
     fn admit(&mut self) {
@@ -712,9 +812,11 @@ impl Worker {
         let _ = fs::create_dir_all(path.parent().expect("tasks dir"));
         let _ = fs::write(&path, format!("slurm-lustre-scheduler: {message}\n"));
         self.states[idx] = State::Done;
+        let at = now_unix();
         self.manifest.write(&ManifestLine::Finished {
             task_id: self.task(idx).task_id.clone(),
-            at: now_unix(),
+            at,
+            started_at: at,
             outcome: Outcome::Error,
             exit_code: None,
             signal: None,
@@ -722,6 +824,8 @@ impl Worker {
             cpu_s: 0.0,
             peak_rss_bytes: 0,
             overhead_s,
+            stdout_bytes: None,
+            stderr_bytes: fs::metadata(&path).ok().map(|m| m.len()).filter(|&n| n > 0),
         });
     }
 
@@ -750,24 +854,33 @@ impl Worker {
             }
         };
         let started = Instant::now();
-        for (fd, extension) in [(spawned.stdout, "out"), (spawned.stderr, "err")] {
+        let started_unix = now_unix();
+        let mut tokens = [None, None];
+        for (slot, (fd, extension)) in [(spawned.stdout, "out"), (spawned.stderr, "err")]
+            .into_iter()
+            .enumerate()
+        {
             let path = self.task_file(idx, extension);
-            if let Err(e) = self.io.as_mut().expect("I/O running").add(fd, path) {
-                log(&format!(
+            match self.io.as_mut().expect("I/O running").add(fd, path) {
+                Ok(token) => tokens[slot] = Some(token),
+                Err(e) => log(&format!(
                     "task {}: cannot watch its {extension}: {e}",
                     task.task_id
-                ));
+                )),
             }
         }
         self.leaders.insert(spawned.pid, idx);
         self.manifest.write(&ManifestLine::Started {
             task_id: task.task_id.clone(),
-            at: now_unix(),
+            at: started_unix,
             pid: spawned.pid as u32,
         });
         self.states[idx] = State::Running(Box::new(Run {
             pid: spawned.pid,
             started,
+            started_unix,
+            out: tokens[0],
+            err: tokens[1],
             overhead_s,
             term_sent: None,
             kill_sent: false,
@@ -797,9 +910,11 @@ impl Worker {
         let mut lines = Vec::new();
         for idx in 0..self.states.len() {
             let task_id = self.task(idx).task_id.clone();
-            let Some(run) = self.run_mut(idx) else {
+            let Some((out, err)) = self.run_mut(idx).map(|run| (run.out, run.err)) else {
                 continue;
             };
+            let (stdout_bytes, stderr_bytes) = (self.written(out), self.written(err));
+            let run = self.run_mut(idx).expect("running");
             if run.interrupted {
                 continue;
             }
@@ -807,10 +922,13 @@ impl Worker {
             lines.push(ManifestLine::Interrupted {
                 task_id,
                 at: now_unix(),
+                started_at: run.started_unix,
                 wall_s: run.started.elapsed().as_secs_f64(),
                 cpu_s: run.cpu_live_s + run.cpu_reaped_s,
                 peak_rss_bytes: run.peak_sampled.max(run.maxrss_reaped),
                 overhead_s: run.overhead_s,
+                stdout_bytes,
+                stderr_bytes,
             });
         }
         for line in &lines {
@@ -851,6 +969,7 @@ impl Worker {
             return;
         }
         log("SIGTERM: interrupting the running tasks");
+        self.flush_pending(true);
         self.stop_admission();
         self.write_interrupted();
         // Failures just before the SIGTERM were probably caused by the same
@@ -932,7 +1051,7 @@ impl Worker {
                 return;
             }
             sys::poll_readable(
-                self.signals.as_raw_fd(),
+                &[self.signals.as_raw_fd()],
                 Some(left.as_millis().min(50) as i32 + 1),
             );
             let _ = sys::read_signals(&self.signals);

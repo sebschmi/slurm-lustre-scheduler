@@ -14,7 +14,12 @@ use sls_schema::index::{open_runs, ActiveLine, Liveness, RunIndexHeader, RunInde
 use sls_schema::jsonl::{append_line, read_self_describing, read_with_header, to_line};
 use sls_schema::manifest::{ManifestHeader, ManifestLine, ManifestSummary, Outcome};
 use sls_schema::protocol::{PlanReply, PlanRequest};
-use sls_schema::{parse_enveloped, to_canonical, ErrorKind, Format, RunId, TaskId};
+use sls_schema::{parse_enveloped, ErrorKind, Format, RunId, TaskId, Validate};
+
+/// The canonical text of a valid value.
+fn to_canonical<T: serde::Serialize + Validate>(value: &T) -> String {
+    sls_schema::to_canonical(value).unwrap()
+}
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../schemas/fixtures")
@@ -232,12 +237,12 @@ fn append_line_repairs_a_torn_tail() {
     };
     append_line(&open(), &line("start", 1.0)).unwrap();
     // A crashed writer leaves half a line.
-    let torn = to_line(&line("start", 2.0));
+    let torn = to_line(&line("start", 2.0)).unwrap();
     open().write_all(&torn[..20]).unwrap();
     append_line(&open(), &line("end", 3.0)).unwrap();
     let bytes = fs::read(&path).unwrap();
     assert!(bytes.ends_with(b"\n"));
-    let read = read_self_describing::<ActiveLine>(&bytes).unwrap();
+    let read = read_self_describing::<ActiveLine>(&bytes);
     assert_eq!(read.torn, vec![2]);
     assert_eq!(read.lines, vec![line("start", 1.0), line("end", 3.0)]);
     assert!(open_runs(&read.lines).is_empty());
@@ -247,13 +252,13 @@ fn append_line_repairs_a_torn_tail() {
 fn index_round_trip() {
     let bytes = read("valid/sls-run-index.jsonl");
     let index = read_with_header::<RunIndexHeader, RunIndexLine>(&bytes).unwrap();
-    assert_eq!(index.lines.len(), 11);
+    assert_eq!(index.lines.len(), 13);
     let mut text = to_canonical(index.header.as_ref().unwrap()) + "\n";
     for line in &index.lines {
         text += &(to_canonical(line) + "\n");
     }
     assert_eq!(text.as_bytes(), bytes.as_slice());
-    let active = read_self_describing::<ActiveLine>(&read("valid/sls-active.jsonl")).unwrap();
+    let active = read_self_describing::<ActiveLine>(&read("valid/sls-active.jsonl"));
     assert_eq!(
         open_runs(&active.lines),
         vec!["20261201T143005Z-0123456789abcdef"
@@ -286,7 +291,7 @@ fn index_header_has_liveness_mode() {
 #[test]
 fn history_record_round_trip() {
     let bytes = read("valid/sls-history.jsonl");
-    let records = read_self_describing::<HistoryRecord>(&bytes).unwrap().lines;
+    let records = read_self_describing::<HistoryRecord>(&bytes).lines;
     assert_eq!(records.len(), 3);
     let text: String = records.iter().map(|r| to_canonical(r) + "\n").collect();
     assert_eq!(text.as_bytes(), bytes.as_slice());
@@ -300,7 +305,7 @@ fn history_record_round_trip() {
 #[test]
 fn history_dedup_key() {
     let bytes = read("valid/sls-history.jsonl");
-    let records = read_self_describing::<HistoryRecord>(&bytes).unwrap().lines;
+    let records = read_self_describing::<HistoryRecord>(&bytes).lines;
     let unique = dedup_history(records.clone());
     assert_eq!(unique.len(), 2);
     assert_eq!(unique[0], records[0]);
@@ -354,4 +359,156 @@ fn float_formatting_fixture() {
         let value: f64 = line.parse().unwrap();
         assert_eq!(serde_json::to_string(&value).unwrap(), line);
     }
+}
+
+fn manifest_text() -> String {
+    String::from_utf8(read("valid/sls-manifest.jsonl")).unwrap()
+}
+
+#[test]
+fn invalid_lines_are_reported_and_skipped() {
+    // One bad event line (unknown event) in the middle of a manifest.
+    let mut lines: Vec<String> = manifest_text().lines().map(str::to_owned).collect();
+    lines.insert(3, r#"{"event":"paused","task_id":"7-2","at":1.0}"#.into());
+    let bytes = (lines.join("\n") + "\n").into_bytes();
+    let m = read_with_header::<ManifestHeader, ManifestLine>(&bytes).unwrap();
+    assert!(m.header.is_some());
+    assert_eq!(m.lines.len(), 7, "the other lines are still read");
+    assert_eq!(m.errors.len(), 1);
+    assert_eq!(
+        (m.errors[0].kind, m.errors[0].line),
+        (ErrorKind::Schema, Some(4))
+    );
+    let e = m.strict().unwrap_err();
+    assert_eq!(e.line, Some(4));
+    // Self-describing files: one line with an unknown version.
+    let text = String::from_utf8(read("valid/sls-active.jsonl")).unwrap();
+    let text = text.replacen("\"version\":1", "\"version\":2", 1);
+    let read = read_self_describing::<ActiveLine>(text.as_bytes());
+    assert_eq!(read.lines.len(), 2);
+    assert_eq!(
+        (read.errors[0].kind, read.errors[0].line),
+        (ErrorKind::Version, Some(1))
+    );
+    // A header that is JSON but invalid still fails the whole read.
+    let bad_header = manifest_text().replacen("\"version\":1", "\"version\":2", 1);
+    let e = read_with_header::<ManifestHeader, ManifestLine>(bad_header.as_bytes()).unwrap_err();
+    assert_eq!((e.kind, e.line), (ErrorKind::Version, Some(1)));
+}
+
+#[test]
+fn torn_header() {
+    let text = manifest_text();
+    let (header, rest) = text.split_once('\n').unwrap();
+    // The header write was torn, then (impossible for one writer, but
+    // possible after a foreign append) more lines follow.
+    let bytes = format!("{}\n{rest}", &header[..30]).into_bytes();
+    let m = read_with_header::<ManifestHeader, ManifestLine>(&bytes).unwrap();
+    assert_eq!(m.header, None);
+    assert_eq!(m.torn, vec![1]);
+    assert_eq!(m.lines.len(), 7);
+    assert_eq!(m.errors.len(), 1);
+    assert_eq!(
+        (m.errors[0].kind, m.errors[0].line),
+        (ErrorKind::Format, Some(1))
+    );
+    assert!(m.errors[0].message.contains("header line is torn"));
+    // Only a torn header (the worker died while writing it): no error.
+    let m = read_with_header::<ManifestHeader, ManifestLine>(&header.as_bytes()[..30]).unwrap();
+    assert_eq!((m.header, m.torn, m.errors), (None, vec![1], vec![]));
+    let m =
+        read_with_header::<ManifestHeader, ManifestLine>(format!("{}\n", &header[..30]).as_bytes())
+            .unwrap();
+    assert_eq!((m.header, m.torn, m.errors), (None, vec![1], vec![]));
+    // `check` cannot detect the format of such a file and says why.
+    let e = check_bytes(&bytes).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Json);
+    assert!(e.message.contains("torn header"), "{e}");
+}
+
+fn open_append(path: &Path) -> fs::File {
+    fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(path)
+        .unwrap()
+}
+
+#[test]
+fn writers_validate() {
+    let text = String::from_utf8(read("valid/sls-batch.json")).unwrap();
+    let mut batch: Batch = parse_enveloped(&text).unwrap();
+    batch.tasks[0].threads = 0;
+    let e = sls_schema::to_canonical(&batch).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Semantic);
+    assert!(to_line(&batch).is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.jsonl");
+    let bytes = read("valid/sls-history.jsonl");
+    let mut record = read_self_describing::<HistoryRecord>(&bytes).lines[0].clone();
+    record.attempt = 0;
+    let e = append_line(&open_append(&path), &record).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(fs::read(&path).unwrap(), b"");
+}
+
+#[test]
+fn append_line_checks_its_preconditions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("active.jsonl");
+    let record =
+        read_self_describing::<ActiveLine>(&read("valid/sls-active.jsonl")).lines[0].clone();
+    let write_only = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&path)
+        .unwrap();
+    let e = append_line(&write_only, &record).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    let no_append = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let e = append_line(&no_append, &record).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    append_line(&open_append(&path), &record).unwrap();
+}
+
+#[test]
+fn concurrent_appenders_do_not_interleave() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.jsonl");
+    let bytes = read("valid/sls-history.jsonl");
+    let template = read_self_describing::<HistoryRecord>(&bytes).lines[0].clone();
+    let (writers, per_writer) = (8u64, 200u64);
+    std::thread::scope(|scope| {
+        for w in 0..writers {
+            let (path, template) = (&path, &template);
+            scope.spawn(move || {
+                // Each writer has its own open file description, like a
+                // separate process.
+                let file = open_append(path);
+                for i in 0..per_writer {
+                    let mut record = template.clone();
+                    record.task_id = TaskId::new(w * 1000 + i, 1);
+                    append_line(&file, &record).unwrap();
+                }
+            });
+        }
+    });
+    let read = read_self_describing::<HistoryRecord>(&fs::read(&path).unwrap());
+    assert_eq!((read.torn.len(), read.errors.len()), (0, 0));
+    assert_eq!(read.lines.len() as u64, writers * per_writer);
+    assert_eq!(dedup_history(read.lines).len() as u64, writers * per_writer);
+}
+
+#[test]
+fn args_null_with_script_file_is_accepted() {
+    let text = String::from_utf8(read("valid/sls-batch--script-file.json")).unwrap();
+    let with_null = text.replace("\"script_file\":", "\"args\":null,\"script_file\":");
+    let batch: Batch = parse_enveloped(&with_null).unwrap();
+    assert_eq!(to_canonical(&batch) + "\n", text);
 }

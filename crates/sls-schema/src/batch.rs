@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::common::{
     check_absolute_path, check_no_nul, check_nonempty, check_opt_seconds, check_path,
-    check_positive_seconds, check_seconds, check_unique, check_whole_minutes, format_tag,
-    Enveloped, Format, RunId, TaskId, Validate, WorkerName, V1,
+    check_positive_seconds, check_seconds, check_unique, check_whole_mib, check_whole_minutes,
+    check_whole_seconds, deserialize_unique_map, format_tag, Enveloped, Format, RunId, TaskId,
+    Validate, WorkerName, V1,
 };
 
 format_tag!(
@@ -120,7 +121,7 @@ pub enum TaskKind {
     Fallback,
 }
 
-/// An output file or directory of a task.
+/// A file or directory path of a task (outputs; inputs in `.tasks.json`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Output {
@@ -135,7 +136,10 @@ pub struct Output {
 /// argument `script_file`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(extend("oneOf" = [{"required": ["args"]}, {"required": ["script_file"]}]))]
+#[schemars(extend("oneOf" = [
+    {"required": ["args"], "properties": {"args": {"type": "array"}}},
+    {"required": ["script_file"], "properties": {"script_file": {"type": "string"}}},
+]))]
 pub struct Task {
     pub task_id: TaskId,
     pub rule: String,
@@ -148,7 +152,8 @@ pub struct Task {
     pub args: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script_file: Option<String>,
-    /// Variables to set; values are literal.
+    /// Variables to set; values are literal. Duplicate keys are an error.
+    #[serde(deserialize_with = "deserialize_unique_map")]
     pub env_set: BTreeMap<String, String>,
     /// Variables to remove.
     pub env_unset: Vec<String>,
@@ -157,7 +162,11 @@ pub struct Task {
     /// unset or empty in the worker's environment. Used for a conda env's
     /// `PATH` (`{"PATH": "<env>/bin"}`), whose inherited value is known only
     /// on the compute node. Values are literal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_unique_map",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub env_prepend: Option<BTreeMap<String, String>>,
     pub outputs: Vec<Output>,
     pub logs: Vec<String>,
@@ -203,9 +212,18 @@ impl Validate for WorkerSpec {
                 self.admission_mem_bytes, self.mem_bytes
             ));
         }
+        check_whole_mib("mem_bytes", self.mem_bytes)?;
+        check_whole_mib("admission_mem_bytes", self.admission_mem_bytes)?;
         check_whole_minutes("walltime_s", self.walltime_s)?;
-        check_seconds("grace_s", self.grace_s)?;
+        check_whole_seconds("grace_s", self.grace_s)?;
         check_seconds("term_lead_s", self.term_lead_s)?;
+        if self.walltime_s <= self.grace_s + self.term_lead_s {
+            return Err(format!(
+                "walltime_s {} must exceed grace_s + term_lead_s ({})",
+                self.walltime_s,
+                self.grace_s + self.term_lead_s
+            ));
+        }
         check_nonempty("plugin_version", &self.plugin_version)?;
         check_positive_seconds("watchdog_interval_s", self.watchdog_interval_s)?;
         check_positive_seconds("fsync_interval_s", self.fsync_interval_s)?;
@@ -268,6 +286,7 @@ impl Task {
                 self.threads, worker.admission_cores
             ));
         }
+        check_whole_mib("admission_mem_bytes", self.admission_mem_bytes)?;
         if self.admission_mem_bytes > self.mem_limit_bytes {
             return Err(format!(
                 "admission_mem_bytes {} exceeds mem_limit_bytes {}",
@@ -284,6 +303,15 @@ impl Task {
         check_seconds("planned_time_s", self.planned_time_s)?;
         Ok(())
     }
+}
+
+/// `deserialize_unique_map` for an optional map (`null` is `None`).
+fn deserialize_opt_unique_map<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Unique(#[serde(deserialize_with = "deserialize_unique_map")] BTreeMap<String, String>);
+    Ok(Option::<Unique>::deserialize(d)?.map(|u| u.0))
 }
 
 /// An environment variable name: not empty, no `=` and no NUL.

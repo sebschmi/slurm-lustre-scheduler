@@ -68,7 +68,13 @@ impl Manifest {
     /// file and is its only writer, so (unlike `append_line`) there is no
     /// torn fragment of another writer to check for.
     pub fn write(&self, line: &ManifestLine) {
-        let bytes = to_line(line);
+        let bytes = match to_line(line) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                crate::log(&format!("manifest: invalid line {line:?}: {e}"));
+                return;
+            }
+        };
         match (&self.file).write(&bytes) {
             Ok(n) if n == bytes.len() => {}
             Ok(n) => crate::log(&format!(

@@ -20,10 +20,13 @@ repository = "https://github.com/sebschmi/slurm-lustre-scheduler"
 
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
-libc = "0.2.170"
+libc = "0.2"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# Float formatting must stay as the Python mirror reproduces it; the
+# fixture schemas/fixtures/floats.txt checks it on every update (Cargo.lock
+# pins the exact version).
+serde_json = "1.0.154"
 tempfile = "3"
 sls-schema = { path = "crates/sls-schema" }
 sls-admission = { path = "crates/sls-admission" }

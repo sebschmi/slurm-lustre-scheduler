@@ -9,7 +9,7 @@ use crate::common::{
     detect_format, parse_enveloped, to_canonical, Enveloped, Error, ErrorKind, Format, Layout, Line,
 };
 use crate::history::{dedup_history, HistoryCompacted, HistoryRecord, ModelSnapshot};
-use crate::index::{open_runs, ActiveLine, RunIndexHeader, RunIndexLine, WorkerTasks};
+use crate::index::{open_runs, ActiveLine, Claim, RunIndexHeader, RunIndexLine, WorkerTasks};
 use crate::jsonl::{read_self_describing, read_with_header, JsonlWithHeader};
 use crate::manifest::{ManifestHeader, ManifestLine, ManifestSummary};
 use crate::protocol::{PlanReply, PlanRequest};
@@ -38,7 +38,13 @@ impl Summary {
     }
 }
 
-/// Detects the format of the file contents `bytes` and validates them.
+/// The canonical text of a value that was read (and so validated).
+fn canon<T: serde::Serialize + crate::common::Validate>(value: &T) -> String {
+    to_canonical(value).expect("values that were read are valid")
+}
+
+/// Detects the format of the file contents `bytes` and validates them
+/// strictly: any invalid line makes the file invalid.
 pub fn check_bytes(bytes: &[u8]) -> Result<Summary, Error> {
     let format = detect(bytes)?;
     match format.layout() {
@@ -78,7 +84,9 @@ fn detect(bytes: &[u8]) -> Result<Format, Error> {
             let e = whole.expect_err("checked above");
             Err(Error::new(
                 ErrorKind::Json,
-                format!("cannot detect the format: {e}"),
+                format!(
+                    "cannot detect the format (the first line is not JSON; a torn header?): {e}"
+                ),
             ))
         }
     }
@@ -89,7 +97,7 @@ fn check_document(format: Format, text: &str) -> Result<Summary, Error> {
     let line = match format {
         Format::Batch => {
             let batch: Batch = parse_enveloped(text)?;
-            summary.canonical.push(to_canonical(&batch));
+            summary.canonical.push(canon(&batch));
             let w = &batch.worker;
             format!(
                 "worker {}: {} tasks, {} cores ({} admitted), {} bytes ({} admitted), walltime {} s",
@@ -104,12 +112,12 @@ fn check_document(format: Format, text: &str) -> Result<Summary, Error> {
         }
         Format::Tasks => {
             let tasks: WorkerTasks = parse_enveloped(text)?;
-            summary.canonical.push(to_canonical(&tasks));
+            summary.canonical.push(canon(&tasks));
             format!("worker {}: {} tasks", tasks.worker, tasks.tasks.len())
         }
         Format::HistoryCompacted => {
             let c: HistoryCompacted = parse_enveloped(text)?;
-            summary.canonical.push(to_canonical(&c));
+            summary.canonical.push(canon(&c));
             format!(
                 "rule {}: {} compacted files, written by {}",
                 c.rule,
@@ -117,9 +125,21 @@ fn check_document(format: Format, text: &str) -> Result<Summary, Error> {
                 c.written_by
             )
         }
+        Format::Claim => {
+            let c: Claim = parse_enveloped(text)?;
+            summary.canonical.push(canon(&c));
+            format!(
+                "{} claim on {:?} by {} (pid {} on {})",
+                enum_name(&c.purpose),
+                c.target,
+                c.claimant,
+                c.pid,
+                c.host
+            )
+        }
         Format::Model => {
             let m: ModelSnapshot = parse_enveloped(text)?;
-            summary.canonical.push(to_canonical(&m));
+            summary.canonical.push(canon(&m));
             format!(
                 "rule {}: {} records, token {:?}",
                 m.rule, m.n_records, m.model_token
@@ -165,12 +185,13 @@ fn read_headed<H: Enveloped, L: Line>(
         header,
         lines,
         torn,
-    } = read_with_header::<H, L>(bytes)?;
+        ..
+    } = read_with_header::<H, L>(bytes)?.strict()?;
     summary.torn = torn;
     if let Some(header) = &header {
-        summary.canonical.push(to_canonical(header));
+        summary.canonical.push(canon(header));
     }
-    summary.canonical.extend(lines.iter().map(to_canonical));
+    summary.canonical.extend(lines.iter().map(canon));
     Ok(header.map(|h| (h, lines)))
 }
 
@@ -275,9 +296,9 @@ fn check_jsonl(format: Format, bytes: &[u8]) -> Result<Summary, Error> {
             }
         }
         Format::Active => {
-            let read = read_self_describing::<ActiveLine>(bytes)?;
+            let read = read_self_describing::<ActiveLine>(bytes).strict()?;
             summary.torn = read.torn;
-            summary.canonical = read.lines.iter().map(to_canonical).collect();
+            summary.canonical = read.lines.iter().map(canon).collect();
             let open = open_runs(&read.lines);
             let runs: std::collections::BTreeSet<_> =
                 read.lines.iter().map(|l| &l.run_id).collect();
@@ -300,9 +321,9 @@ fn check_jsonl(format: Format, bytes: &[u8]) -> Result<Summary, Error> {
             ));
         }
         Format::History => {
-            let read = read_self_describing::<HistoryRecord>(bytes)?;
+            let read = read_self_describing::<HistoryRecord>(bytes).strict()?;
             summary.torn = read.torn;
-            summary.canonical = read.lines.iter().map(to_canonical).collect();
+            summary.canonical = read.lines.iter().map(canon).collect();
             let total = read.lines.len();
             let records = dedup_history(read.lines);
             summary.lines.push(format!(

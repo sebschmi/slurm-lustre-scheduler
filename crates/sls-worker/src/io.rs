@@ -56,6 +56,18 @@ enum Message {
     Eof(u64),
 }
 
+/// What the writer has done with one stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamStatus {
+    /// Bytes written to the file (0: no file was created).
+    pub written: u64,
+    /// EOF was reached and every byte was handled.
+    pub done: bool,
+}
+
+/// A stream's id.
+pub type Token = u64;
+
 /// Statistics for the worker log.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IoStats {
@@ -69,6 +81,9 @@ pub struct IoHub {
     epoll: Arc<Epoll>,
     wake: Arc<EventFd>,
     files: Arc<Mutex<HashMap<u64, PathBuf>>>,
+    status: Arc<Mutex<HashMap<u64, StreamStatus>>>,
+    /// Written by the writer when a stream is done (the main loop polls it).
+    done_event: Arc<EventFd>,
     next_token: u64,
     reader: Option<JoinHandle<()>>,
     writer_done: Receiver<IoStats>,
@@ -83,6 +98,8 @@ impl IoHub {
         let wake = Arc::new(EventFd::new()?);
         epoll.add(wake.raw(), libc::EPOLLIN as u32, WAKE)?;
         let files: Arc<Mutex<HashMap<u64, PathBuf>>> = Arc::default();
+        let status: Arc<Mutex<HashMap<u64, StreamStatus>>> = Arc::default();
+        let done_event = Arc::new(EventFd::new()?);
         let (tx, rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let reader = {
@@ -93,10 +110,16 @@ impl IoHub {
         };
         {
             let (shared, wake, files) = (shared.clone(), wake.clone(), files.clone());
+            let (status, done_event) = (status.clone(), done_event.clone());
             std::thread::Builder::new()
                 .name("sls-io-writer".into())
                 .spawn(move || {
-                    let stats = writer_loop(&shared, &wake, &files, rx, buffer_bytes, write_delay);
+                    let ends = Ends {
+                        status: &status,
+                        done_event: &done_event,
+                    };
+                    let stats =
+                        writer_loop(&shared, &wake, &files, &ends, rx, buffer_bytes, write_delay);
                     let _ = done_tx.send(stats);
                 })?;
         }
@@ -105,18 +128,52 @@ impl IoHub {
             epoll,
             wake,
             files,
+            status,
+            done_event,
             next_token: WAKE + 1,
             reader: Some(reader),
             writer_done: done_rx,
         })
     }
 
+    /// The fd that becomes readable when a stream is done.
+    pub fn done_fd(&self) -> std::os::fd::RawFd {
+        self.done_event.raw()
+    }
+
+    /// Clears the readiness of [`IoHub::done_fd`].
+    pub fn drain_done(&self) {
+        self.done_event.drain();
+    }
+
+    /// The writer's progress on a stream.
+    pub fn status(&self, token: Token) -> StreamStatus {
+        self.status
+            .lock()
+            .unwrap()
+            .get(&token)
+            .copied()
+            .unwrap_or(StreamStatus {
+                written: 0,
+                done: true,
+            })
+    }
+
+    /// Forgets a stream's status (after its task's line is written).
+    pub fn forget(&self, token: Token) {
+        self.status.lock().unwrap().remove(&token);
+    }
+
     /// Adds the read end of a task pipe whose bytes go to `path`.
-    pub fn add(&mut self, fd: OwnedFd, path: PathBuf) -> std::io::Result<()> {
+    pub fn add(&mut self, fd: OwnedFd, path: PathBuf) -> std::io::Result<Token> {
         sys::set_nonblocking(fd.as_raw_fd())?;
         let token = self.next_token;
         self.next_token += 1;
         self.files.lock().unwrap().insert(token, path);
+        self.status
+            .lock()
+            .unwrap()
+            .insert(token, StreamStatus::default());
         let raw = fd.as_raw_fd();
         let mut shared = self.shared.lock().unwrap();
         shared.streams.insert(
@@ -131,7 +188,9 @@ impl IoHub {
             .add(raw, (libc::EPOLLIN | libc::EPOLLONESHOT) as u32, token)
             .inspect_err(|_| {
                 shared.streams.remove(&token);
-            })
+                self.status.lock().unwrap().remove(&token);
+            })?;
+        Ok(token)
     }
 
     /// Stops accepting streams and waits up to `timeout` until every stream
@@ -253,10 +312,17 @@ fn read_stream(
     }
 }
 
+/// Where the writer reports finished streams.
+struct Ends<'a> {
+    status: &'a Mutex<HashMap<u64, StreamStatus>>,
+    done_event: &'a EventFd,
+}
+
 fn writer_loop(
     shared: &Mutex<Shared>,
     wake: &EventFd,
     paths: &Mutex<HashMap<u64, PathBuf>>,
+    ends: &Ends<'_>,
     rx: Receiver<Message>,
     limit: usize,
     write_delay: Option<Duration>,
@@ -284,6 +350,8 @@ fn writer_loop(
                         if failed_paths.insert(token) {
                             crate::log(&format!("task output write failed: {e}"));
                         }
+                    } else if let Some(s) = ends.status.lock().unwrap().get_mut(&token) {
+                        s.written += data.len() as u64;
                     }
                 }
                 if let Some(delay) = write_delay {
@@ -304,6 +372,10 @@ fn writer_loop(
             Message::Eof(token) => {
                 files.remove(&token);
                 paths.lock().unwrap().remove(&token);
+                if let Some(s) = ends.status.lock().unwrap().get_mut(&token) {
+                    s.done = true;
+                }
+                ends.done_event.notify();
             }
         }
     }

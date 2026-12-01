@@ -2,7 +2,7 @@
   "$defs": {
     "Output": {
       "additionalProperties": false,
-      "description": "An output file or directory of a task.",
+      "description": "A file or directory path of a task (outputs; inputs in `.tasks.json`).",
       "properties": {
         "is_directory": {
           "description": "A `directory()` output, deleted with `rm -rf`.",
@@ -51,11 +51,31 @@
     },
     "TaskPaths": {
       "additionalProperties": false,
-      "description": "The paths of one task, absolute and lexically normalized.",
+      "description": "One task of a worker: its paths (absolute and lexically normalized) and\nthe history identity of the run, so that recovery can write history\nrecords for orphans (plan §2 step 7) without the Snakemake job.",
       "properties": {
+        "attempt": {
+          "description": "Snakemake's attempt (≥ 1).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "factor_group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "inputs": {
+          "description": "`directory()` inputs have `is_directory` (conflict subtrees).",
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/Output"
           },
           "type": "array"
         },
@@ -71,6 +91,22 @@
         "outputs": {
           "items": {
             "$ref": "#/$defs/Output"
+          },
+          "type": "array"
+        },
+        "params": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
           },
           "type": "array"
         },
@@ -90,6 +126,36 @@
         },
         "task_id": {
           "$ref": "#/$defs/TaskId"
+        },
+        "threads": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version_first_seen": {
+          "format": "double",
+          "type": "number"
+        },
+        "version_hash": {
+          "description": "The history identity (as in `HistoryRecord`).",
+          "type": "string"
+        },
+        "wildcards": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -98,7 +164,13 @@
         "kind",
         "outputs",
         "logs",
-        "inputs"
+        "inputs",
+        "version_hash",
+        "version_first_seen",
+        "wildcards",
+        "params",
+        "attempt",
+        "threads"
       ],
       "type": "object"
     },

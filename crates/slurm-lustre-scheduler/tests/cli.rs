@@ -110,3 +110,26 @@ fn check_accepts_fixtures_and_rejects_garbage() {
         "{stderr}"
     );
 }
+
+#[test]
+fn check_json_reports_every_file() {
+    let output = binary()
+        .args(["check", "--json"])
+        .arg(fixtures().join("valid/sls-manifest--torn-last-line.jsonl"))
+        .arg(fixtures().join("invalid/semantic/sls-batch--args-and-script.json"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "one file is invalid");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let results: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["valid"], true);
+    assert_eq!(results[0]["format"], "sls-manifest");
+    assert_eq!(results[0]["torn"], serde_json::json!([4]));
+    assert_eq!(results[0]["canonical"].as_array().unwrap().len(), 3);
+    assert_eq!(results[1]["valid"], false);
+    assert_eq!(results[1]["kind"], "semantic");
+}

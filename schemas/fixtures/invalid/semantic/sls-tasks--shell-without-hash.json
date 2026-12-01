@@ -1,1 +1,1 @@
-{"format":"sls-tasks","version":1,"run_id":"20261201T143005Z-0123456789abcdef","seq":3,"worker":"sls-20261201T143005Z-0123456789abcdef-3","tasks":[{"task_id":"7-2","rule":"compare_ts","kind":"shell","outputs":[],"logs":[],"inputs":[]}]}
+{"format":"sls-tasks","version":1,"run_id":"20261201T143005Z-0123456789abcdef","seq":3,"worker":"sls-20261201T143005Z-0123456789abcdef-3","tasks":[{"task_id":"7-2","rule":"compare_ts","kind":"shell","outputs":[],"logs":[],"inputs":[],"version_hash":"ffff","version_first_seen":1764599405.25,"wildcards":[],"params":[],"attempt":2,"threads":1}]}

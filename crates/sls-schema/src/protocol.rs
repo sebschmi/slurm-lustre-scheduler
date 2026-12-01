@@ -11,8 +11,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
-    check_nonempty, check_opt_seconds, check_positive_seconds, check_seconds, check_unique,
-    check_whole_minutes, format_tag, Enveloped, Format, Line, TaskId, Validate, V1,
+    check_absolute_path, check_nonempty, check_opt_seconds, check_pairs, check_positive_seconds,
+    check_seconds, check_unique, check_whole_mib, check_whole_minutes, check_whole_seconds,
+    format_tag, Enveloped, Format, Line, RunId, TaskId, Validate, V1,
 };
 use crate::history::HistoryRecord;
 
@@ -151,6 +152,9 @@ pub struct PlanSettings {
     pub max_worker_mem_bytes: u64,
     pub max_walltime_s: f64,
     pub max_tasks_per_worker: u32,
+    /// Q6: fallback tasks per worker; 1 (the default) gives every fallback
+    /// job its own worker, more batches them sequentially.
+    pub fallback_tasks_per_worker: u32,
     pub grace_s: f64,
     pub term_lead_s: f64,
     pub worker_overhead_base_bytes: u64,
@@ -273,6 +277,70 @@ pub struct PackedWorker {
     pub tasks: Vec<PackedTask>,
 }
 
+/// A change of the co-process's state, reported by `pack` so that the
+/// plugin can keep its replay mirror (the `calibration` request and the
+/// `packable_since` of `add`) without re-implementing the holding rules.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "change", rename_all = "snake_case", deny_unknown_fields)]
+pub enum StateChange {
+    /// Rule 5 drew a calibration sample for a group.
+    CalibrationSampled {
+        rule: String,
+        version_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        factor_group: Option<String>,
+        sample: Vec<TaskId>,
+        started_at: f64,
+    },
+    /// The group's calibration completed (sample collected or max wait).
+    CalibrationDone {
+        rule: String,
+        version_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        factor_group: Option<String>,
+        at: f64,
+    },
+    /// A held task became packable (`packable_since` set) or stopped being
+    /// packable (absent).
+    PackableSince {
+        task_id: TaskId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        packable_since: Option<f64>,
+    },
+}
+
+impl Validate for StateChange {
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            StateChange::CalibrationSampled {
+                rule,
+                version_hash,
+                sample,
+                started_at,
+                ..
+            } => {
+                check_nonempty("rule", rule)?;
+                check_nonempty("version_hash", version_hash)?;
+                check_unique("sample task_id", sample)?;
+                check_seconds("started_at", *started_at)
+            }
+            StateChange::CalibrationDone {
+                rule,
+                version_hash,
+                at,
+                ..
+            } => {
+                check_nonempty("rule", rule)?;
+                check_nonempty("version_hash", version_hash)?;
+                check_seconds("at", *at)
+            }
+            StateChange::PackableSince { packable_since, .. } => {
+                check_opt_seconds("packable_since", *packable_since)
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Requests.
 
@@ -287,6 +355,11 @@ pub enum PlanRequest {
         version: V1,
         id: u64,
         plugin_version: String,
+        /// The plugin's absolute state dir (`.snakemake/slurm-lustre/`),
+        /// where the co-process finds `history/`.
+        state_dir: String,
+        /// The current run.
+        run_id: RunId,
         settings: PlanSettings,
     },
     /// New held tasks (or the replay of held and submitting tasks).
@@ -395,6 +468,9 @@ pub enum PlanReply {
         changed_predictions: Vec<TaskPrediction>,
         /// Opaque; compared only for inequality.
         model_token: String,
+        /// Changes of the co-process's state that the plugin mirrors for a
+        /// replay (R14): calibration decisions and packable-since times.
+        state_changes: Vec<StateChange>,
     },
     /// The ids the co-process did not know (the plugin sends `add`).
     Release {
@@ -443,13 +519,6 @@ impl Line for PlanReply {}
 
 // ---------------------------------------------------------------------------
 // Validation.
-
-fn check_pairs(name: &str, pairs: &[(String, String)]) -> Result<(), String> {
-    for (key, _) in pairs {
-        check_nonempty(name, key)?;
-    }
-    check_unique(name, pairs.iter().map(|(k, _)| k))
-}
 
 fn check_quantile(name: &str, q: f64) -> Result<(), String> {
     if q > 0.0 && q < 1.0 {
@@ -526,7 +595,10 @@ impl Validate for PlanSettings {
         if self.max_tasks_per_worker == 0 {
             return Err("max_tasks_per_worker must be >= 1".into());
         }
-        check_seconds("grace_s", self.grace_s)?;
+        if self.fallback_tasks_per_worker == 0 {
+            return Err("fallback_tasks_per_worker must be >= 1".into());
+        }
+        check_whole_seconds("grace_s", self.grace_s)?;
         check_seconds("term_lead_s", self.term_lead_s)?;
         check_quantile("time_quantile", self.time_quantile)?;
         check_quantile("mem_quantile", self.mem_quantile)?;
@@ -583,6 +655,8 @@ impl Validate for PackedWorker {
         if self.admission_mem_bytes > self.mem_bytes {
             return Err("admission_mem_bytes exceeds mem_bytes".into());
         }
+        check_whole_mib("mem_bytes", self.mem_bytes)?;
+        check_whole_mib("admission_mem_bytes", self.admission_mem_bytes)?;
         check_whole_minutes("walltime_s", self.walltime_s)?;
         if self.tasks.is_empty() {
             return Err("a worker has at least one task".into());
@@ -590,6 +664,7 @@ impl Validate for PackedWorker {
         for task in &self.tasks {
             check_positive_seconds("time_limit_s", task.time_limit_s)?;
             check_seconds("planned_time_s", task.planned_time_s)?;
+            check_whole_mib("admission_mem_bytes", task.admission_mem_bytes)?;
             if task.admission_mem_bytes > task.mem_limit_bytes
                 || task.admission_mem_bytes > self.admission_mem_bytes
             {
@@ -609,10 +684,12 @@ impl Validate for PlanRequest {
         match self {
             PlanRequest::Hello {
                 plugin_version,
+                state_dir,
                 settings,
                 ..
             } => {
                 check_nonempty("plugin_version", plugin_version)?;
+                check_absolute_path("state_dir", state_dir)?;
                 settings.validate()
             }
             PlanRequest::Add { tasks, .. } => {
@@ -676,8 +753,10 @@ impl Validate for PlanReply {
             PlanReply::Pack {
                 workers,
                 changed_predictions,
+                state_changes,
                 ..
             } => {
+                state_changes.iter().try_for_each(Validate::validate)?;
                 for w in workers {
                     w.validate()?;
                 }

@@ -71,15 +71,25 @@ pub fn read_signals(fd: &OwnedFd) -> Vec<libc::c_int> {
     signals
 }
 
-/// Waits until `fd` is readable or the timeout passes (`None`: forever).
-pub fn poll_readable(fd: RawFd, timeout_ms: Option<i32>) {
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
+/// Waits until one of `fds` is readable or the timeout passes (`None`:
+/// forever).
+pub fn poll_readable(fds: &[RawFd], timeout_ms: Option<i32>) {
+    let mut pfds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    // SAFETY: a valid pollfd array. EINTR and errors just return early.
+    unsafe {
+        libc::poll(
+            pfds.as_mut_ptr(),
+            pfds.len() as libc::nfds_t,
+            timeout_ms.unwrap_or(-1),
+        )
     };
-    // SAFETY: one valid pollfd. EINTR and errors just return early.
-    unsafe { libc::poll(&mut pfd, 1, timeout_ms.unwrap_or(-1)) };
 }
 
 /// Makes the worker the reaper of its orphaned descendants.

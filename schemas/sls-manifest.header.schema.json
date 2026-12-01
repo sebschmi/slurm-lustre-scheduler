@@ -33,6 +33,10 @@
       "minimum": 0,
       "type": "integer"
     },
+    "plugin_version": {
+      "description": "The version of the binary that runs the worker.",
+      "type": "string"
+    },
     "run_id": {
       "$ref": "#/$defs/RunId"
     },
@@ -74,7 +78,8 @@
     "seq",
     "host",
     "pid",
-    "started_at"
+    "started_at",
+    "plugin_version"
   ],
   "title": "sls-manifest: header line of manifest.jsonl",
   "type": "object"

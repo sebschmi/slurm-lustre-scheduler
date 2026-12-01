@@ -28,6 +28,9 @@ pub enum Format {
     HistoryCompacted,
     /// `history/<rule>/model.json`
     Model,
+    /// Heartbeat-mode claim files: `runs/<dead-id>.recovering.<n>` and the
+    /// compaction claim in `history/<rule>/`.
+    Claim,
     /// The requests of the `plan --serve` protocol (stdin).
     PlanRequest,
     /// The replies of the `plan --serve` protocol (stdout).
@@ -48,7 +51,7 @@ pub enum Layout {
 
 impl Format {
     /// All formats, in a fixed order.
-    pub const ALL: [Format; 10] = [
+    pub const ALL: [Format; 11] = [
         Format::Batch,
         Format::Manifest,
         Format::RunIndex,
@@ -57,6 +60,7 @@ impl Format {
         Format::History,
         Format::HistoryCompacted,
         Format::Model,
+        Format::Claim,
         Format::PlanRequest,
         Format::PlanReply,
     ];
@@ -72,6 +76,7 @@ impl Format {
             Format::History => "sls-history",
             Format::HistoryCompacted => "sls-history-compacted",
             Format::Model => "sls-model",
+            Format::Claim => "sls-claim",
             Format::PlanRequest => "sls-plan-request",
             Format::PlanReply => "sls-plan-reply",
         }
@@ -89,6 +94,7 @@ impl Format {
             | Format::History
             | Format::HistoryCompacted
             | Format::Model
+            | Format::Claim
             | Format::PlanRequest
             | Format::PlanReply => 1,
         }
@@ -96,9 +102,11 @@ impl Format {
 
     pub const fn layout(self) -> Layout {
         match self {
-            Format::Batch | Format::Tasks | Format::HistoryCompacted | Format::Model => {
-                Layout::Document
-            }
+            Format::Batch
+            | Format::Tasks
+            | Format::HistoryCompacted
+            | Format::Model
+            | Format::Claim => Layout::Document,
             Format::Manifest | Format::RunIndex | Format::PlanRequest | Format::PlanReply => {
                 Layout::JsonlWithHeader
             }
@@ -265,11 +273,13 @@ pub(crate) enum Parsed<T> {
     Invalid(Error),
 }
 
-/// Whether a text is JSON at all. serde's error categories cannot tell:
-/// some structural errors (e.g. a tuple with too many elements) are
-/// reported as syntax errors, so this parses the text again generically.
-fn is_json(text: &str) -> bool {
-    serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok()
+/// Whether a text is JSON at all, by the rules of `serde_json::Value`: no
+/// lone surrogates, numbers within the f64 range, nesting depth below 128.
+/// (serde's error categories cannot tell "not JSON" from "wrong shape", and
+/// `IgnoredAny` accepts all three of these.) The Python mirror applies the
+/// same rules.
+pub(crate) fn is_json(text: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(text).is_ok()
 }
 
 /// Parses an enveloped value. The text is parsed straight into `T` (which
@@ -325,8 +335,14 @@ pub fn parse_line<L: Line>(text: &str) -> Result<L, Error> {
 /// The canonical JSON text of a value: compact, fields in declaration
 /// order, map keys sorted, no trailing newline. The Python mirror produces
 /// the same bytes.
-pub fn to_canonical<T: Serialize>(value: &T) -> String {
-    serde_json::to_string(value).expect("format types always serialize")
+///
+/// The value is validated first (writers never write what readers refuse):
+/// a [`Validate`] failure is a `semantic` error.
+pub fn to_canonical<T: Serialize + Validate>(value: &T) -> Result<String, Error> {
+    value
+        .validate()
+        .map_err(|m| Error::new(ErrorKind::Semantic, m))?;
+    serde_json::to_string(value).map_err(|e| Error::new(ErrorKind::Schema, e.to_string()))
 }
 
 // ---------------------------------------------------------------------------
@@ -691,6 +707,58 @@ pub(crate) fn check_whole_minutes(name: &str, value: f64) -> Result<(), String> 
     }
 }
 
+/// Seconds that must be a whole number (e.g. the `--signal` grace).
+pub(crate) fn check_whole_seconds(name: &str, value: f64) -> Result<(), String> {
+    check_seconds(name, value)?;
+    if value.fract() == 0.0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} must be a whole number of seconds, got {value}"
+        ))
+    }
+}
+
+pub(crate) const MIB: u64 = 1 << 20;
+
+/// Memory that must be a whole number of MiB (Slurm's `--mem` unit and the
+/// admission rounding of plan §4.2).
+pub(crate) fn check_whole_mib(name: &str, value: u64) -> Result<(), String> {
+    if value % MIB == 0 {
+        Ok(())
+    } else {
+        Err(format!("{name} must be a whole number of MiB, got {value}"))
+    }
+}
+
+/// Deserializes a string map and refuses duplicate keys (a plain
+/// `BTreeMap` would silently keep the last one).
+pub(crate) fn deserialize_unique_map<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<std::collections::BTreeMap<String, String>, D::Error> {
+    struct UniqueMap;
+    impl<'de> serde::de::Visitor<'de> for UniqueMap {
+        type Value = std::collections::BTreeMap<String, String>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map of strings")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut result = std::collections::BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, String>()? {
+                if result.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!("duplicate key `{key}`")));
+                }
+                result.insert(key, value);
+            }
+            Ok(result)
+        }
+    }
+    d.deserialize_map(UniqueMap)
+}
+
 pub(crate) fn check_nonempty(name: &str, value: &str) -> Result<(), String> {
     if value.is_empty() {
         Err(format!("{name} must not be empty"))
@@ -721,6 +789,14 @@ pub(crate) fn check_absolute_path(name: &str, value: &str) -> Result<(), String>
     } else {
         Err(format!("{name} must be an absolute path, got {value:?}"))
     }
+}
+
+/// Ordered (name, value) pairs: names non-empty and unique.
+pub(crate) fn check_pairs(name: &str, pairs: &[(String, String)]) -> Result<(), String> {
+    for (key, _) in pairs {
+        check_nonempty(name, key)?;
+    }
+    check_unique(name, pairs.iter().map(|(k, _)| k))
 }
 
 pub(crate) fn check_unique<'a, T: Ord + fmt::Display + 'a>(
