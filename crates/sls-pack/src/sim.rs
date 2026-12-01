@@ -13,21 +13,8 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
-pub use sls_admission::{Capacity, Need, SimTask, Simulation};
+pub use sls_admission::{plan_time_budget, Capacity, Need, SimTask, Simulation, START_MARGIN_S};
 use sls_schema::manifest::NotStartedReason;
-
-/// The start margin of the packing simulation: it plans with 30 s less time
-/// than the worker admits with, so a worker that starts its first admission
-/// up to 30 s late still admits everything that was planned (P2 review:
-/// `sls_admission::START_MARGIN_S`; this copy goes when the revised P2 is
-/// merged).
-pub const START_MARGIN_S: f64 = 30.0;
-
-/// The packing simulation's budget for a worker of `walltime_s`:
-/// [`time_budget`] − [`START_MARGIN_S`] (P2's `plan_time_budget`).
-pub fn plan_time_budget(walltime_s: f64, grace_s: f64) -> f64 {
-    time_budget(walltime_s, grace_s) - START_MARGIN_S
-}
 
 /// The time a task may still plan to use in a worker with `walltime_s`
 /// left (the worker's rule, [`sls_admission::time_budget`]).
@@ -41,9 +28,16 @@ pub fn walltime_for_budget(budget_s: f64, grace_s: f64) -> f64 {
     budget_s + grace_s + sls_admission::WALLTIME_MARGIN_S
 }
 
-/// The reference simulation of P2 (for tests and checks).
-pub fn simulate_reference(capacity: Capacity, time_budget_s: f64, tasks: &[SimTask]) -> Simulation {
-    sls_admission::simulate(capacity, time_budget_s, tasks)
+/// The reference simulation of P2 (for tests and checks): a worker of
+/// `walltime_s` and `grace_s`, planned with [`plan_time_budget`]. It is the
+/// same as [`simulate`] with that budget; non-finite inputs are an error.
+pub fn simulate_reference(
+    capacity: Capacity,
+    walltime_s: f64,
+    grace_s: f64,
+    tasks: &[SimTask],
+) -> Result<Simulation, String> {
+    sls_admission::simulate(capacity, walltime_s, grace_s, tasks)
 }
 
 /// An f64 end time with a total order (no NaN: durations are finite).
@@ -178,9 +172,10 @@ mod tests {
             mem_bytes: 1000,
         };
         let t = |threads, mem, d| task(threads, mem, d, d);
+        // (walltime, tasks); grace 0, so the budget is walltime - 90 s.
         let cases: Vec<(f64, Vec<SimTask>)> = vec![
             (
-                1e6,
+                1e6 + 90.0,
                 vec![
                     t(2, 100, 10.0),
                     t(2, 100, 10.0),
@@ -188,15 +183,18 @@ mod tests {
                     t(1, 100, 5.0),
                 ],
             ),
-            (1e6, vec![t(3, 100, 10.0), t(4, 100, 10.0), t(1, 100, 10.0)]),
-            (25.0, vec![t(4, 1, 20.0), t(4, 1, 10.0)]),
-            (30.0, vec![t(4, 1, 20.0), t(4, 1, 10.0), t(5, 1, 1.0)]),
-            (1e6, vec![]),
+            (
+                1e6 + 90.0,
+                vec![t(3, 100, 10.0), t(4, 100, 10.0), t(1, 100, 10.0)],
+            ),
+            (115.0, vec![t(4, 1, 20.0), t(4, 1, 10.0)]),
+            (120.0, vec![t(4, 1, 20.0), t(4, 1, 10.0), t(5, 1, 1.0)]),
+            (1e6 + 90.0, vec![]),
         ];
-        for (budget, tasks) in cases {
+        for (walltime, tasks) in cases {
             assert_eq!(
-                simulate(cap, budget, &tasks),
-                simulate_reference(cap, budget, &tasks)
+                simulate(cap, plan_time_budget(walltime, 0.0), &tasks),
+                simulate_reference(cap, walltime, 0.0, &tasks).unwrap()
             );
         }
     }
@@ -229,13 +227,14 @@ mod tests {
         fn fast_simulation_equals_the_reference(
             cores in 1u32..=8,
             mem in 0u64..=12,
-            budget in prop_oneof![Just(1e9), 0.0f64..200.0],
+            walltime in prop_oneof![Just(1e9), 0.0f64..300.0],
+            grace in prop_oneof![Just(0.0), 0.0f64..20.0],
             tasks in proptest::collection::vec(arb_task(), 0..40),
         ) {
             let cap = Capacity { cores, mem_bytes: mem * 100 };
             prop_assert_eq!(
-                simulate(cap, budget, &tasks),
-                simulate_reference(cap, budget, &tasks)
+                simulate(cap, plan_time_budget(walltime, grace), &tasks),
+                simulate_reference(cap, walltime, grace, &tasks).unwrap()
             );
         }
     }

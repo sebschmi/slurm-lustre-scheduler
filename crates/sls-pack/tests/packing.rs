@@ -49,10 +49,13 @@ fn worker_simulation(cfg: &PackConfig, items: &[Item], w: &Planned) -> sim::Simu
             cores: w.admission_cores,
             mem_bytes: w.admission_mem_bytes_total,
         },
-        // The plan budget: admitted even if the worker starts 30 s late.
-        sim::plan_time_budget(w.walltime_s, cfg.grace_s),
+        // Planned with the plan budget: admitted even if the worker starts
+        // 30 s late.
+        w.walltime_s,
+        cfg.grace_s,
         &tasks,
     )
+    .expect("finite simulation inputs")
 }
 
 /// The checks every packing result must pass.
@@ -119,11 +122,8 @@ fn check_packing(cfg: &PackConfig, items: &[Item], workers: &[Planned], max_task
                         duration_s: items[i].planned_time_s,
                     })
                     .collect();
-                let s = sim::simulate_reference(
-                    cap,
-                    sim::plan_time_budget(cfg.max_walltime_s, cfg.grace_s),
-                    &tasks,
-                );
+                let s = sim::simulate_reference(cap, cfg.max_walltime_s, cfg.grace_s, &tasks)
+                    .expect("finite simulation inputs");
                 assert!(
                     s.makespan_s > target || s.starts.iter().any(Result::is_err),
                     "worker {k} could have taken the next task"
