@@ -1,6 +1,6 @@
 # Implementation plan: slurm-lustre-scheduler
 
-Status: **v9** = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
+Status: **v9** = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
 
 The plan does not change any agreed decision:
 - Where the design is silent, the plan makes a choice, marked **[plan choice]**.
@@ -309,7 +309,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
    - keyed by (pid, starttime).
 
    An untagged reparented process (environment cleared or unreadable) belongs to no task. It is counted as worker-level memory, which reduces the free memory for admission, logged once, and killed at worker exit.
-5. **Memory:** per task, the sum of `RssAnon + RssShmem + VmSwap` from `/proc/<pid>/status` as a cheap first check; for tasks with several processes, and before any kill, the proportional `Pss_Anon + Pss_Shmem + SwapPss` from `/proc/<pid>/smaps_rollup` is used instead, read off the main thread, so copy-on-write pages after fork() are not counted once per process (#13 K1). Above `mem_limit_bytes`, SIGKILL all pids of the task.
+5. **Memory:** per task, the sum of `RssAnon + RssShmem + VmSwap` from `/proc/<pid>/status` as a cheap first check (an upper bound of PSS); only when that sum exceeds the task's limit, before any kill, the proportional `Pss_Anon + Pss_Shmem + SwapPss` from `/proc/<pid>/smaps_rollup` is used instead, read off the main thread, so copy-on-write pages after fork() are not counted once per process (#13 K1, Q3). The peak is sampled from PSS only occasionally. Above `mem_limit_bytes`, SIGKILL all pids of the task.
 6. **Time:** at `time_limit_s`, SIGTERM all pids of the task, then SIGKILL 10 s later.
 7. **End.**
    - Leftover pids of the task are killed.
@@ -481,6 +481,8 @@ Records are deduplicated on read by (run_id, worker, task_id).
 - **Noise σ²** = max(0.05, the pooled within-cell variance when the cells provide ≥ 100 within-cell degrees of freedom, else the variance of the final residuals) (S17).
 - **Convergence:** max |Δ| < 1e-8, or 200 sweeps.
 - **Versions** are ordered by first-seen time. The `v` block is shrunk like the others; there is no reference level. Its prior is `tau2_v = max(mean squared consecutive difference of the version effects, 0.25)`, as in models.py:114.
+- **Young versions** (#15): while the newest version of a factor group has fewer than 200 runs, its runs are held out of the fit and only calibrate it against the model fitted without them (censored calibration runs are imputed Tobit-style). Without this, the cell blocks absorb the version shift and coverage drops.
+- **Convergence** is tested on the fitted values, tolerance 1e-6 (#15).
 - **Calibration** of a new version and its heterogeneity term follow eval report §6 exactly. The residuals are those of the new version's records against the model without v.
 
 **Prediction:**
