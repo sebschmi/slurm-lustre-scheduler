@@ -297,6 +297,9 @@ pub(crate) struct TargetFit {
     pub(crate) calibrations: Vec<Calibration>,
     pub(crate) sweeps: u32,
     pub(crate) converged: bool,
+    /// No run had an observation of this target: its fit is meaningless.
+    #[serde(default)]
+    pub(crate) empty: bool,
 }
 
 impl TargetFit {
@@ -433,6 +436,11 @@ pub struct ModelPrediction {
     /// (seconds, bytes), already multiplied by [`CENSORED_FLOOR_FACTOR`].
     pub time_floor: Option<f64>,
     pub mem_floor: Option<f64>,
+    /// The rule has no observation of this target yet (e.g. all its runs
+    /// were OOM kills below their limit): `limits::prediction` uses the
+    /// cold start for it.
+    pub time_unobserved: bool,
+    pub mem_unobserved: bool,
 }
 
 impl ModelPrediction {
@@ -516,6 +524,8 @@ impl RuleModel {
             mem: one(&self.targets[1], &self.block_n[1]),
             time_floor: cell.and_then(|c| c.time).map(|t| t * CENSORED_FLOOR_FACTOR),
             mem_floor: cell.and_then(|c| c.mem).map(|m| m * CENSORED_FLOOR_FACTOR),
+            time_unobserved: self.targets[0].empty,
+            mem_unobserved: self.targets[1].empty,
         }
     }
 
@@ -798,7 +808,11 @@ impl RuleModel {
             levels,
         };
         model.check().map_err(SnapshotError)?;
-        for t in &mut model.targets {
+        // Snapshots written before `empty` existed: no run counted in the
+        // target's `v` block means no observation.
+        let v = model.levels.v_block();
+        for (t, n) in model.targets.iter_mut().zip(&model.block_n) {
+            t.empty |= n[v].iter().sum::<f64>() == 0.0;
             t.refresh_calibrations();
         }
         Ok(model)

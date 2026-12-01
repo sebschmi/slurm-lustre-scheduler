@@ -620,8 +620,6 @@ impl State {
         // block's penalty: an exact descent step along the direction that
         // Gauss-Seidel resolves only slowly (mu against a block whose levels
         // are far apart). The τ² estimates do not change either.
-        let mut shift_ps = 0.0;
-        let mut shift_cell = 0.0;
         let all_n: Vec<&Vec<f64>> = st.ps_block_n[self.t]
             .iter()
             .chain(&st.cell_block_n[self.t])
@@ -642,18 +640,9 @@ impl State {
                 }
             }
             self.mu += m;
-            if b < np {
-                shift_ps += m;
-            } else {
-                shift_cell += m;
-            }
         }
-        for f in &mut self.f_ps {
-            *f -= shift_ps;
-        }
-        for g in &mut self.g_cell {
-            *g -= shift_cell;
-        }
+        // Entries whose level has no run were not shifted: recompute.
+        self.recompute_fitted(st);
         // 5. σ²: pooled within-cell variance with enough degrees of freedom,
         // else the variance of the residuals.
         let cn = &st.cell_n[self.t];
@@ -1027,6 +1016,7 @@ fn fit_target(
         calibrations,
         sweeps,
         converged,
+        empty: st.n[target.index()] == 0.0,
     };
     result.refresh_calibrations();
     result
