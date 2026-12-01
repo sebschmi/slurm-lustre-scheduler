@@ -34,6 +34,8 @@ pub struct FitOptions {
     pub tol: f64,
     /// Run exactly `max_sweeps` sweeps (for the parity test).
     pub fixed_sweeps: bool,
+    /// Fit the two targets on two threads.
+    pub parallel_targets: bool,
 }
 
 impl Default for FitOptions {
@@ -42,6 +44,7 @@ impl Default for FitOptions {
             max_sweeps: MAX_SWEEPS,
             tol: CONVERGENCE_TOL,
             fixed_sweeps: false,
+            parallel_targets: true,
         }
     }
 }
@@ -53,6 +56,7 @@ impl FitOptions {
             max_sweeps: n,
             tol: 0.0,
             fixed_sweeps: true,
+            parallel_targets: true,
         }
     }
 }
@@ -457,9 +461,12 @@ impl State {
             }
         };
         fill_resid(&mut resid, self);
-        self.mu += resid.iter().sum::<f64>() / st.n;
+        let d_mu = resid.iter().sum::<f64>() / st.n;
+        self.mu += d_mu;
         delta = delta.max((self.mu - old_mu).abs());
-        fill_resid(&mut resid, self);
+        for (r, n) in resid.iter_mut().zip(&st.cell_n) {
+            *r -= n * d_mu;
+        }
         let mut resid_ps = vec![0.0; st.ps_n.len()];
         for (c, r) in resid.iter().enumerate() {
             resid_ps[st.cell_ps[c] as usize] += r;
@@ -636,7 +643,16 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
     for (&v, &t) in &data.first_seen {
         first_seen.insert(data.strings.get(v).to_owned(), t);
     }
-    let targets = Target::ALL.map(|t| fit_target(data, &st, t, warm, opts, &first_seen));
+    let one = |t| fit_target(data, &st, t, warm, opts, &first_seen);
+    let targets = if opts.parallel_targets {
+        std::thread::scope(|scope| {
+            let time = scope.spawn(|| one(Target::Time));
+            let mem = one(Target::Mem);
+            [time.join().expect("the time fit does not panic"), mem]
+        })
+    } else {
+        Target::ALL.map(one)
+    };
     let (overhead_sum, overhead_n) = data.overhead_stats();
     let mut model = RuleModel {
         levels: st.levels,
@@ -754,6 +770,7 @@ fn fit_target(
             factor_group: levels.factor_groups.keys[*g as usize].clone(),
             residuals: Vec::new(),
             expected: Vec::new(),
+            state: None,
         };
         for (i, run) in data.runs.iter().enumerate() {
             let c = st.run_cell[i] as usize;
@@ -775,7 +792,7 @@ fn fit_target(
         calibrations.push(cal);
     }
     debug_assert_eq!(np + st.cell_blocks.len(), blocks.len());
-    TargetFit {
+    let mut result = TargetFit {
         mu: s.mu,
         sigma2: s.sigma2,
         tau2_v,
@@ -783,7 +800,9 @@ fn fit_target(
         calibrations,
         sweeps,
         converged,
-    }
+    };
+    result.refresh_calibrations();
+    result
 }
 
 #[cfg(test)]

@@ -57,19 +57,18 @@ impl<'a> From<&'a HistoryRecord> for FeatureRef<'a> {
 impl FeatureRef<'_> {
     /// The value of a column (`w:<name>`, `p:<name>`, `threads`); missing
     /// columns have the empty value.
-    fn column(&self, column: &str) -> String {
+    fn column<'b>(&'b self, column: &str, threads: &'b str) -> &'b str {
         if column == "threads" {
-            return self.threads.to_string();
+            return threads;
         }
-        let (list, name) = match column.split_at(2) {
-            ("w:", name) => (self.wildcards, name),
-            ("p:", name) => (self.params, name),
-            _ => return String::new(),
+        let (list, name) = match column.split_at_checked(2) {
+            Some(("w:", name)) => (self.wildcards, name),
+            Some(("p:", name)) => (self.params, name),
+            _ => return "",
         };
         list.iter()
             .find(|(k, _)| k == name)
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default()
+            .map_or("", |(_, v)| v.as_str())
     }
 }
 
@@ -101,6 +100,16 @@ impl<K: std::hash::Hash + Eq + Clone> Dict<K> {
     }
 
     pub(crate) fn get(&self, key: &K) -> Option<u32> {
+        self.index.get(key).copied()
+    }
+
+    /// Lookup by a borrowed form of the key (`&str` for `String`, `&[u32]`
+    /// for `Vec<u32>`), without allocating.
+    pub(crate) fn get_by<Q>(&self, key: &Q) -> Option<u32>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         self.index.get(key).copied()
     }
 
@@ -168,35 +177,32 @@ impl Levels {
     /// The level of each block for given features (`None`: unseen).
     pub(crate) fn query(&self, f: &FeatureRef<'_>) -> Vec<Option<u32>> {
         let mut out = Vec::with_capacity(self.n_blocks());
-        let mains: Vec<Option<u32>> = self
-            .columns
-            .iter()
-            .zip(&self.values)
-            .map(|(c, dict)| dict.get(&f.column(c)))
-            .collect();
-        out.extend(&mains);
-        for ((j, k), dict) in self.pair_columns().into_iter().zip(&self.pairs) {
-            out.push(match (mains[j], mains[k]) {
-                (Some(a), Some(b)) => dict.get(&(a, b)),
-                _ => None,
-            });
+        let threads = f.threads.to_string();
+        for (c, dict) in self.columns.iter().zip(&self.values) {
+            out.push(dict.get_by(f.column(c, &threads)));
         }
-        let ps = mains
-            .iter()
-            .copied()
-            .collect::<Option<Vec<u32>>>()
-            .and_then(|codes| self.param_sets.get(&codes));
+        let k = self.columns.len();
+        let mut pair = self.pairs.iter();
+        for j in 0..k {
+            for l in j + 1..k {
+                let dict = pair.next().expect("one dictionary per pair");
+                out.push(match (out[j], out[l]) {
+                    (Some(a), Some(b)) => dict.get(&(a, b)),
+                    _ => None,
+                });
+            }
+        }
+        let mains: Option<Vec<u32>> = out[..k].iter().copied().collect();
+        let ps = mains.and_then(|codes| self.param_sets.get_by(codes.as_slice()));
         out.push(ps);
-        let fg = self
-            .factor_groups
-            .get(&f.factor_group.unwrap_or("").to_owned());
+        let fg = self.factor_groups.get_by(f.factor_group.unwrap_or(""));
         if self.has_input {
-            let input = self.inputs.get(&f.input_key.unwrap_or("").to_owned());
+            let input = self.inputs.get_by(f.input_key.unwrap_or(""));
             out.push(input);
             out.push(input.zip(fg).and_then(|k| self.c.get(&k)));
             out.push(input.zip(ps).and_then(|k| self.d.get(&k)));
         }
-        let version = self.versions.get(&f.version_hash.to_owned());
+        let version = self.versions.get_by(f.version_hash);
         out.push(version.zip(fg).and_then(|k| self.v.get(&k)));
         out
     }
@@ -225,6 +231,9 @@ pub(crate) struct Calibration {
     pub(crate) factor_group: String,
     pub(crate) residuals: Vec<f64>,
     pub(crate) expected: Vec<f64>,
+    /// Cached (shift, variance), see [`TargetFit::refresh_calibrations`].
+    #[serde(skip)]
+    pub(crate) state: Option<(f64, f64)>,
 }
 
 /// The fit of one target.
@@ -260,6 +269,19 @@ impl TargetFit {
             extra = (spread - expected).max(0.0);
         }
         (delta, dv + extra)
+    }
+
+    /// Recomputes the cached calibration states (after a fit, an observe
+    /// or loading a snapshot).
+    pub(crate) fn refresh_calibrations(&mut self) {
+        let states: Vec<(f64, f64)> = self
+            .calibrations
+            .iter()
+            .map(|c| self.calibration_state(c))
+            .collect();
+        for (c, s) in self.calibrations.iter_mut().zip(states) {
+            c.state = Some(s);
+        }
     }
 
     fn calibration(&self, version: &str, factor_group: &str) -> Option<&Calibration> {
@@ -349,7 +371,7 @@ impl RuleModel {
         let one = |t: &TargetFit| {
             let (mut mu, mut var) = t.without_v(&levels, v_block);
             if let Some(c) = t.calibration(f.version_hash, fg) {
-                let (d, dv) = t.calibration_state(c);
+                let (d, dv) = c.state.unwrap_or_else(|| t.calibration_state(c));
                 mu += d;
                 var += dv;
             } else if let Some(l) = levels[v_block] {
@@ -397,6 +419,7 @@ impl RuleModel {
                         factor_group: fg.to_owned(),
                         residuals: Vec::new(),
                         expected: Vec::new(),
+                        state: None,
                     });
                     t.calibrations.len() - 1
                 });
@@ -417,6 +440,9 @@ impl RuleModel {
             }
         }
         if used > 0 {
+            for t in &mut self.targets {
+                t.refresh_calibrations();
+            }
             self.update_token();
         }
         used
@@ -597,7 +623,7 @@ impl RuleModel {
             versions: Dict::from_keys(wire.versions),
             v: Dict::from_keys(wire.v),
         };
-        let model = RuleModel {
+        let mut model = RuleModel {
             targets: [wire.time, wire.mem],
             first_seen: wire.first_seen.into_iter().collect(),
             overhead_sum: wire.overhead_sum,
@@ -607,6 +633,9 @@ impl RuleModel {
             levels,
         };
         model.check().map_err(SnapshotError)?;
+        for t in &mut model.targets {
+            t.refresh_calibrations();
+        }
         Ok(model)
     }
 
