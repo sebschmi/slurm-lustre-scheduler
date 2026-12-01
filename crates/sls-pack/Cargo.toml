@@ -16,3 +16,7 @@ proptest = { version = "1.5", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "pack"
+harness = false
