@@ -377,6 +377,17 @@ class _Host:
             return "a job failed and --keep-going is not set"
         return None
 
+    def error_stops(self, job: Any) -> bool:
+        """Whether reporting this job's error puts Snakemake into its error
+        state: no --keep-going and no restart left (as
+        JobScheduler._handle_error decides)."""
+        scheduler = self.x.workflow.scheduler
+        if scheduler is None or getattr(scheduler, "keepgoing", False):
+            return False
+        restarts = int(getattr(job, "restart_times", 0) or 0)
+        attempt = int(getattr(job, "attempt", 1) or 1)
+        return restarts <= attempt - 1
+
     def info(self, message: str) -> None:
         self.x.logger.info(message)
 

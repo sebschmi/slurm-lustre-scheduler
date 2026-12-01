@@ -1,0 +1,109 @@
+"""e2e: limits, retries, conflicts, walltime (plan §3.4, §4.3, §5.4)."""
+
+from __future__ import annotations
+
+from e2e_harness import Workflow
+
+HOG = "python3 -c 'import time; x = bytearray({mb} << 20); time.sleep(3)'"
+
+
+def test_e2e_limit_hit_is_retried_with_larger_limit(wf: Workflow) -> None:
+    """A memory limit hit (the worker kills the task) re-holds the job with
+    2 x max(limit, peak); the retry succeeds. Snakemake sees one success."""
+    wf.write(
+        f"""
+rule m:
+    output: "m/out.txt"
+    resources: mem_mb=300
+    shell: "echo try >> m.count; {HOG.format(mb=450)}; echo ok > {{output}}"
+"""
+    )
+    result = wf.run()
+    assert result.returncode == 0, result
+    assert (wf.dir / "m.count").read_text().count("try") == 2
+    assert "hit its memory limit" in result.output
+    assert "retrying with memory limit" in result.output
+    history = "".join(p.read_text() for p in (wf.state / "history" / "m").glob("*Z-*"))
+    assert '"outcome":"mem_limit"' in history
+    assert '"outcome":"ok"' in history
+    assert len(wf.jobs()) == 2
+
+
+def test_e2e_retries_with_resources_rendering_rule(wf: Workflow) -> None:
+    """D8: a rule that renders {resources} into its command: the limit hit
+    goes to Snakemake, which retries with attempt 2; the escalated limit is
+    kept per (rule, outputs), so the retry succeeds."""
+    wf.write(
+        f"""
+rule r:
+    output: "r/out.txt"
+    resources: mem_mb=300
+    shell: "echo {{resources.mem_mb}} >> r.count; {HOG.format(mb=450)}; echo ok > {{output}}"
+"""
+    )
+    result = wf.run("--retries", "1")
+    assert result.returncode == 0, result
+    assert (wf.dir / "r.count").read_text().split() == ["300", "300"]
+    assert "renders {resources}" in result.output
+    assert "Snakemake decides about the retry" in result.output
+    assert "Trying to restart job" in result.output
+
+
+def test_e2e_limit_hit_without_retries_fails_for_resources_rule(wf: Workflow) -> None:
+    wf.write(
+        f"""
+rule r:
+    output: "r/out.txt"
+    resources: mem_mb=300
+    shell: "echo {{resources.mem_mb}}; {HOG.format(mb=450)}; echo ok > {{output}}"
+"""
+    )
+    result = wf.run()
+    assert result.returncode != 0
+    assert "--retries is 0" in result.output
+
+
+def test_e2e_conflict_blocking(wf: Workflow) -> None:
+    """C1: jobs writing into the same directory never run at the same time;
+    the later one waits until the earlier one is collected."""
+    wf.write(
+        """
+rule all:
+    input: "flat/a.txt", "flat/b.txt"
+
+rule x:
+    output: "flat/{n}.txt"
+    shell: "date +%s.%N > {output}; sleep 2; date +%s.%N >> {output}"
+"""
+    )
+    result = wf.run()
+    assert result.returncode == 0, result
+    a = [float(v) for v in (wf.dir / "flat/a.txt").read_text().split()]
+    b = [float(v) for v in (wf.dir / "flat/b.txt").read_text().split()]
+    first, second = sorted([a, b])
+    assert second[0] >= first[1]
+    assert len(wf.jobs()) == 2
+    assert "write-write conflict" in result.output
+    assert "logs/{rule}/{sample}.log" in result.output
+    assert "serialized because of directory conflicts" in result.output
+
+
+def test_e2e_walltime_interruption(wf: Workflow) -> None:
+    """A task that runs into its worker's walltime is interrupted at
+    walltime - term_lead, held again, and finishes in a new worker. (The
+    worker's real-time margins need real Slurm minutes: this test takes
+    about two minutes.)"""
+    wf.write(
+        """
+rule w:
+    output: "w/out.txt"
+    resources: runtime=2
+    shell: "echo try >> w.count; if [ $(wc -l < w.count) -le 1 ]; then sleep 300; fi; echo ok > {output}"
+"""
+    )
+    result = wf.run(timeout=400)
+    assert result.returncode == 0, result
+    assert (wf.dir / "w.count").read_text().count("try") == 2
+    history = "".join(p.read_text() for p in (wf.state / "history" / "w").glob("*Z-*"))
+    assert '"outcome":"interrupted"' in history
+    assert len(wf.jobs()) == 2

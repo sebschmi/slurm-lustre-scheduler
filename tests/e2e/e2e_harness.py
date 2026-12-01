@@ -81,12 +81,8 @@ class Workflow:
     mark: str = field(default_factory=lambda: uuid.uuid4().hex)
     runs: int = 0
 
-    def write(self, snakefile: str, **files: str) -> None:
+    def write(self, snakefile: str) -> None:
         (self.dir / "Snakefile").write_text(snakefile)
-        for name, text in files.items():
-            path = self.dir / name.replace("__", "/")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
 
     def env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         env = self.fake.env()

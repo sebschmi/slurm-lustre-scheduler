@@ -134,6 +134,8 @@ class Host(Protocol):
 
     def stopping_reason(self) -> str | None: ...
 
+    def error_stops(self, job: Any) -> bool: ...
+
     def info(self, message: str) -> None: ...
 
     def warning(self, message: str) -> None: ...
@@ -382,6 +384,7 @@ class Engine:
         self.cycle_backoff_until = 0.0
         self.cycle_backoff = 0.0
         self.stopping: str | None = None
+        self.predicted_stop: str | None = None
         self.index_failed = False
         self.hold_episode = False
         self.kept_dirs = 0
@@ -488,6 +491,7 @@ class Engine:
         ended += self._recheck_tombstones()
         if ended:
             self._collect(ended)
+        self._check_stopping()
         if self.stopping is None and not self.index_failed and not self.cancelled:
             self._pack_and_submit(inbox_quiet=drained == 0)
         self._update_hold_episode()
@@ -598,7 +602,7 @@ class Engine:
     def _check_stopping(self) -> None:
         if self.stopping is not None:
             return
-        reason = self.host.stopping_reason()
+        reason = self.host.stopping_reason() or self.predicted_stop
         if reason is None:
             return
         self.stopping = reason
@@ -1052,6 +1056,10 @@ class Engine:
     def _finish_error(self, entry: Entry, message: str, aux: list[str]) -> list[Any]:
         self._forget(entry)
         self.host.report_error(entry.rec.job, entry.info, message, aux)
+        if self.predicted_stop is None and self.host.error_stops(entry.rec.job):
+            # D22: Snakemake enters its error state when its scheduler thread
+            # handles this error; stop submitting now, not a cycle later.
+            self.predicted_stop = "a job failed and --keep-going is not set"
         return self.conflicts.remove(entry.rec.job)
 
     def _report_error(self, entry: Entry, message: str, aux: list[str]) -> None:
