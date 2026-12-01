@@ -1,0 +1,417 @@
+"""Reference implementation of the sls-predict model (plan §5.1), in numpy.
+
+This is the executable specification that the Rust crate `sls-predict` must
+reproduce exactly (`crates/sls-predict/tests/parity.rs`). It works on single
+records (one partial residual per record), while the Rust code works on
+two-level sufficient statistics (cells and parameter sets); agreement within
+1e-9 therefore also checks the two-level bookkeeping.
+
+Input: history records (`sls-history` lines, as dicts). Per rule and target
+(log wall seconds, log peak RSS bytes):
+
+    y = mu + sum(blocks) + noise
+
+Blocks, in sweep order: one per kept parameter column (main effects), one per
+pair of kept columns (lexicographic), `u` (parameter set); then, if the rule
+has an input key, `b` (input), `c` (input x factor group), `d` (input x
+parameter set); then `v` (version x factor group).
+
+Usage as a script: `model.py <records.jsonl> [<observed.jsonl>] <queries.jsonl>`
+prints the predictions as JSON (fixed 50 sweeps).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sys
+from statistics import NormalDist
+from typing import Any
+
+import numpy as np
+
+TIME_FLOOR_S = 0.01  # y_time = ln(max(wall_s, 0.01))
+MEM_FLOOR_BYTES = 1024.0  # y_mem = ln(max(peak_rss_bytes, 1024))
+SIGMA2_FLOOR = 0.05
+TAU2_MIN = 1e-4
+TAU2_SINGLE_LEVEL = 1e-2
+TAU2_V_MIN = 0.25
+CALIBRATION_TAU2_MIN = 1e-3
+HETEROGENEITY_MIN_N = 10
+WITHIN_DF_MIN = 100
+CONVERGENCE_TOL = 1e-8
+MAX_SWEEPS = 200
+MILLS_ASYMPTOTIC_FROM = 35.0
+TARGETS = ("time", "mem")
+
+
+# --------------------------------------------------------------------- helpers
+def mills(alpha: float) -> float:
+    """Inverse Mills ratio phi(a) / (1 - Phi(a)) of the standard normal."""
+    if alpha < MILLS_ASYMPTOTIC_FROM:
+        pdf = math.exp(-0.5 * alpha * alpha) / math.sqrt(2.0 * math.pi)
+        sf = 0.5 * math.erfc(alpha / math.sqrt(2.0))
+        return pdf / sf
+    a2 = alpha * alpha
+    return alpha * (1.0 + 1.0 / a2 - 2.0 / (a2 * a2) + 10.0 / (a2 * a2 * a2))
+
+
+def z_of(q: float) -> float:
+    return NormalDist().inv_cdf(q)
+
+
+def target_values(rec: dict[str, Any]) -> dict[str, tuple[float, bool]] | None:
+    """(y or censoring bound, censored) per target; None: not used (error)."""
+    outcome = rec["outcome"]
+    if outcome == "error":
+        return None
+    wall = max(float(rec["wall_s"]), TIME_FLOOR_S)
+    peak = max(float(rec["peak_rss_bytes"]), MEM_FLOOR_BYTES)
+    if outcome == "ok":
+        return {"time": (math.log(wall), False), "mem": (math.log(peak), False)}
+    if outcome == "time_limit":
+        bound = max(wall, float(rec["time_limit_s"]))
+        return {"time": (math.log(bound), True), "mem": (math.log(peak), True)}
+    if outcome in ("mem_limit", "oom_killed"):
+        bound = max(peak, float(rec["mem_limit_bytes"]))
+        return {"time": (math.log(wall), True), "mem": (math.log(bound), True)}
+    if outcome == "interrupted":
+        return {"time": (math.log(wall), True), "mem": (math.log(peak), True)}
+    raise ValueError(outcome)
+
+
+def column_values(rec: dict[str, Any]) -> dict[str, str]:
+    out = {"w:" + k: v for k, v in rec["wildcards"]}
+    out.update({"p:" + k: v for k, v in rec["params"]})
+    out["threads"] = str(rec["threads"])
+    return out
+
+
+def column_names(records: list[dict[str, Any]]) -> list[str]:
+    """Wildcards (first appearance), then params, then threads."""
+    names: list[str] = []
+    for kind, prefix in (("wildcards", "w:"), ("params", "p:")):
+        for rec in records:
+            for k, _ in rec[kind]:
+                if prefix + k not in names:
+                    names.append(prefix + k)
+    names.append("threads")
+    return names
+
+
+def encode(keys: list[Any]) -> tuple[np.ndarray, dict[Any, int]]:
+    """Dense codes by first appearance."""
+    index: dict[Any, int] = {}
+    codes = np.empty(len(keys), dtype=np.int64)
+    for i, k in enumerate(keys):
+        codes[i] = index.setdefault(k, len(index))
+    return codes, index
+
+
+def same_partition(a: np.ndarray, b: np.ndarray) -> bool:
+    na, nb = len(set(a.tolist())), len(set(b.tolist()))
+    nab = len(set(zip(a.tolist(), b.tolist(), strict=True)))
+    return na == nb == nab
+
+
+def pv_of(tau2: float, sigma2: float, n: np.ndarray) -> np.ndarray:
+    """Posterior variance of a seen level: tau2 sigma2 / (n tau2 + sigma2)."""
+    return tau2 * sigma2 / (n * tau2 + sigma2)
+
+
+# ----------------------------------------------------------------------- model
+class Block:
+    def __init__(self, name: str, keys: list[Any]) -> None:
+        self.name = name
+        self.levels, self.index = encode(keys)
+        self.n = np.bincount(self.levels).astype(float)
+
+
+class Model:
+    def __init__(self, records: list[dict[str, Any]]) -> None:  # noqa: PLR0915
+        recs = []
+        vals = []
+        for rec in records:
+            tv = target_values(rec)
+            if tv is not None:
+                recs.append(rec)
+                vals.append(tv)
+        if not recs:
+            raise ValueError("no usable records")
+        self.records = recs
+        names = column_names(recs)
+        cv = [column_values(r) for r in recs]
+        raw = {c: [v.get(c, "") for v in cv] for c in names}
+        self.has_input = any(r.get("input_key") is not None for r in recs)
+        inputs = [r.get("input_key") or "" for r in recs]
+        fgs = [r.get("factor_group") or "" for r in recs]
+        versions = [r["version_hash"] for r in recs]
+        input_codes, _ = encode(inputs)
+        kept: list[str] = []
+        kept_codes: list[np.ndarray] = []
+        for c in names:
+            codes, _ = encode(raw[c])
+            if len(set(codes.tolist())) <= 1:
+                continue
+            if self.has_input and same_partition(codes, input_codes):
+                continue
+            if any(same_partition(codes, k) for k in kept_codes):
+                continue
+            kept.append(c)
+            kept_codes.append(codes)
+        self.columns = kept
+        ps = [tuple(raw[c][i] for c in kept) for i in range(len(recs))]
+        blocks = [Block("main:" + c, raw[c]) for c in kept]
+        for j in range(len(kept)):
+            for k in range(j + 1, len(kept)):
+                keys = list(zip(raw[kept[j]], raw[kept[k]], strict=True))
+                blocks.append(Block(f"pair:{kept[j]}&{kept[k]}", keys))
+        blocks.append(Block("u", ps))
+        if self.has_input:
+            blocks.append(Block("b", inputs))
+            blocks.append(Block("c", list(zip(inputs, fgs, strict=True))))
+            blocks.append(Block("d", list(zip(inputs, ps, strict=True))))
+        blocks.append(Block("v", list(zip(versions, fgs, strict=True))))
+        self.blocks = blocks
+        self.vblock = len(blocks) - 1
+        self.cells, _ = encode(list(zip(ps, inputs, versions, fgs, strict=True)))
+        first_seen: dict[str, float] = {}
+        for r in recs:
+            h = r["version_hash"]
+            first_seen[h] = min(
+                first_seen.get(h, math.inf), float(r["version_first_seen"])
+            )
+        self.first_seen = first_seen
+        self.y0 = {t: np.array([v[t][0] for v in vals]) for t in TARGETS}
+        self.cens = {t: np.array([v[t][1] for v in vals]) for t in TARGETS}
+        overheads = [float(r["overhead_s"]) for r in records]
+        self.overhead_mean = float(np.mean(overheads))
+        self.fit: dict[str, dict[str, Any]] = {}
+        self.calibration: dict[str, dict[Any, list[tuple[float, float]]]] = {}
+
+    # ---------------------------------------------------------------- fitting
+    def fit_target(self, t: str, sweeps: int | None) -> None:
+        y = self.y0[t].copy()
+        cens = self.cens[t]
+        bound = self.y0[t][cens]
+        mu = float(y.mean())
+        eff = [np.zeros(len(b.n)) for b in self.blocks]
+        tau2 = [0.0 for _ in self.blocks]
+        sigma2 = max(SIGMA2_FLOOR, float(y.var()))
+        total = np.zeros(len(y))
+        ncell = np.bincount(self.cells).astype(float)
+        df = float(np.sum(ncell - 1.0))
+        done = 0
+        for _ in range(sweeps if sweeps is not None else MAX_SWEEPS):
+            old_mu, old_eff = mu, [e.copy() for e in eff]
+            # 1. impute the censored records
+            if cens.any():
+                var = np.full(len(y), sigma2)
+                for b, tb in zip(self.blocks, tau2, strict=True):
+                    var += pv_of(tb, sigma2, b.n)[b.levels]
+                f = (mu + total)[cens]
+                sd = np.sqrt(var[cens])
+                alpha = (bound - f) / sd
+                y[cens] = f + sd * np.array([mills(a) for a in alpha])
+            # 2. the intercept
+            mu = float(np.mean(y - total))
+            # 3./4. the blocks in order
+            for i, b in enumerate(self.blocks):
+                own = eff[i][b.levels]
+                partial = y - mu - (total - own)
+                s = np.bincount(b.levels, weights=partial)
+                m = s / b.n
+                if len(b.n) == 1:
+                    tau2[i] = TAU2_SINGLE_LEVEL
+                else:
+                    tau2[i] = max(
+                        float(np.var(m, ddof=1) - np.mean(sigma2 / b.n)), TAU2_MIN
+                    )
+                eff[i] = s / (b.n + sigma2 / tau2[i])
+                total = total + eff[i][b.levels] - own
+            # 5. the noise variance
+            if df >= WITHIN_DF_MIN:
+                cm = np.bincount(self.cells, weights=y) / ncell
+                s2 = float(np.sum((y - cm[self.cells]) ** 2)) / df
+            else:
+                s2 = float(np.var(y - mu - total))
+            sigma2 = max(SIGMA2_FLOOR, s2)
+            done += 1
+            delta = abs(mu - old_mu)
+            for e, o in zip(eff, old_eff, strict=True):
+                delta = max(delta, float(np.max(np.abs(e - o))))
+            if sweeps is None and delta < CONVERGENCE_TOL:
+                break
+        self.fit[t] = {
+            "mu": mu,
+            "eff": eff,
+            "tau2": tau2,
+            "sigma2": sigma2,
+            "y": y,
+            "total": total,
+            "sweeps": done,
+        }
+        self._version_prior(t)
+        self._calibrate_after_fit(t)
+
+    def fit_all(self, sweeps: int | None = None) -> None:
+        for t in TARGETS:
+            self.fit_target(t, sweeps)
+
+    def _version_prior(self, t: str) -> None:
+        vb = self.blocks[self.vblock]
+        eff = self.fit[t]["eff"][self.vblock]
+        by_group: dict[str, list[tuple[float, str, float]]] = {}
+        for (h, g), lev in vb.index.items():
+            by_group.setdefault(g, []).append((self.first_seen[h], h, float(eff[lev])))
+        diffs: list[float] = []
+        for group in by_group.values():
+            vs = sorted(group)
+            diffs += [vs[i + 1][2] - vs[i][2] for i in range(len(vs) - 1)]
+        msd = float(np.mean(np.square(diffs))) if diffs else 0.0
+        self.fit[t]["tau2_v"] = max(msd, TAU2_V_MIN)
+        self.fit[t]["by_group"] = by_group
+
+    def _calibrate_after_fit(self, t: str) -> None:
+        """The newest version of each factor group with >= 2 versions (eval §6)."""
+        fit = self.fit[t]
+        vb = self.blocks[self.vblock]
+        cal: dict[Any, list[tuple[float, float]]] = {}
+        var_wo_v = np.full(len(fit["y"]), fit["sigma2"])
+        for i, b in enumerate(self.blocks):
+            if i != self.vblock:
+                var_wo_v += pv_of(fit["tau2"][i], fit["sigma2"], b.n)[b.levels]
+        fitted_wo_v = fit["mu"] + fit["total"] - fit["eff"][self.vblock][vb.levels]
+        for g, vs in fit["by_group"].items():
+            if len(vs) < 2:
+                continue
+            h = sorted(vs)[-1][1]
+            lev = vb.index[(h, g)]
+            sel = vb.levels == lev
+            r = fit["y"][sel] - fitted_wo_v[sel]
+            cal[(h, g)] = list(zip(r.tolist(), var_wo_v[sel].tolist(), strict=True))
+        self.calibration[t] = cal
+
+    # ------------------------------------------------------------- predicting
+    def _levels(self, rec: dict[str, Any]) -> list[int | None]:
+        cv = column_values(rec)
+        vals = [cv.get(c, "") for c in self.columns]
+        inp = rec.get("input_key") or ""
+        fg = rec.get("factor_group") or ""
+        ps = tuple(vals)
+        keys: list[Any] = list(vals)
+        for j in range(len(vals)):
+            for k in range(j + 1, len(vals)):
+                keys.append((vals[j], vals[k]))
+        keys.append(ps)
+        if self.has_input:
+            keys += [inp, (inp, fg), (inp, ps)]
+        keys.append((rec["version_hash"], fg))
+        return [b.index.get(k) for b, k in zip(self.blocks, keys, strict=True)]
+
+    def _without_v(self, t: str, levels: list[int | None]) -> tuple[float, float]:
+        fit = self.fit[t]
+        mu, var = fit["mu"], fit["sigma2"]
+        for i, b in enumerate(self.blocks):
+            if i == self.vblock:
+                continue
+            lev = levels[i]
+            if lev is None:
+                var += fit["tau2"][i]
+            else:
+                mu += float(fit["eff"][i][lev])
+                var += float(
+                    pv_of(fit["tau2"][i], fit["sigma2"], b.n[lev : lev + 1])[0]
+                )
+        return mu, var
+
+    def calibration_state(self, t: str, key: Any) -> tuple[float, float]:
+        fit = self.fit[t]
+        entries = self.calibration[t].get(key, [])
+        tau2 = max(fit["tau2_v"], CALIBRATION_TAU2_MIN)
+        sigma2 = fit["sigma2"]
+        n = len(entries)
+        if n == 0:
+            return 0.0, fit["tau2_v"]
+        r = np.array([e[0] for e in entries])
+        w = n * tau2 / (n * tau2 + sigma2)
+        delta = float(w * r.mean())
+        dv = float(tau2 * sigma2 / (n * tau2 + sigma2))
+        extra = 0.0
+        if n >= HETEROGENEITY_MIN_N:
+            expected = float(np.mean(np.array([e[1] for e in entries])))
+            extra = max(0.0, float(np.mean((r - delta) ** 2)) - expected)
+        return delta, dv + extra
+
+    def observe(self, records: list[dict[str, Any]]) -> None:
+        """New records between fits: they update the calibration of a version
+        level that is calibrated or not in the fit."""
+        vb = self.blocks[self.vblock]
+        for rec in records:
+            tv = target_values(rec)
+            if tv is None:
+                continue
+            key = (rec["version_hash"], rec.get("factor_group") or "")
+            levels = self._levels(rec)
+            for t in TARGETS:
+                cal = self.calibration[t]
+                if key in vb.index and key not in cal:
+                    continue
+                mu, var = self._without_v(t, levels)
+                cal.setdefault(key, []).append((tv[t][0] - mu, var))
+
+    def predict(self, rec: dict[str, Any]) -> dict[str, dict[str, float]]:
+        levels = self._levels(rec)
+        key = (rec["version_hash"], rec.get("factor_group") or "")
+        out = {}
+        for t in TARGETS:
+            fit = self.fit[t]
+            mu, var = self._without_v(t, levels)
+            lev = levels[self.vblock]
+            if key in self.calibration[t]:
+                d, dv = self.calibration_state(t, key)
+                mu, var = mu + d, var + dv
+            elif lev is not None:
+                n = self.blocks[self.vblock].n[lev : lev + 1]
+                mu += float(fit["eff"][self.vblock][lev])
+                var += float(pv_of(fit["tau2"][self.vblock], fit["sigma2"], n)[0])
+            else:
+                var += fit["tau2_v"]
+            out[t] = {"mu": mu, "sd": math.sqrt(var)}
+        return out
+
+    def internals(self) -> dict[str, Any]:
+        return {
+            "columns": self.columns,
+            "blocks": [b.name for b in self.blocks],
+            "overhead_mean": self.overhead_mean,
+            "targets": {
+                t: {
+                    "mu": self.fit[t]["mu"],
+                    "sigma2": self.fit[t]["sigma2"],
+                    "tau2": self.fit[t]["tau2"],
+                    "tau2_v": self.fit[t]["tau2_v"],
+                    "sweeps": self.fit[t]["sweeps"],
+                }
+                for t in TARGETS
+            },
+        }
+
+
+def read_jsonl(path: str) -> list[dict[str, Any]]:
+    with open(path) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+def main(argv: list[str]) -> None:
+    records = read_jsonl(argv[1])
+    observed = read_jsonl(argv[2]) if len(argv) > 3 else []
+    queries = read_jsonl(argv[-1])
+    model = Model(records)
+    model.fit_all(sweeps=50)
+    model.observe(observed)
+    json.dump([model.predict(q) for q in queries], sys.stdout, indent=1)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

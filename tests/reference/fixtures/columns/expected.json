@@ -1,0 +1,773 @@
+{
+ "internals": {
+  "blocks": [
+   "main:w:dataset",
+   "main:w:alignment_method",
+   "main:w:ts_min_length_strategy",
+   "main:w:ts_total_length_strategy",
+   "main:w:k",
+   "main:w:max_anchor_mutations",
+   "main:w:max_chaining_successors",
+   "main:w:max_exact_cost_function_cost",
+   "main:w:chaining_closed_list",
+   "main:w:chaining_open_list",
+   "main:w:memory_limit",
+   "main:threads",
+   "pair:w:dataset&w:alignment_method",
+   "pair:w:dataset&w:ts_min_length_strategy",
+   "pair:w:dataset&w:ts_total_length_strategy",
+   "pair:w:dataset&w:k",
+   "pair:w:dataset&w:max_anchor_mutations",
+   "pair:w:dataset&w:max_chaining_successors",
+   "pair:w:dataset&w:max_exact_cost_function_cost",
+   "pair:w:dataset&w:chaining_closed_list",
+   "pair:w:dataset&w:chaining_open_list",
+   "pair:w:dataset&w:memory_limit",
+   "pair:w:dataset&threads",
+   "pair:w:alignment_method&w:ts_min_length_strategy",
+   "pair:w:alignment_method&w:ts_total_length_strategy",
+   "pair:w:alignment_method&w:k",
+   "pair:w:alignment_method&w:max_anchor_mutations",
+   "pair:w:alignment_method&w:max_chaining_successors",
+   "pair:w:alignment_method&w:max_exact_cost_function_cost",
+   "pair:w:alignment_method&w:chaining_closed_list",
+   "pair:w:alignment_method&w:chaining_open_list",
+   "pair:w:alignment_method&w:memory_limit",
+   "pair:w:alignment_method&threads",
+   "pair:w:ts_min_length_strategy&w:ts_total_length_strategy",
+   "pair:w:ts_min_length_strategy&w:k",
+   "pair:w:ts_min_length_strategy&w:max_anchor_mutations",
+   "pair:w:ts_min_length_strategy&w:max_chaining_successors",
+   "pair:w:ts_min_length_strategy&w:max_exact_cost_function_cost",
+   "pair:w:ts_min_length_strategy&w:chaining_closed_list",
+   "pair:w:ts_min_length_strategy&w:chaining_open_list",
+   "pair:w:ts_min_length_strategy&w:memory_limit",
+   "pair:w:ts_min_length_strategy&threads",
+   "pair:w:ts_total_length_strategy&w:k",
+   "pair:w:ts_total_length_strategy&w:max_anchor_mutations",
+   "pair:w:ts_total_length_strategy&w:max_chaining_successors",
+   "pair:w:ts_total_length_strategy&w:max_exact_cost_function_cost",
+   "pair:w:ts_total_length_strategy&w:chaining_closed_list",
+   "pair:w:ts_total_length_strategy&w:chaining_open_list",
+   "pair:w:ts_total_length_strategy&w:memory_limit",
+   "pair:w:ts_total_length_strategy&threads",
+   "pair:w:k&w:max_anchor_mutations",
+   "pair:w:k&w:max_chaining_successors",
+   "pair:w:k&w:max_exact_cost_function_cost",
+   "pair:w:k&w:chaining_closed_list",
+   "pair:w:k&w:chaining_open_list",
+   "pair:w:k&w:memory_limit",
+   "pair:w:k&threads",
+   "pair:w:max_anchor_mutations&w:max_chaining_successors",
+   "pair:w:max_anchor_mutations&w:max_exact_cost_function_cost",
+   "pair:w:max_anchor_mutations&w:chaining_closed_list",
+   "pair:w:max_anchor_mutations&w:chaining_open_list",
+   "pair:w:max_anchor_mutations&w:memory_limit",
+   "pair:w:max_anchor_mutations&threads",
+   "pair:w:max_chaining_successors&w:max_exact_cost_function_cost",
+   "pair:w:max_chaining_successors&w:chaining_closed_list",
+   "pair:w:max_chaining_successors&w:chaining_open_list",
+   "pair:w:max_chaining_successors&w:memory_limit",
+   "pair:w:max_chaining_successors&threads",
+   "pair:w:max_exact_cost_function_cost&w:chaining_closed_list",
+   "pair:w:max_exact_cost_function_cost&w:chaining_open_list",
+   "pair:w:max_exact_cost_function_cost&w:memory_limit",
+   "pair:w:max_exact_cost_function_cost&threads",
+   "pair:w:chaining_closed_list&w:chaining_open_list",
+   "pair:w:chaining_closed_list&w:memory_limit",
+   "pair:w:chaining_closed_list&threads",
+   "pair:w:chaining_open_list&w:memory_limit",
+   "pair:w:chaining_open_list&threads",
+   "pair:w:memory_limit&threads",
+   "u",
+   "b",
+   "c",
+   "d",
+   "v"
+  ],
+  "columns": [
+   "w:dataset",
+   "w:alignment_method",
+   "w:ts_min_length_strategy",
+   "w:ts_total_length_strategy",
+   "w:k",
+   "w:max_anchor_mutations",
+   "w:max_chaining_successors",
+   "w:max_exact_cost_function_cost",
+   "w:chaining_closed_list",
+   "w:chaining_open_list",
+   "w:memory_limit",
+   "threads"
+  ],
+  "overhead_mean": 0.47051333333333334,
+  "targets": {
+   "mem": {
+    "mu": 17.34408119854875,
+    "sigma2": 0.05,
+    "sweeps": 50,
+    "tau2": [
+     0.21393223803393416,
+     0.0001,
+     0.08965820540719127,
+     0.0001,
+     2.514253506674245,
+     1.7241504873142077,
+     0.0001,
+     0.0004151456874742623,
+     0.0001,
+     0.0001,
+     0.20133110686771685,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.001280754067764082,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     2.496842287817495,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.007362615259514179,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.001121457755711911,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.013108658971534164,
+     0.0001,
+     0.019113665084011265,
+     0.0001,
+     0.0001,
+     0.0001
+    ],
+    "tau2_v": 0.25
+   },
+   "time": {
+    "mu": -0.902806605002497,
+    "sigma2": 0.05,
+    "sweeps": 50,
+    "tau2": [
+     0.09511432815786038,
+     0.0001,
+     2.323626919530448,
+     0.0001,
+     3.5622449753462764,
+     4.645605883815989,
+     0.0001,
+     0.49857320119785425,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.04414318016510043,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.039496418366561294,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.2476065258343036,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.0001,
+     0.3631600810937427,
+     0.049909020979393884,
+     0.0001,
+     0.0001,
+     0.0001
+    ],
+    "tau2_v": 0.25
+   }
+  }
+ },
+ "predictions": [
+  {
+   "mem": {
+    "mean": 26568436.280884024,
+    "median": 25722981.435320683,
+    "mu": 17.06289536956276,
+    "quantile": 31862352.40804041,
+    "sd": 0.25431906587223324
+   },
+   "time": {
+    "mean": 0.15728747788747988,
+    "median": 0.12704722398697393,
+    "mu": -2.063196419222687,
+    "quantile": 0.5810138324123121,
+    "sd": 0.6534773761531346
+   }
+  },
+  {
+   "mem": {
+    "mean": 19812352.31205099,
+    "median": 19172962.046622466,
+    "mu": 16.769011617776453,
+    "quantile": 23785500.73593248,
+    "sd": 0.25614268490900727
+   },
+   "time": {
+    "mean": 0.05312322335167365,
+    "median": 0.042895349027691335,
+    "mu": -3.148991873198347,
+    "quantile": 0.19640310908242964,
+    "sd": 0.6539889572608135
+   }
+  },
+  {
+   "mem": {
+    "mean": 22756525.901529264,
+    "median": 21998454.563580457,
+    "mu": 16.906482761745167,
+    "quantile": 27386542.256105136,
+    "sd": 0.26030656271456876
+   },
+   "time": {
+    "mean": 0.10148629658646931,
+    "median": 0.08188624375186361,
+    "mu": -2.502424266188348,
+    "quantile": 0.3759190877399569,
+    "sd": 0.6551225344517086
+   }
+  },
+  {
+   "mem": {
+    "mean": 11891463.868866012,
+    "median": 11497786.186870033,
+    "mu": 16.257665069312356,
+    "quantile": 14304051.892895868,
+    "sd": 0.25948529602613485
+   },
+   "time": {
+    "mean": 0.21159629757881518,
+    "median": 0.1705961286197627,
+    "mu": -1.768456336914969,
+    "quantile": 0.7853576646245659,
+    "sd": 0.6563250117119092
+   }
+  },
+  {
+   "mem": {
+    "mean": 1234487371.7487173,
+    "median": 1191389657.4957047,
+    "mu": 20.898386242154004,
+    "quantile": 1491062714.7818048,
+    "sd": 0.26659105422734386
+   },
+   "time": {
+    "mean": 22.760709845102326,
+    "median": 18.33949990404649,
+    "mu": 2.9090571984110913,
+    "quantile": 84.60668620560895,
+    "sd": 0.6572345070583002
+   }
+  },
+  {
+   "mem": {
+    "mean": 26106725.389739227,
+    "median": 25275464.288759537,
+    "mu": 17.045344692188127,
+    "quantile": 31310069.228525516,
+    "sd": 0.25439663786837263
+   },
+   "time": {
+    "mean": 0.17591379489246992,
+    "median": 0.16668353684429912,
+    "mu": -1.7916582532847667,
+    "quantile": 0.3577676729974394,
+    "sd": 0.3283201108716686
+   }
+  },
+  {
+   "mem": {
+    "mean": 31310150.93372311,
+    "median": 30195868.820636664,
+    "mu": 17.22321567896929,
+    "quantile": 37874523.01637483,
+    "sd": 0.2692108279591327
+   },
+   "time": {
+    "mean": 1.6517618610821336,
+    "median": 1.3298427033422753,
+    "mu": 0.2850606670757288,
+    "quantile": 6.152492602513431,
+    "sd": 0.6584555349373977
+   }
+  },
+  {
+   "mem": {
+    "mean": 15772003.13114585,
+    "median": 15218551.550678767,
+    "mu": 16.53802573837099,
+    "quantile": 19057672.881780062,
+    "sd": 0.2672872392548876
+   },
+   "time": {
+    "mean": 0.7257023473393519,
+    "median": 0.583376953290363,
+    "mu": -0.5389217264591589,
+    "quantile": 2.713533706754689,
+    "sd": 0.6607668096118083
+   }
+  },
+  {
+   "mem": {
+    "mean": 10908478.770139897,
+    "median": 10538327.124214038,
+    "mu": 16.170529371612897,
+    "quantile": 13146606.121553069,
+    "sd": 0.262760507015416
+   },
+   "time": {
+    "mean": 0.21801860693874106,
+    "median": 0.17560315344222002,
+    "mu": -1.7395286398431626,
+    "quantile": 0.8111963460869448,
+    "sd": 0.6578050971796513
+   }
+  },
+  {
+   "mem": {
+    "mean": 26067499.014740936,
+    "median": 25233867.99690556,
+    "mu": 17.043697618296022,
+    "quantile": 31273358.684340987,
+    "sd": 0.25495972055761273
+   },
+   "time": {
+    "mean": 0.18169936206633475,
+    "median": 0.14673495855710178,
+    "mu": -1.919127322582638,
+    "quantile": 0.6715497526897781,
+    "sd": 0.6537973815781278
+   }
+  },
+  {
+   "mem": {
+    "mean": 42023009.36359621,
+    "median": 40519279.18687259,
+    "mu": 17.517288448116258,
+    "quantile": 50855213.388445064,
+    "sd": 0.2699608123825927
+   },
+   "time": {
+    "mean": 2.0925341256789456,
+    "median": 1.6847704183661467,
+    "mu": 0.5216293042936134,
+    "quantile": 7.793586504635955,
+    "sd": 0.6584018947771801
+   }
+  },
+  {
+   "mem": {
+    "mean": 34881639.34723148,
+    "median": 33683268.85639473,
+    "mu": 17.332511798935,
+    "quantile": 42078796.3337258,
+    "sd": 0.2644214688694461
+   },
+   "time": {
+    "mean": 0.8003872627082927,
+    "median": 0.6454345388661041,
+    "mu": -0.4378314853544278,
+    "quantile": 2.9691227348139164,
+    "sd": 0.6560059379265408
+   }
+  },
+  {
+   "mem": {
+    "mean": 17000581.82376576,
+    "median": 16237960.053143071,
+    "mu": 16.602862272316706,
+    "quantile": 20954196.398981,
+    "sd": 0.3029714641530473
+   },
+   "time": {
+    "mean": 1.8735951431368005,
+    "median": 1.4892355449858221,
+    "mu": 0.3982629312420667,
+    "quantile": 7.204336556552935,
+    "sd": 0.677637351912206
+   }
+  },
+  {
+   "mem": {
+    "mean": 12550186.643196765,
+    "median": 12020299.870383156,
+    "mu": 16.30210743437938,
+    "quantile": 15391359.71417415,
+    "sd": 0.29373001555840056
+   },
+   "time": {
+    "mean": 1.0836378694366156,
+    "median": 0.8648252519435949,
+    "mu": -0.1452278133336801,
+    "quantile": 4.12574035863395,
+    "sd": 0.6716421543535175
+   }
+  },
+  {
+   "mem": {
+    "mean": 24599372.220786702,
+    "median": 23810392.798764683,
+    "mu": 16.98563271554514,
+    "quantile": 29518586.05929714,
+    "sd": 0.25533807217729565
+   },
+   "time": {
+    "mean": 0.0959721566774585,
+    "median": 0.07751189548569876,
+    "mu": -2.5573238642631932,
+    "quantile": 0.35461757070775934,
+    "sd": 0.6536462347033194
+   }
+  },
+  {
+   "mem": {
+    "mean": 1453310976.585182,
+    "median": 1403175215.172724,
+    "mu": 21.062003516350888,
+    "quantile": 1753736938.2036388,
+    "sd": 0.26497813527324854
+   },
+   "time": {
+    "mean": 68.11180387237775,
+    "median": 54.88620329610477,
+    "mu": 4.00526201085094,
+    "quantile": 253.12899715739567,
+    "sd": 0.6570974337853658
+   }
+  },
+  {
+   "mem": {
+    "mean": 16528585.507187674,
+    "median": 15988207.013427341,
+    "mu": 16.587361946779772,
+    "quantile": 19862875.691918693,
+    "sd": 0.2578369566334159
+   },
+   "time": {
+    "mean": 0.039707734819857864,
+    "median": 0.03204609694123986,
+    "mu": -3.44057988333581,
+    "quantile": 0.14699950273127865,
+    "sd": 0.6547833302765657
+   }
+  },
+  {
+   "mem": {
+    "mean": 7529629.958756004,
+    "median": 7268887.2464566175,
+    "mu": 15.799113776784576,
+    "quantile": 9088827.4289734,
+    "sd": 0.2654907889946506
+   },
+   "time": {
+    "mean": 0.26886536892729185,
+    "median": 0.2162901886677531,
+    "mu": -1.5311343068866183,
+    "quantile": 1.0035203688068164,
+    "sd": 0.6596814306339532
+   }
+  },
+  {
+   "mem": {
+    "mean": 18482980.407128558,
+    "median": 17897099.2549548,
+    "mu": 16.70014920488319,
+    "quantile": 22159292.125735056,
+    "sd": 0.2538175869904868
+   },
+   "time": {
+    "mean": 0.05808280512619555,
+    "median": 0.04692868346688599,
+    "mu": -3.059126202693407,
+    "quantile": 0.21440415477653316,
+    "sd": 0.6530552667100261
+   }
+  },
+  {
+   "mem": {
+    "mean": 1575698076.4780936,
+    "median": 1520933109.5241797,
+    "mu": 21.14258987129739,
+    "quantile": 1902528468.5818152,
+    "sd": 0.26598632631375024
+   },
+   "time": {
+    "mean": 18.43176682751859,
+    "median": 17.42820012181201,
+    "mu": 2.8580895909648034,
+    "quantile": 37.96017089399356,
+    "sd": 0.33462230365568046
+   }
+  },
+  {
+   "mem": {
+    "mean": 12426372.253464326,
+    "median": 12006335.975634253,
+    "mu": 16.300945066379914,
+    "quantile": 14971469.680593075,
+    "sd": 0.2622460691924059
+   },
+   "time": {
+    "mean": 0.45512689327765693,
+    "median": 0.36660607438706055,
+    "mu": -1.0034673741909999,
+    "quantile": 1.6931399582020903,
+    "sd": 0.6577056508846063
+   }
+  },
+  {
+   "mem": {
+    "mean": 20736339.419180144,
+    "median": 20070379.115699887,
+    "mu": 16.81475561026526,
+    "quantile": 24885555.871677462,
+    "sd": 0.25550982888975887
+   },
+   "time": {
+    "mean": 0.0993040531560148,
+    "median": 0.08019121291831491,
+    "mu": -2.5233413347218483,
+    "quantile": 0.36706578728546924,
+    "sd": 0.6538691661776861
+   }
+  },
+  {
+   "mem": {
+    "mean": 29565807.131313622,
+    "median": 28630444.938896425,
+    "mu": 17.169981217955858,
+    "quantile": 35441279.41942815,
+    "sd": 0.2535660432275064
+   },
+   "time": {
+    "mean": 1.4232996964666054,
+    "median": 1.149921424942987,
+    "mu": 0.13969361390428894,
+    "quantile": 5.254490330732961,
+    "sd": 0.6531221814175723
+   }
+  },
+  {
+   "mem": {
+    "mean": 24056152.486320633,
+    "median": 23290236.786430236,
+    "mu": 16.96354480868004,
+    "quantile": 28850643.09500195,
+    "sd": 0.25438763239008627
+   },
+   "time": {
+    "mean": 0.16939385795726197,
+    "median": 0.13681691468106863,
+    "mu": -1.9891116361076917,
+    "quantile": 0.6258409154141426,
+    "sd": 0.653579193449286
+   }
+  },
+  {
+   "mem": {
+    "mean": 10030914.469225127,
+    "median": 9678601.189442286,
+    "mu": 16.08542794358797,
+    "quantile": 12121447.002611315,
+    "sd": 0.26741123984010623
+   },
+   "time": {
+    "mean": 0.13275331932648318,
+    "median": 0.10670685929319725,
+    "mu": -2.2376698369562553,
+    "quantile": 0.49651508574923175,
+    "sd": 0.6609193931580247
+   }
+  },
+  {
+   "mem": {
+    "mean": 13101093.271272367,
+    "median": 12641426.745338112,
+    "mu": 16.352489815735353,
+    "quantile": 15830187.680203352,
+    "sd": 0.2672692454290335
+   },
+   "time": {
+    "mean": 0.20488342653609873,
+    "median": 0.16470429075621057,
+    "mu": -1.803603590187612,
+    "quantile": 0.7660639201816255,
+    "sd": 0.6607412164488271
+   }
+  },
+  {
+   "mem": {
+    "mean": 39150142.60335909,
+    "median": 37744720.81153419,
+    "mu": 17.446356177827862,
+    "quantile": 47390469.24245432,
+    "sd": 0.27040135004623495
+   },
+   "time": {
+    "mean": 1.626828146745214,
+    "median": 1.3093925250269716,
+    "mu": 0.2695633083076058,
+    "quantile": 6.064024808272449,
+    "sd": 0.6588913241232379
+   }
+  },
+  {
+   "mem": {
+    "mean": 11766295.98482985,
+    "median": 11355887.462895982,
+    "mu": 16.245246886601272,
+    "quantile": 14210799.905074112,
+    "sd": 0.2664689228868724
+   },
+   "time": {
+    "mean": 0.42471847730522627,
+    "median": 0.34150110947761303,
+    "mu": -1.0744043511402213,
+    "quantile": 1.5871761307144563,
+    "sd": 0.6604174668402477
+   }
+  },
+  {
+   "mem": {
+    "mean": 18211141.06857557,
+    "median": 17623362.490966007,
+    "mu": 16.684735994032376,
+    "quantile": 21863363.155211747,
+    "sd": 0.25615666048089036
+   },
+   "time": {
+    "mean": 0.03739287339692346,
+    "median": 0.030191388150022706,
+    "mu": -3.5001985558626014,
+    "quantile": 0.13827174192920424,
+    "sd": 0.6541000110983409
+   }
+  },
+  {
+   "mem": {
+    "mean": 17203252.669604365,
+    "median": 16640692.623999745,
+    "mu": 16.627361616529527,
+    "quantile": 20673992.127482995,
+    "sd": 0.2578659189318597
+   },
+   "time": {
+    "mean": 0.037079692222349685,
+    "median": 0.02992133163437287,
+    "mu": -3.509183620369826,
+    "quantile": 0.13731495659358667,
+    "sd": 0.6549775289012039
+   }
+  }
+ ],
+ "q_mem": 0.8,
+ "q_time": 0.99,
+ "sweeps": 50
+}
