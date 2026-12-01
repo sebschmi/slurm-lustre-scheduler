@@ -4,6 +4,7 @@ description = "The worker that runs a batch of tasks inside one Slurm job"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 
