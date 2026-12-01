@@ -210,9 +210,9 @@ pub fn is_rule_dir_name(rule: &str) -> bool {
 }
 
 /// Writes the records into `history_dir/<rule>/`, one compacted file per
-/// rule named `imported-<run_id>.jsonl`, registered in `compacted.json`.
-/// The caller makes sure no compaction runs at the same time. Returns
-/// (rule, file name, records) per rule.
+/// rule named `imported-<run_id>.jsonl`, registered in `compacted.json`,
+/// while holding the rule's compaction lock (an error if it is busy).
+/// Returns (rule, file name, records) per rule.
 pub fn write_imported(
     history_dir: &Path,
     records: &[HistoryRecord],
@@ -225,8 +225,18 @@ pub fn write_imported(
     }
     let mut out = Vec::new();
     for (rule, recs) in by_rule {
+        let dir = history_dir.join(rule);
+        let Some(_lock) = crate::store::try_lock_rule_dir(&dir)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "{}: compaction lock is busy (is a pipeline running?)",
+                    dir.display()
+                ),
+            ));
+        };
         let name = crate::store::add_compacted_file(
-            &history_dir.join(rule),
+            &dir,
             rule,
             &format!("imported-{run_id}"),
             &recs,

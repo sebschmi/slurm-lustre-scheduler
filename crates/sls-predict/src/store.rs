@@ -235,6 +235,31 @@ pub fn add_compacted_file(
     Ok(name)
 }
 
+/// Takes `flock(LOCK_EX|LOCK_NB)` on `rule_dir/.compacting` (created if
+/// needed). `Ok(None)`: another process holds it. The lock lasts while the
+/// returned file is open. (Heartbeat-mode claim files are P7's.)
+pub fn try_lock_rule_dir(rule_dir: &Path) -> io::Result<Option<File>> {
+    use std::os::unix::io::AsRawFd;
+    fs::create_dir_all(rule_dir)?;
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(rule_dir.join(COMPACTION_LOCK))?;
+    // SAFETY: flock on a valid, open descriptor.
+    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(Some(f));
+    }
+    let e = io::Error::last_os_error();
+    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
+        Ok(None)
+    } else {
+        Err(e)
+    }
+}
+
 /// What a compaction did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CompactionReport {

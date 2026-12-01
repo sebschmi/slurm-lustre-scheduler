@@ -26,14 +26,51 @@ fn stub_subcommands_exit_with_ex_unavailable() {
         &["plan", "--serve"][..],
         &["plan", "--serve", "--no-history"][..],
         &["run", "worker-dir"][..],
-        &["import-history"][..],
-        &["import-history", "--from", "x.parquet"][..],
     ] {
         let output = binary().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(EXIT_NOT_IMPLEMENTED), "{args:?}");
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("not implemented yet"), "{args:?}: {stderr}");
     }
+}
+
+#[test]
+fn import_history_writes_compacted_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("runs.csv");
+    std::fs::write(
+        &csv,
+        "rule,version_hash,wall_s,peak_rss_bytes,wildcard:k\nalign,v1,2.5,1048576,3\nalign,v1,3.5,2048,4\n",
+    )
+    .unwrap();
+    let state = dir.path().join("state");
+    let output = binary()
+        .args(["import-history", "--state-dir"])
+        .arg(&state)
+        .arg(&csv)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let pointer = state.join("history/align/compacted.json");
+    let check = binary().arg("check").arg(&pointer).output().unwrap();
+    assert!(check.status.success(), "{check:?}");
+    let text = std::fs::read_to_string(&pointer).unwrap();
+    let pointer: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let file = state
+        .join("history/align")
+        .join(pointer["files"][0].as_str().unwrap());
+    let check = binary().arg("check").arg(&file).output().unwrap();
+    assert!(check.status.success(), "{check:?}");
+    // A bad file is refused with exit 1 and nothing written.
+    std::fs::write(&csv, "rule,wall_s\nalign,1\n").unwrap();
+    let output = binary()
+        .args(["import-history", "--state-dir"])
+        .arg(dir.path().join("other"))
+        .arg(&csv)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!dir.path().join("other").exists());
 }
 
 #[test]

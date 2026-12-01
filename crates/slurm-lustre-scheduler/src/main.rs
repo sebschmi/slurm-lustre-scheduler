@@ -52,10 +52,22 @@ enum Command {
     },
     /// Import existing runtime and memory measurements into the history, so
     /// a pipeline can start with warm predictions.
+    /// The CSV columns are listed in the sls-predict `import` module docs:
+    /// rule, version_hash, wall_s, peak_rss_bytes (required), and
+    /// version_first_seen, at, factor_group, input_key, threads, outcome,
+    /// overhead_s, time_limit_s, mem_limit_bytes, host, attempt,
+    /// wildcard:<name>, param:<name> (optional).
     ImportHistory {
-        /// Arguments of the import (defined in part P4).
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        /// The plugin's state directory (setting `state_dir`); the records go
+        /// to `<state-dir>/history/<rule>/`.
+        #[arg(long, default_value = ".snakemake/slurm-lustre")]
+        state_dir: PathBuf,
+        /// Only check the files and print what would be imported.
+        #[arg(long)]
+        dry_run: bool,
+        /// CSV files with one run per row.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
 }
 
@@ -84,12 +96,79 @@ fn main() -> ExitCode {
                 ExitCode::from(EXIT_INVALID)
             }
         }
+        Command::ImportHistory {
+            state_dir,
+            dry_run,
+            files,
+        } => import_history(state_dir, *dry_run, files),
         _ => {
             eprintln!(
                 "slurm-lustre-scheduler {}: not implemented yet",
                 cli.command.name()
             );
             ExitCode::from(EXIT_NOT_IMPLEMENTED)
+        }
+    }
+}
+
+/// `import-history`: CSV measurements → history records of a new run id.
+fn import_history(state_dir: &Path, dry_run: bool, files: &[PathBuf]) -> ExitCode {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    // 64 bits that differ between imports: time, pid and std's random hasher keys.
+    let random = {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(now.as_nanos());
+        h.write_u32(std::process::id());
+        h.finish()
+    };
+    let run_id = sls_schema::RunId::from_parts(now.as_secs(), random);
+    let mut records = Vec::new();
+    for file in files {
+        let read = std::fs::File::open(file)
+            .map_err(|e| e.to_string())
+            .and_then(|f| {
+                sls_predict::import::records_from_csv(f, &run_id, now.as_secs_f64())
+                    .map_err(|e| e.to_string())
+            });
+        match read {
+            Ok(mut r) => records.append(&mut r),
+            Err(e) => {
+                eprintln!("{}: {e}", file.display());
+                return ExitCode::from(EXIT_INVALID);
+            }
+        }
+    }
+    // Task ids must be unique across the files of one import.
+    for (i, r) in records.iter_mut().enumerate() {
+        r.task_id = sls_schema::TaskId::new(i as u64 + 1, 1);
+    }
+    let history = state_dir.join("history");
+    if dry_run {
+        let mut by_rule = std::collections::BTreeMap::<&str, usize>::new();
+        for r in &records {
+            *by_rule.entry(&r.rule).or_default() += 1;
+        }
+        for (rule, n) in by_rule {
+            println!("{rule}: {n} records (dry run, nothing written)");
+        }
+        return ExitCode::SUCCESS;
+    }
+    match sls_predict::import::write_imported(&history, &records, &run_id, now.as_secs_f64()) {
+        Ok(written) => {
+            for (rule, name, n) in written {
+                println!(
+                    "{rule}: {n} records -> {}",
+                    history.join(&rule).join(name).display()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("import-history: {e}");
+            ExitCode::from(EXIT_INVALID)
         }
     }
 }
@@ -171,8 +250,10 @@ mod tests {
                 no_history: true
             }
         ));
-        let cli = Cli::try_parse_from(["slurm-lustre-scheduler", "import-history"]).unwrap();
+        let cli =
+            Cli::try_parse_from(["slurm-lustre-scheduler", "import-history", "a.csv"]).unwrap();
         assert_eq!(cli.command.name(), "import-history");
+        assert!(Cli::try_parse_from(["slurm-lustre-scheduler", "import-history"]).is_err());
         let cli = Cli::try_parse_from(["slurm-lustre-scheduler", "run", "some/dir"]).unwrap();
         assert_eq!(cli.command.name(), "run");
         let cli = Cli::try_parse_from(["slurm-lustre-scheduler", "check", "batch.json"]).unwrap();
