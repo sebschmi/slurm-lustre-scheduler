@@ -196,7 +196,7 @@ def main() -> None:  # noqa: PLR0915
     ]
     # a brand-new version seen only through observations (half as fast)
     for i, (_, r) in enumerate(rest.iloc[320:335].iterrows()):
-        rec = to_record(r, 2000 + i, fs, {"censor": False}, rng)
+        rec = to_record(r, 2000 + i, fs, {}, rng)
         rec["version_hash"] = "vnew"
         rec["version_first_seen"] = 1.9e9
         rec["wall_s"] = rec["wall_s"] * 0.5

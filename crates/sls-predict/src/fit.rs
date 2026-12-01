@@ -14,7 +14,9 @@
 use std::collections::HashMap;
 
 use crate::data::{HistoryData, Target};
-use crate::model::{seen_variance, BlockFit, Calibration, Dict, Levels, RuleModel, TargetFit};
+use crate::model::{
+    seen_variance, BlockFit, Calibration, CensoredCell, Dict, Levels, RuleModel, TargetFit,
+};
 use crate::special::inverse_mills;
 
 pub const SIGMA2_FLOOR: f64 = 0.05;
@@ -22,7 +24,8 @@ pub const TAU2_MIN: f64 = 1e-4;
 pub const TAU2_SINGLE_LEVEL: f64 = 1e-2;
 pub const TAU2_V_MIN: f64 = 0.25;
 pub const WITHIN_DF_MIN: f64 = 100.0;
-pub const CONVERGENCE_TOL: f64 = 1e-8;
+/// Convergence: max |change| of the fitted cell values (plan v9 §5.1).
+pub const CONVERGENCE_TOL: f64 = 1e-6;
 pub const MAX_SWEEPS: u32 = 200;
 /// The newest version of a factor group is held out of the fit and only
 /// calibrated (eval §6) while it has fewer runs than this [plan choice].
@@ -680,6 +683,13 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
         Target::ALL.map(one)
     };
     let (overhead_sum, overhead_n) = data.overhead_stats();
+    let block_n: Vec<Vec<f64>> = st
+        .ps_block_n
+        .iter()
+        .chain(&st.cell_block_n)
+        .cloned()
+        .collect();
+    let censored_cells = censored_cells(data, &st);
     let mut model = RuleModel {
         levels: st.levels,
         targets,
@@ -688,6 +698,8 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
         overhead_n,
         n_records: data.len() as u64,
         token: String::new(),
+        block_n,
+        censored_cells,
     };
     // The runs of young versions calibrate them against the model fitted
     // without them, as observations between fits do.
@@ -697,6 +709,44 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
     }
     model.refresh();
     Some(model)
+}
+
+/// The largest censoring bounds per fitted cell with censored runs.
+fn censored_cells(data: &HistoryData, st: &Structure) -> HashMap<(u32, u32, u32), CensoredCell> {
+    let mut out: HashMap<(u32, u32, u32), CensoredCell> = HashMap::new();
+    let nb = st.cell_blocks.len();
+    for (run, &cell) in data.runs.iter().zip(&st.run_cell) {
+        if cell == HELD_OUT || !(run.obs[0].censored || run.obs[1].censored) {
+            continue;
+        }
+        let c = cell as usize;
+        let key = (
+            st.cell_ps[c],
+            if st.levels.has_input {
+                st.cell_blocks[0][c]
+            } else {
+                u32::MAX
+            },
+            st.cell_blocks[nb - 1][c],
+        );
+        let e = out.entry(key).or_insert(CensoredCell {
+            param_set: key.0,
+            input: key.1,
+            version: key.2,
+            time: None,
+            mem: None,
+        });
+        let max = |old: Option<f64>, o: crate::data::Obs| {
+            if o.censored {
+                Some(old.map_or(o.y.exp(), |v: f64| v.max(o.y.exp())))
+            } else {
+                old
+            }
+        };
+        e.time = max(e.time, run.obs[0]);
+        e.mem = max(e.mem, run.obs[1]);
+    }
+    out
 }
 
 /// The versions of a factor group: (first seen, hash, `v` level).
@@ -748,9 +798,8 @@ fn fit_target(
         .iter()
         .chain(&st.cell_block_n)
         .enumerate()
-        .map(|(b, n)| BlockFit {
+        .map(|(b, _)| BlockFit {
             tau2: s.tau2[b],
-            n: n.clone(),
             eff: s.eff[b].clone(),
         })
         .collect();
@@ -797,13 +846,7 @@ fn fit_target(
             continue;
         }
         let (_, hash, level) = *vs.last().expect("non-empty");
-        let mut cal = Calibration {
-            version: hash.to_owned(),
-            factor_group: levels.factor_groups.keys[*g as usize].clone(),
-            residuals: Vec::new(),
-            expected: Vec::new(),
-            state: None,
-        };
+        let mut cal = Calibration::new(hash, &levels.factor_groups.keys[*g as usize]);
         for (i, run) in data.runs.iter().enumerate() {
             if st.run_cell[i] == HELD_OUT {
                 continue;
@@ -820,9 +863,12 @@ fn fit_target(
             };
             let p = st.cell_ps[c] as usize;
             let fitted = s.mu + s.f_ps[p] + s.g_cell[c] - s.eff[vb][level as usize];
-            cal.residuals.push(y - fitted);
-            cal.expected
-                .push(s.sigma2 + pv_ps[p] + s.cell_variance(st, c, false));
+            // In-fit runs are imputed by the fit: exact for the calibration.
+            cal.add(
+                y - fitted,
+                s.sigma2 + pv_ps[p] + s.cell_variance(st, c, false),
+                false,
+            );
         }
         calibrations.push(cal);
     }

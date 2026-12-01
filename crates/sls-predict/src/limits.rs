@@ -88,9 +88,8 @@ pub fn limit(p: LogNormal, q: f64, floor: f64, cap: f64) -> f64 {
     x.max(floor).min(cap)
 }
 
-/// The cold-start prediction: the job's declared resources are the
-/// kill-limit quantile, mu = ln(value) − z_q·sd.
-pub fn cold_start(resources: &ColdStartResources, s: &PredictSettings) -> ModelPrediction {
+/// The declared (or default) runtime and memory of a cold start.
+fn cold_values(resources: &ColdStartResources, s: &PredictSettings) -> (f64, u64) {
     let runtime = resources
         .runtime_s
         .filter(|r| r.is_finite() && *r > 0.0)
@@ -99,32 +98,46 @@ pub fn cold_start(resources: &ColdStartResources, s: &PredictSettings) -> ModelP
         .mem_bytes
         .filter(|&m| m > 0)
         .unwrap_or(s.default_mem_bytes)
-        .max(1) as f64;
+        .max(1);
+    (runtime, mem)
+}
+
+/// The cold-start prediction: the job's declared resources are the
+/// kill-limit quantile, mu = ln(value) − z_q·sd.
+pub fn cold_start(resources: &ColdStartResources, s: &PredictSettings) -> ModelPrediction {
+    let (runtime, mem) = cold_values(resources, s);
     let at = |value: f64, q: f64, sd: f64| LogNormal {
         mu: value.ln() - special::quantile(q) * sd,
         sd,
     };
     ModelPrediction {
         time: at(runtime, s.time_quantile, COLD_START_SD_TIME),
-        mem: at(mem, s.mem_quantile, COLD_START_SD_MEM),
+        mem: at(mem as f64, s.mem_quantile, COLD_START_SD_MEM),
+        time_floor: None,
+        mem_floor: None,
     }
 }
 
-const MIB: u64 = 1 << 20;
+pub(crate) const MIB: u64 = 1 << 20;
+
+/// The memory cap in whole MiB (at least 1 MiB): limits never exceed it,
+/// and a hit at it is a hit at the cap.
+pub fn mem_cap_whole_mib(s: &PredictSettings) -> u64 {
+    (s.mem_cap_bytes / MIB).max(1) * MIB
+}
 
 /// A memory limit in whole MiB (protocol rule): rounded up, at most the cap
-/// rounded down to whole MiB, at least 1 MiB.
+/// rounded down to whole MiB, at least 1 MiB. An absolute slack of 0.5
+/// byte absorbs float noise in values that are whole MiB.
 fn limit_bytes(x: f64, cap: u64) -> u64 {
     let cap_mib = (cap / MIB).max(1);
-    // A relative slack of 1e-9 keeps a declared whole-MiB value (cold
-    // start: exp(ln x) is x only up to rounding) from rounding up a MiB.
-    let mib = (x / MIB as f64 * (1.0 - 1e-9)).ceil() as u64;
+    let mib = ((x - 0.5) / MIB as f64).ceil().max(0.0) as u64;
     mib.clamp(1, cap_mib) * MIB
 }
 
-fn bytes(x: f64) -> u64 {
-    // Saturating float → integer conversion; round up to whole bytes.
-    x.ceil() as u64
+/// Bytes rounded up to whole MiB, in integers.
+fn whole_mib_up(bytes: u64) -> u64 {
+    bytes.div_ceil(MIB) * MIB
 }
 
 /// The prediction for a task: limits, planned time, admission memory and
@@ -138,14 +151,26 @@ pub fn prediction(
 ) -> Prediction {
     let cold = model.is_none();
     let p = model.unwrap_or_else(|| cold_start(resources, s));
-    let time_limit_s = limit(p.time, s.time_quantile, s.time_floor_s, s.time_cap_s);
-    let mem_limit = limit(
-        p.mem,
-        s.mem_quantile,
-        s.mem_floor_bytes as f64,
-        s.mem_cap_bytes as f64,
-    );
-    let mem_limit_bytes = limit_bytes(mem_limit, s.mem_cap_bytes);
+    let cap_mib = mem_cap_whole_mib(s);
+    let (time_limit_s, mem_limit_bytes) = if cold {
+        // The declared values themselves, without the log round trip.
+        let (runtime, mem) = cold_values(resources, s);
+        let mem = whole_mib_up(mem.max(s.mem_floor_bytes))
+            .min(cap_mib)
+            .max(MIB);
+        (runtime.max(s.time_floor_s).min(s.time_cap_s), mem)
+    } else {
+        let time = limit(p.time, s.time_quantile, s.time_floor_s, s.time_cap_s);
+        let time = time.max(p.time_floor.unwrap_or(0.0)).min(s.time_cap_s);
+        let mem = limit(
+            p.mem,
+            s.mem_quantile,
+            s.mem_floor_bytes as f64,
+            s.mem_cap_bytes as f64,
+        )
+        .max(p.mem_floor.unwrap_or(0.0));
+        (time, limit_bytes(mem, s.mem_cap_bytes))
+    };
     let overhead = overhead_mean.unwrap_or(DEFAULT_OVERHEAD_S);
     let planned = match s.plan_time_statistic {
         PlanTimeStatistic::Mean => p.time.mean(),
@@ -153,7 +178,7 @@ pub fn prediction(
     };
     let admission_mem_bytes = match s.admission_memory {
         AdmissionMemory::Limit => mem_limit_bytes,
-        AdmissionMemory::Median => bytes(p.mem.median()).clamp(1, mem_limit_bytes.max(1)),
+        AdmissionMemory::Median => limit_bytes(p.mem.median(), mem_limit_bytes),
     };
     let dist = |p: LogNormal| Distribution {
         mean: p.mean(),
@@ -168,6 +193,22 @@ pub fn prediction(
         time: dist(p.time),
         mem: dist(p.mem),
         cold_start: cold,
+    }
+}
+
+/// E[T | T > bound] for log T ~ N(mu, sd²).
+pub fn lognormal_mean_above(mu: f64, sd: f64, bound: f64) -> f64 {
+    if sd.is_nan() || sd <= 0.0 || bound.is_nan() || bound <= 0.0 {
+        return mu.exp().max(bound);
+    }
+    let a = (bound.ln() - mu) / sd;
+    let tail = special::sf(a);
+    let ratio = special::sf(a - sd) / tail;
+    let m = (mu + sd * sd / 2.0).exp() * ratio;
+    if tail > 0.0 && m.is_finite() {
+        m.max(bound)
+    } else {
+        bound
     }
 }
 
@@ -237,8 +278,9 @@ impl Escalation {
                 self.limits.time_limit_s = Some(new);
             }
             LimitKind::Mem => {
-                let new = escalate(old_limit, peak, s.mem_cap_bytes as f64)?;
-                self.limits.mem_limit_bytes = Some(limit_bytes(new, s.mem_cap_bytes));
+                let cap = mem_cap_whole_mib(s);
+                let new = escalate(old_limit, peak, cap as f64)?;
+                self.limits.mem_limit_bytes = Some(limit_bytes(new, cap));
             }
         }
         self.retries += 1;
@@ -249,9 +291,26 @@ impl Escalation {
 /// Applies escalated limits to a prediction: each limit becomes the max of
 /// the escalated value and the current prediction (S9). With
 /// `AdmissionMemory::Limit`, the admission memory follows the memory limit.
-pub fn apply_escalation(p: &mut Prediction, escalated: &Limits, s: &PredictSettings) {
+///
+/// After a time escalation the run is known to take longer than the limit
+/// it hit, L = escalated / 2 (escalation doubles max(old limit, peak), and a
+/// time-killed run's wall time is its limit). The planned time becomes
+/// min(new limit, max(planned, E[T | T > L], L)) + overhead, with the
+/// prediction's log-normal time distribution and the rule's mean overhead
+/// (`overhead_mean`, as for [`prediction`]).
+pub fn apply_escalation(
+    p: &mut Prediction,
+    escalated: &Limits,
+    overhead_mean: Option<f64>,
+    s: &PredictSettings,
+) {
     if let Some(t) = escalated.time_limit_s {
         p.time_limit_s = p.time_limit_s.max(t);
+        let overhead = overhead_mean.unwrap_or(DEFAULT_OVERHEAD_S);
+        let hit = t / LIMIT_ESCALATION_FACTOR;
+        let planned = (p.planned_time_s - overhead).max(0.0);
+        let above = lognormal_mean_above(p.time.median.ln(), p.time.sd_log, hit);
+        p.planned_time_s = planned.max(above).max(hit).min(p.time_limit_s) + overhead;
     }
     if let Some(m) = escalated.mem_limit_bytes {
         p.mem_limit_bytes = p.mem_limit_bytes.max(m);
@@ -336,7 +395,7 @@ mod tests {
             time_limit_s: Some(predicted_time / 2.0),
             mem_limit_bytes: Some(p.mem_limit_bytes * 3),
         };
-        apply_escalation(&mut p, &esc, &s);
+        apply_escalation(&mut p, &esc, None, &s);
         assert_eq!(p.time_limit_s, predicted_time);
         assert_eq!(p.mem_limit_bytes, esc.mem_limit_bytes.unwrap());
         assert_eq!(p.admission_mem_bytes, p.mem_limit_bytes);
@@ -379,6 +438,8 @@ mod tests {
         let tiny = ModelPrediction {
             time: LogNormal { mu: -5.0, sd: 0.1 },
             mem: LogNormal { mu: 5.0, sd: 0.1 },
+            time_floor: None,
+            mem_floor: None,
         };
         let p = prediction(Some(tiny), &ColdStartResources::default(), None, &s);
         assert_eq!(p.time_limit_s, 60.0);
@@ -386,6 +447,8 @@ mod tests {
         let mid = ModelPrediction {
             time: LogNormal { mu: 8.0, sd: 0.5 },
             mem: LogNormal { mu: 22.0, sd: 0.5 },
+            time_floor: None,
+            mem_floor: None,
         };
         let p = prediction(Some(mid), &ColdStartResources::default(), None, &s);
         let want_t = (8.0 + 2.326_347_874_040_841 * 0.5f64).exp();
@@ -404,6 +467,8 @@ mod tests {
         let m = ModelPrediction {
             time: LogNormal { mu: 5.0, sd: 0.6 },
             mem: LogNormal { mu: 20.0, sd: 0.5 },
+            time_floor: None,
+            mem_floor: None,
         };
         let r = ColdStartResources::default();
         let mean = (5.0f64 + 0.18).exp();

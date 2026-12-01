@@ -144,6 +144,12 @@ pub(crate) struct Levels {
 }
 
 impl Levels {
+    /// The number of blocks at the param-set level (mains, pairs, `u`).
+    pub(crate) fn n_param_blocks(&self) -> usize {
+        let k = self.columns.len();
+        k + k * k.saturating_sub(1) / 2 + 1
+    }
+
     pub(crate) fn pair_columns(&self) -> Vec<(usize, usize)> {
         let k = self.columns.len();
         (0..k)
@@ -208,12 +214,11 @@ impl Levels {
     }
 }
 
-/// One block of one target.
+/// One block of one target. The runs per level are shared by both targets
+/// (`RuleModel::block_n`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct BlockFit {
     pub(crate) tau2: f64,
-    /// Records per level.
-    pub(crate) n: Vec<f64>,
     pub(crate) eff: Vec<f64>,
 }
 
@@ -222,18 +227,61 @@ pub(crate) fn seen_variance(tau2: f64, sigma2: f64, n: f64) -> f64 {
     tau2 * sigma2 / (n * tau2 + sigma2)
 }
 
-/// The calibration of one (version, factor group) of one target: the
-/// residuals of its runs against the model without `v` and the variance
-/// the model expects for each (eval §6).
+/// The calibration of one (version, factor group) of one target (eval §6):
+/// the residuals of its runs against the model without `v`, as running
+/// sums, plus the variance the model expects for each run. Censored runs
+/// are kept apart (residual bound, expected variance) and imputed when the
+/// state is computed.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Calibration {
     pub(crate) version: String,
     pub(crate) factor_group: String,
-    pub(crate) residuals: Vec<f64>,
-    pub(crate) expected: Vec<f64>,
+    /// Exact runs: count, Σr, Σr².
+    pub(crate) n_exact: u64,
+    pub(crate) sum_r: f64,
+    pub(crate) sum_r2: f64,
+    /// Σ expected variance over all runs, exact and censored.
+    pub(crate) sum_expected: f64,
+    /// Censored runs: (lower bound of the residual, expected variance).
+    pub(crate) censored: Vec<(f64, f64)>,
     /// Cached (shift, variance), see [`TargetFit::refresh_calibrations`].
     #[serde(skip)]
     pub(crate) state: Option<(f64, f64)>,
+}
+
+/// Rounds of the Tobit imputation of censored calibration runs.
+pub const CALIBRATION_IMPUTE_ROUNDS: usize = 10;
+
+impl Calibration {
+    pub(crate) fn new(version: &str, factor_group: &str) -> Self {
+        Calibration {
+            version: version.to_owned(),
+            factor_group: factor_group.to_owned(),
+            n_exact: 0,
+            sum_r: 0.0,
+            sum_r2: 0.0,
+            sum_expected: 0.0,
+            censored: Vec::new(),
+            state: None,
+        }
+    }
+
+    /// Adds a run: its residual (or residual bound) and expected variance.
+    pub(crate) fn add(&mut self, r: f64, expected: f64, censored: bool) {
+        self.sum_expected += expected;
+        if censored {
+            self.censored.push((r, expected));
+        } else {
+            self.n_exact += 1;
+            self.sum_r += r;
+            self.sum_r2 += r * r;
+        }
+        self.state = None;
+    }
+
+    pub(crate) fn n(&self) -> usize {
+        self.n_exact as usize + self.censored.len()
+    }
 }
 
 /// The fit of one target.
@@ -250,25 +298,52 @@ pub(crate) struct TargetFit {
 }
 
 impl TargetFit {
-    /// (shift, variance) of a calibrated version: eval §6.
-    pub(crate) fn calibration_state(&self, c: &Calibration) -> (f64, f64) {
-        let n = c.residuals.len();
+    /// (shift, variance) from the sums over n runs: eval §6.
+    fn calibration_from_sums(
+        &self,
+        n: usize,
+        sum_r: f64,
+        sum_r2: f64,
+        sum_expected: f64,
+    ) -> (f64, f64) {
         if n == 0 {
             return (0.0, self.tau2_v);
         }
         let tau2 = self.tau2_v.max(CALIBRATION_TAU2_MIN);
         let sigma2 = self.sigma2;
         let nf = n as f64;
-        let mean = c.residuals.iter().sum::<f64>() / nf;
+        let mean = sum_r / nf;
         let delta = nf * tau2 / (nf * tau2 + sigma2) * mean;
         let dv = tau2 * sigma2 / (nf * tau2 + sigma2);
         let mut extra = 0.0;
         if n >= HETEROGENEITY_MIN_N {
-            let expected = c.expected.iter().sum::<f64>() / nf;
-            let spread = c.residuals.iter().map(|r| (r - delta).powi(2)).sum::<f64>() / nf;
-            extra = (spread - expected).max(0.0);
+            // mean((r − δ)²) from the sums
+            let spread = sum_r2 / nf - 2.0 * delta * mean + delta * delta;
+            extra = (spread - sum_expected / nf).max(0.0);
         }
         (delta, dv + extra)
+    }
+
+    /// (shift, variance) of a calibrated version. Censored runs are imputed
+    /// as E[r | r > bound] under N(δ, expected + variance) of the current
+    /// state, starting from the prior, for a fixed number of rounds.
+    pub(crate) fn calibration_state(&self, c: &Calibration) -> (f64, f64) {
+        let n = c.n();
+        if c.censored.is_empty() {
+            return self.calibration_from_sums(n, c.sum_r, c.sum_r2, c.sum_expected);
+        }
+        let (mut delta, mut var) = (0.0, self.tau2_v);
+        for _ in 0..CALIBRATION_IMPUTE_ROUNDS {
+            let (mut sr, mut sr2) = (c.sum_r, c.sum_r2);
+            for &(bound, expected) in &c.censored {
+                let sd = (expected + var).sqrt();
+                let r = delta + sd * crate::special::inverse_mills((bound - delta) / sd);
+                sr += r;
+                sr2 += r * r;
+            }
+            (delta, var) = self.calibration_from_sums(n, sr, sr2, c.sum_expected);
+        }
+        (delta, var)
     }
 
     /// Recomputes the cached calibration states (after a fit, an observe
@@ -291,7 +366,12 @@ impl TargetFit {
     }
 
     /// mu and variance of everything except `v`.
-    pub(crate) fn without_v(&self, levels: &[Option<u32>], v_block: usize) -> (f64, f64) {
+    pub(crate) fn without_v(
+        &self,
+        block_n: &[Vec<f64>],
+        levels: &[Option<u32>],
+        v_block: usize,
+    ) -> (f64, f64) {
         let mut mu = self.mu;
         let mut var = self.sigma2;
         for (b, (block, level)) in self.blocks.iter().zip(levels).enumerate() {
@@ -301,7 +381,7 @@ impl TargetFit {
             match level {
                 Some(l) => {
                     mu += block.eff[*l as usize];
-                    var += seen_variance(block.tau2, self.sigma2, block.n[*l as usize]);
+                    var += seen_variance(block.tau2, self.sigma2, block_n[b][*l as usize]);
                 }
                 None => var += block.tau2,
             }
@@ -337,6 +417,10 @@ impl LogNormal {
 pub struct ModelPrediction {
     pub time: LogNormal,
     pub mem: LogNormal,
+    /// Lower bounds of the limits from censored runs of the same cell
+    /// (seconds, bytes), already multiplied by [`CENSORED_FLOOR_FACTOR`].
+    pub time_floor: Option<f64>,
+    pub mem_floor: Option<f64>,
 }
 
 impl ModelPrediction {
@@ -352,14 +436,34 @@ impl ModelPrediction {
 #[derive(Clone, Debug)]
 pub struct RuleModel {
     pub(crate) levels: Levels,
+    /// Runs per level of every block (the same for both targets).
+    pub(crate) block_n: Vec<Vec<f64>>,
     pub(crate) targets: [TargetFit; 2],
     /// Version hash → first seen.
     pub(crate) first_seen: HashMap<String, f64>,
     pub(crate) overhead_sum: f64,
     pub(crate) overhead_n: u64,
+    /// Fitted cells with censored runs, by (param set, input, `v` level).
+    pub(crate) censored_cells: HashMap<(u32, u32, u32), CensoredCell>,
     pub(crate) n_records: u64,
     pub(crate) token: String,
 }
+
+/// The largest censoring bounds of a fitted cell (natural scale: seconds,
+/// bytes); its limits are at least [`CENSORED_FLOOR_FACTOR`] × these.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct CensoredCell {
+    pub(crate) param_set: u32,
+    /// The input level, or `u32::MAX` for a rule without input key.
+    pub(crate) input: u32,
+    pub(crate) version: u32,
+    pub(crate) time: Option<f64>,
+    pub(crate) mem: Option<f64>,
+}
+
+/// A seen cell's limits are at least this times its largest censoring
+/// bound [plan choice].
+pub const CENSORED_FLOOR_FACTOR: f64 = 1.1;
 
 impl RuleModel {
     /// Predicts log time and log memory for the features.
@@ -369,7 +473,7 @@ impl RuleModel {
         let fg = f.factor_group.unwrap_or("");
         let v_block = self.levels.v_block();
         let one = |t: &TargetFit| {
-            let (mut mu, mut var) = t.without_v(&levels, v_block);
+            let (mut mu, mut var) = t.without_v(&self.block_n, &levels, v_block);
             if let Some(c) = t.calibration(f.version_hash, fg) {
                 let (d, dv) = c.state.unwrap_or_else(|| t.calibration_state(c));
                 mu += d;
@@ -377,24 +481,38 @@ impl RuleModel {
             } else if let Some(l) = levels[v_block] {
                 let block = &t.blocks[v_block];
                 mu += block.eff[l as usize];
-                var += seen_variance(block.tau2, t.sigma2, block.n[l as usize]);
+                var += seen_variance(block.tau2, t.sigma2, self.block_n[v_block][l as usize]);
             } else {
                 var += t.tau2_v;
             }
             LogNormal { mu, sd: var.sqrt() }
         };
+        let u = self.levels.n_param_blocks() - 1;
+        let input = if self.levels.has_input {
+            levels[u + 1]
+        } else {
+            Some(u32::MAX)
+        };
+        let cell = levels[u]
+            .zip(input)
+            .zip(levels[v_block])
+            .and_then(|((p, i), v)| self.censored_cells.get(&(p, i, v)));
         ModelPrediction {
             time: one(&self.targets[0]),
             mem: one(&self.targets[1]),
+            time_floor: cell.and_then(|c| c.time).map(|t| t * CENSORED_FLOOR_FACTOR),
+            mem_floor: cell.and_then(|c| c.mem).map(|m| m * CENSORED_FLOOR_FACTOR),
         }
     }
 
     /// Records observed after the fit: each one of a version that is
     /// calibrated or not in the fit updates that version's calibration
     /// (eval §6) without a refit. Returns the number used. A censored
-    /// record contributes its bound.
+    /// record is imputed (see [`TargetFit::calibration_state`]). The
+    /// calibration states are refreshed once per call: pass batches.
     pub fn observe<'a>(&mut self, records: impl IntoIterator<Item = &'a HistoryRecord>) -> usize {
         let mut used = 0;
+        let overhead_before = self.overhead_n;
         for r in records {
             if let Some(obs) = record_observations(r) {
                 if self.observe_one(&FeatureRef::from(r), obs) {
@@ -412,6 +530,8 @@ impl RuleModel {
         }
         if used > 0 {
             self.refresh();
+        } else if self.overhead_n != overhead_before {
+            self.update_token();
         }
         used
     }
@@ -432,19 +552,12 @@ impl RuleModel {
             if pos.is_none() && levels[v_block].is_some() {
                 continue;
             }
-            let (mu, var) = t.without_v(&levels, v_block);
+            let (mu, var) = t.without_v(&self.block_n, &levels, v_block);
             let pos = pos.unwrap_or_else(|| {
-                t.calibrations.push(Calibration {
-                    version: f.version_hash.to_owned(),
-                    factor_group: fg.to_owned(),
-                    residuals: Vec::new(),
-                    expected: Vec::new(),
-                    state: None,
-                });
+                t.calibrations.push(Calibration::new(f.version_hash, fg));
                 t.calibrations.len() - 1
             });
-            t.calibrations[pos].residuals.push(o.y - mu);
-            t.calibrations[pos].expected.push(var);
+            t.calibrations[pos].add(o.y - mu, var, o.censored);
             any = true;
         }
         any
@@ -504,7 +617,7 @@ impl RuleModel {
 
     pub(crate) fn update_token(&mut self) {
         // FNV-1a over everything that predictions depend on cheaply: the
-        // record count, mu/σ² and the calibration residual sums.
+        // record count, mu/σ², the calibration sums and the overhead.
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut eat = |x: u64| {
             for b in x.to_le_bytes() {
@@ -519,11 +632,15 @@ impl RuleModel {
             eat(t.tau2_v.to_bits());
             eat(t.sweeps.into());
             for c in &t.calibrations {
-                eat(c.residuals.len() as u64);
-                eat(c.residuals.iter().sum::<f64>().to_bits());
-                eat(c.expected.iter().sum::<f64>().to_bits());
+                eat(c.n_exact);
+                eat(c.sum_r.to_bits());
+                eat(c.sum_r2.to_bits());
+                eat(c.sum_expected.to_bits());
+                eat(c.censored.len() as u64);
             }
         }
+        eat(self.overhead_sum.to_bits());
+        eat(self.overhead_n);
         self.token = format!("{h:016x}");
     }
 }
@@ -552,6 +669,8 @@ struct Wire {
     first_seen: Vec<(String, f64)>,
     overhead_sum: f64,
     overhead_n: u64,
+    block_n: Vec<Vec<f64>>,
+    censored_cells: Vec<CensoredCell>,
     time: TargetFit,
     mem: TargetFit,
 }
@@ -594,6 +713,12 @@ impl RuleModel {
             first_seen,
             overhead_sum: self.overhead_sum,
             overhead_n: self.overhead_n,
+            block_n: self.block_n.clone(),
+            censored_cells: {
+                let mut cells: Vec<CensoredCell> = self.censored_cells.values().cloned().collect();
+                cells.sort_by_key(|c| (c.param_set, c.input, c.version));
+                cells
+            },
             time: self.targets[0].clone(),
             mem: self.targets[1].clone(),
         };
@@ -634,6 +759,12 @@ impl RuleModel {
             v: Dict::from_keys(wire.v),
         };
         let mut model = RuleModel {
+            block_n: wire.block_n,
+            censored_cells: wire
+                .censored_cells
+                .into_iter()
+                .map(|c| ((c.param_set, c.input, c.version), c))
+                .collect(),
             targets: [wire.time, wire.mem],
             first_seen: wire.first_seen.into_iter().collect(),
             overhead_sum: wire.overhead_sum,
@@ -662,18 +793,18 @@ impl RuleModel {
             sizes.extend([l.inputs.len(), l.c.len(), l.d.len()]);
         }
         sizes.push(l.v.len());
+        if self.block_n.len() != sizes.len()
+            || self.block_n.iter().zip(&sizes).any(|(n, &s)| n.len() != s)
+        {
+            return Err("block counts do not match the dictionaries".into());
+        }
         for t in &self.targets {
             if t.blocks.len() != sizes.len() {
                 return Err("wrong number of blocks".into());
             }
             for (b, &size) in t.blocks.iter().zip(&sizes) {
-                if b.n.len() != size || b.eff.len() != size {
+                if b.eff.len() != size {
                     return Err("block size does not match its dictionary".into());
-                }
-            }
-            for c in &t.calibrations {
-                if c.residuals.len() != c.expected.len() {
-                    return Err("calibration lengths differ".into());
                 }
             }
         }

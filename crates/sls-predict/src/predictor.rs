@@ -12,21 +12,25 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use sls_schema::history::{HistoryRecord, ModelSnapshot};
-use sls_schema::protocol::{Features, Prediction};
+use sls_schema::protocol::{Features, Limits, Prediction};
 
 use crate::data::{Added, HistoryData};
 use crate::fit::{fit, FitOptions};
-use crate::limits::{prediction, PredictSettings};
+use crate::limits::{apply_escalation, prediction, PredictSettings};
 use crate::model::{RuleModel, SnapshotError};
 
 #[derive(Clone, Debug)]
 struct RuleState {
     data: Arc<HistoryData>,
     model: Option<Arc<RuleModel>>,
-    /// Records observed since the data the current model was fitted on.
+    /// Records observed since the data the installed model was fitted on;
+    /// `recent[0]` is observation number `recent_base` of this rule.
     recent: Vec<HistoryRecord>,
+    recent_base: usize,
     /// Bumped by every change of `data`.
     generation: u64,
+    /// The data generation of the installed model.
+    installed_generation: u64,
 }
 
 impl RuleState {
@@ -35,7 +39,9 @@ impl RuleState {
             data: Arc::new(HistoryData::new(rule)),
             model: None,
             recent: Vec::new(),
+            recent_base: 0,
             generation: 0,
+            installed_generation: 0,
         }
     }
 }
@@ -46,8 +52,9 @@ pub struct FitJob {
     pub rule: String,
     data: Arc<HistoryData>,
     warm: Option<Arc<RuleModel>>,
-    /// `recent.len()` and the generation when the job was taken.
-    recent_len: usize,
+    /// The number of observations and the generation when the job was
+    /// taken.
+    recent_end: usize,
     generation: u64,
     pub options: FitOptions,
 }
@@ -57,7 +64,7 @@ pub struct FitJob {
 pub struct FitResult {
     pub rule: String,
     model: Option<RuleModel>,
-    recent_len: usize,
+    recent_end: usize,
     generation: u64,
 }
 
@@ -68,7 +75,7 @@ impl FitJob {
         FitResult {
             rule: self.rule,
             model,
-            recent_len: self.recent_len,
+            recent_end: self.recent_end,
             generation: self.generation,
         }
     }
@@ -119,27 +126,28 @@ impl Predictor {
 
     /// New records while running (`observe`): added to the data, and each
     /// rule's current model takes them into its version calibration at
-    /// once. Returns the rules with new data (to refit).
+    /// once (one refresh per rule and call: pass batches). Returns the rules
+    /// with new data (to refit).
     pub fn observe<'a>(
         &mut self,
         records: impl IntoIterator<Item = &'a HistoryRecord>,
     ) -> Vec<String> {
-        let mut changed = Vec::new();
+        let mut batches: BTreeMap<String, Vec<&'a HistoryRecord>> = BTreeMap::new();
         for r in records {
             let st = self.state(&r.rule);
             let added = Arc::make_mut(&mut st.data).add(r);
             if matches!(added, Added::Run | Added::Unusable) {
                 st.generation += 1;
                 st.recent.push(r.clone());
-                if let Some(m) = &mut st.model {
-                    Arc::make_mut(m).observe([r]);
-                }
-                if !changed.contains(&r.rule) {
-                    changed.push(r.rule.clone());
-                }
+                batches.entry(r.rule.clone()).or_default().push(r);
             }
         }
-        changed
+        for (rule, batch) in &batches {
+            if let Some(m) = &mut self.state(rule).model {
+                Arc::make_mut(m).observe(batch.iter().copied());
+            }
+        }
+        batches.into_keys().collect()
     }
 
     /// A fit job for a rule (None: no such rule).
@@ -149,27 +157,35 @@ impl Predictor {
             rule: rule.to_owned(),
             data: Arc::clone(&st.data),
             warm: st.model.clone(),
-            recent_len: st.recent.len(),
+            recent_end: st.recent_base + st.recent.len(),
             generation: st.generation,
             options,
         })
     }
 
     /// Installs a finished fit; records observed after the job was taken
-    /// are replayed onto it. Returns whether the data changed meanwhile
-    /// (then another refit is due).
+    /// are replayed onto it. A result older than the installed model is
+    /// dropped. Returns whether the data changed since the installed
+    /// model's (then another refit is due).
     pub fn install(&mut self, result: FitResult) -> bool {
         let st = self.state(&result.rule);
-        let stale = st.generation != result.generation;
+        if st.model.is_some() && result.generation < st.installed_generation {
+            return st.generation != st.installed_generation;
+        }
         let Some(mut model) = result.model else {
-            return stale;
+            return st.generation != st.installed_generation;
         };
-        // The first `recent_len` records were in the job's data.
-        let fitted = result.recent_len.min(st.recent.len());
+        // The observations before `recent_end` were in the job's data.
+        let fitted = result
+            .recent_end
+            .saturating_sub(st.recent_base)
+            .min(st.recent.len());
         st.recent.drain(..fitted);
+        st.recent_base += fitted;
         model.observe(st.recent.iter());
         st.model = Some(Arc::new(model));
-        stale
+        st.installed_generation = result.generation;
+        st.generation != st.installed_generation
     }
 
     /// Fits all rules now, on this thread.
@@ -184,22 +200,52 @@ impl Predictor {
         }
     }
 
+    /// The usable runs of a (rule, version, factor group) seen so far:
+    /// history and observations (calibration rule 5).
+    pub fn version_runs(&self, rule: &str, version: &str, factor_group: Option<&str>) -> usize {
+        self.rules
+            .get(rule)
+            .map_or(0, |s| s.data.version_runs(version, factor_group))
+    }
+
     /// The current model of a rule.
     pub fn model(&self, rule: &str) -> Option<&RuleModel> {
         self.rules.get(rule)?.model.as_deref()
     }
 
+    /// The prediction for a task with escalated limits (plan §3.5, S9; see
+    /// [`crate::limits::apply_escalation`]).
+    pub fn predict_escalated(&self, features: &Features, escalated: Option<&Limits>) -> Prediction {
+        let mut p = self.predict(features);
+        if let Some(e) = escalated {
+            apply_escalation(
+                &mut p,
+                e,
+                self.overhead_mean(&features.rule),
+                &self.settings,
+            );
+        }
+        p
+    }
+
+    fn overhead_mean(&self, rule: &str) -> Option<f64> {
+        let st = self.rules.get(rule)?;
+        st.model
+            .as_deref()
+            .and_then(RuleModel::overhead_mean)
+            .or_else(|| st.data.overhead_mean())
+    }
+
     /// The prediction for a task (cold start if the rule has no model).
     pub fn predict(&self, features: &Features) -> Prediction {
-        let st = self.rules.get(&features.rule);
-        let model = st.and_then(|s| s.model.as_deref());
-        let overhead = model
-            .and_then(RuleModel::overhead_mean)
-            .or_else(|| st.and_then(|s| s.data.overhead_mean()));
+        let model = self
+            .rules
+            .get(&features.rule)
+            .and_then(|s| s.model.as_deref());
         prediction(
             model.map(|m| m.predict(features)),
             &features.resources,
-            overhead,
+            self.overhead_mean(&features.rule),
             &self.settings,
         )
     }

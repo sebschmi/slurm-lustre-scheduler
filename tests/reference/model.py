@@ -38,6 +38,7 @@ TAU2_SINGLE_LEVEL = 1e-2
 TAU2_V_MIN = 0.25
 CALIBRATION_TAU2_MIN = 1e-3
 HETEROGENEITY_MIN_N = 10
+CALIBRATION_IMPUTE_ROUNDS = 10
 WITHIN_DF_MIN = 100
 CONVERGENCE_TOL = 1e-8
 MAX_SWEEPS = 200
@@ -321,7 +322,11 @@ class Model:
             lev = vb.index[(h, g)]
             sel = vb.levels == lev
             r = fit["y"][sel] - fitted_wo_v[sel]
-            cal[(h, g)] = list(zip(r.tolist(), var_wo_v[sel].tolist(), strict=True))
+            # in-fit runs are imputed by the fit: exact here
+            cal[(h, g)] = [
+                (ri, vi, False)
+                for ri, vi in zip(r.tolist(), var_wo_v[sel].tolist(), strict=True)
+            ]
         self.calibration[t] = cal
 
     # ------------------------------------------------------------- predicting
@@ -357,23 +362,41 @@ class Model:
                 )
         return mu, var
 
-    def calibration_state(self, t: str, key: Any) -> tuple[float, float]:
+    def _calibration_from(
+        self, t: str, r: np.ndarray, expected: np.ndarray
+    ) -> tuple[float, float]:
         fit = self.fit[t]
-        entries = self.calibration[t].get(key, [])
-        tau2 = max(fit["tau2_v"], CALIBRATION_TAU2_MIN)
-        sigma2 = fit["sigma2"]
-        n = len(entries)
+        n = len(r)
         if n == 0:
             return 0.0, fit["tau2_v"]
-        r = np.array([e[0] for e in entries])
+        tau2 = max(fit["tau2_v"], CALIBRATION_TAU2_MIN)
+        sigma2 = fit["sigma2"]
         w = n * tau2 / (n * tau2 + sigma2)
         delta = float(w * r.mean())
         dv = float(tau2 * sigma2 / (n * tau2 + sigma2))
         extra = 0.0
         if n >= HETEROGENEITY_MIN_N:
-            expected = float(np.mean(np.array([e[1] for e in entries])))
-            extra = max(0.0, float(np.mean((r - delta) ** 2)) - expected)
+            extra = max(0.0, float(np.mean((r - delta) ** 2)) - float(expected.mean()))
         return delta, dv + extra
+
+    def calibration_state(self, t: str, key: Any) -> tuple[float, float]:
+        """eval §6; censored runs (residual bounds) are imputed as
+        E[r | r > bound] under N(delta, expected + var) of the current state,
+        starting from the prior, for CALIBRATION_IMPUTE_ROUNDS rounds."""
+        entries = self.calibration[t].get(key, [])
+        r = np.array([e[0] for e in entries], dtype=float)
+        expected = np.array([e[1] for e in entries], dtype=float)
+        cens = np.array([e[2] for e in entries], dtype=bool)
+        if not cens.any():
+            return self._calibration_from(t, r, expected)
+        delta, var = 0.0, self.fit[t]["tau2_v"]
+        for _ in range(CALIBRATION_IMPUTE_ROUNDS):
+            imp = r.copy()
+            for i in np.nonzero(cens)[0]:
+                sd = math.sqrt(expected[i] + var)
+                imp[i] = delta + sd * mills((r[i] - delta) / sd)
+            delta, var = self._calibration_from(t, imp, expected)
+        return delta, var
 
     def observe(self, records: list[dict[str, Any]]) -> None:
         """New records between fits: they update the calibration of a version
@@ -390,7 +413,8 @@ class Model:
                 if key in vb.index and key not in cal:
                     continue
                 mu, var = self._without_v(t, levels)
-                cal.setdefault(key, []).append((tv[t][0] - mu, var))
+                y, censored = tv[t]
+                cal.setdefault(key, []).append((y - mu, var, censored))
 
     def predict(self, rec: dict[str, Any]) -> dict[str, dict[str, float]]:
         levels = self._levels(rec)

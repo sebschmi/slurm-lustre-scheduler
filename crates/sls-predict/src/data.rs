@@ -122,6 +122,10 @@ impl Interner {
         id
     }
 
+    pub(crate) fn index_of(&self, s: &str) -> Option<u32> {
+        self.index.get(s).copied()
+    }
+
     pub(crate) fn get(&self, id: u32) -> &str {
         &self.strings[id as usize]
     }
@@ -198,6 +202,8 @@ pub struct HistoryData {
     /// Per version id: the earliest `version_first_seen`.
     pub(crate) first_seen: HashMap<u32, f64>,
     seen: HashSet<u128>,
+    /// Usable runs per (version, factor group).
+    version_runs: HashMap<(u32, u32), usize>,
     overhead_sum: f64,
     overhead_n: u64,
 }
@@ -235,6 +241,7 @@ impl HistoryData {
             has_input: false,
             first_seen: HashMap::new(),
             seen: HashSet::new(),
+            version_runs: HashMap::new(),
             overhead_sum: 0.0,
             overhead_n: 0,
         }
@@ -251,6 +258,16 @@ impl HistoryData {
 
     pub fn is_empty(&self) -> bool {
         self.runs.is_empty()
+    }
+
+    /// The usable runs of a (version, factor group) so far (for
+    /// calibration rule 5 in P5).
+    pub fn version_runs(&self, version: &str, factor_group: Option<&str>) -> usize {
+        let id = |s: &str| self.strings.index_of(s);
+        id(version)
+            .zip(id(factor_group.unwrap_or("")))
+            .and_then(|k| self.version_runs.get(&k).copied())
+            .unwrap_or(0)
     }
 
     /// The mean measured overhead of the rule's records, if any.
@@ -312,6 +329,10 @@ impl HistoryData {
         let input = self.strings.intern(r.input_key.as_deref().unwrap_or(""));
         let version = self.strings.intern(&r.version_hash);
         let factor_group = self.strings.intern(r.factor_group.as_deref().unwrap_or(""));
+        *self
+            .version_runs
+            .entry((version, factor_group))
+            .or_default() += 1;
         let first = self.first_seen.entry(version).or_insert(f64::INFINITY);
         *first = first.min(r.version_first_seen);
         self.runs.push(Run {
