@@ -132,15 +132,17 @@ pub enum ManifestLine {
         /// Preparation time (deleting old outputs, creating dirs), not part
         /// of `wall_s`.
         overhead_s: f64,
-        /// Bytes written to `tasks/<task_id>.out`, a lower bound of its
-        /// size. Absent: the lazily created file does not exist. Present
-        /// whenever it was created, or may still be (0 when the count was
-        /// not final and nothing had been written yet).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stdout_bytes: Option<u64>,
-        /// Like `stdout_bytes`, for `tasks/<task_id>.err`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stderr_bytes: Option<u64>,
+        /// Where the task's stdout is in the worker's `output.out`:
+        /// `[offset, length]` pairs, ascending, adjacent ones merged
+        /// (Q8 (ii)).
+        stdout_extents: Vec<(u64, u64)>,
+        /// Likewise in `output.err`.
+        stderr_extents: Vec<(u64, u64)>,
+        /// The extents cover all of the task's output. `false` only if the
+        /// line had to be written before its output was flushed (a hard
+        /// deadline, a SIGTERM, a pipe held open by an escaped process);
+        /// the listed extents are exact either way.
+        output_complete: bool,
     },
     /// The task was never started.
     NotStarted {
@@ -160,10 +162,11 @@ pub enum ManifestLine {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         maxrss_bytes: Option<u64>,
         overhead_s: f64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stdout_bytes: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        stderr_bytes: Option<u64>,
+        stdout_extents: Vec<(u64, u64)>,
+        stderr_extents: Vec<(u64, u64)>,
+        /// Always `false` for a running task's measurements so far, unless
+        /// its output ended already.
+        output_complete: bool,
     },
     /// The worker is done (the last line of a complete manifest).
     WorkerDone { at: f64, reason: WorkerDoneReason },
@@ -205,6 +208,8 @@ impl Validate for ManifestLine {
                 wall_s,
                 cpu_s,
                 overhead_s,
+                stdout_extents,
+                stderr_extents,
                 ..
             } => {
                 check_seconds("at", *at)?;
@@ -212,6 +217,8 @@ impl Validate for ManifestLine {
                 check_seconds("wall_s", *wall_s)?;
                 check_seconds("cpu_s", *cpu_s)?;
                 check_seconds("overhead_s", *overhead_s)?;
+                check_extents("stdout_extents", stdout_extents)?;
+                check_extents("stderr_extents", stderr_extents)?;
                 if exit_code.is_some() && signal.is_some() {
                     return Err("at most one of exit_code and signal".into());
                 }
@@ -229,16 +236,44 @@ impl Validate for ManifestLine {
                 wall_s,
                 cpu_s,
                 overhead_s,
+                stdout_extents,
+                stderr_extents,
                 ..
             } => {
                 check_seconds("at", *at)?;
                 check_started_at(*started_at, *at)?;
                 check_seconds("wall_s", *wall_s)?;
                 check_seconds("cpu_s", *cpu_s)?;
-                check_seconds("overhead_s", *overhead_s)
+                check_seconds("overhead_s", *overhead_s)?;
+                check_extents("stdout_extents", stdout_extents)?;
+                check_extents("stderr_extents", stderr_extents)
             }
         }
     }
+}
+
+/// Extents: each `[offset, length]` with length ≥ 1, ascending and not
+/// overlapping, adjacent ones merged (so each starts after the previous one
+/// ends), and the end within u64.
+fn check_extents(name: &str, extents: &[(u64, u64)]) -> Result<(), String> {
+    let mut previous_end: Option<u64> = None;
+    for &(offset, length) in extents {
+        if length == 0 {
+            return Err(format!("{name}: extent at {offset} has length 0"));
+        }
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| format!("{name}: extent at {offset} overflows"))?;
+        if previous_end.is_some_and(|p| offset <= p) {
+            return Err(format!(
+                "{name}: extents must ascend without overlap or adjacency, got {offset} after \
+                 an extent ending at {}",
+                previous_end.unwrap_or(0)
+            ));
+        }
+        previous_end = Some(end);
+    }
+    Ok(())
 }
 
 /// `started_at` is derived by the worker as `at − wall_s`, with `wall_s`

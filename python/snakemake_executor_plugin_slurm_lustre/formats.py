@@ -269,6 +269,22 @@ def _opt_seconds(name: str, value: float | None) -> None:
         _seconds(name, value)
 
 
+def _extents(name: str, extents: Sequence[tuple[int, int]]) -> None:
+    previous_end: int | None = None
+    for offset, length in extents:
+        if length == 0:
+            raise ValueError(f"{name}: extent at {offset} has length 0")
+        end = offset + length
+        if end > U64_MAX:
+            raise ValueError(f"{name}: extent at {offset} overflows")
+        if previous_end is not None and offset <= previous_end:
+            raise ValueError(
+                f"{name}: extents must ascend without overlap or adjacency, got "
+                f"{offset} after an extent ending at {previous_end}"
+            )
+        previous_end = end
+
+
 def _whole_minutes(name: str, value: float) -> None:
     _positive_seconds(name, value)
     if not (value == int(value) and int(value) % 60 == 0):
@@ -359,6 +375,7 @@ class _Record:
 # batch.json
 
 TaskKind = Literal["shell", "fallback"]
+TaskOutputFiles = Literal["failed", "all"]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -383,6 +400,7 @@ class WorkerSpec(_Record):
     kill_delay_s: float | None = None
     term_lead_kill_delay_s: float | None = None
     sigterm_wait_s: float | None = None
+    task_output_files: TaskOutputFiles | None = None
 
     DEFAULT_KILL_DELAY_S: ClassVar[float] = 10.0
     DEFAULT_TERM_LEAD_KILL_DELAY_S: ClassVar[float] = 15.0
@@ -611,8 +629,9 @@ class ManifestFinished(_Record):
     peak_rss_bytes: U64
     maxrss_bytes: U64 | None = None
     overhead_s: float
-    stdout_bytes: U64 | None = None
-    stderr_bytes: U64 | None = None
+    stdout_extents: list[tuple[U64, U64]]
+    stderr_extents: list[tuple[U64, U64]]
+    output_complete: bool
 
     def validate(self) -> None:
         _seconds("at", self.at)
@@ -620,6 +639,8 @@ class ManifestFinished(_Record):
         _seconds("wall_s", self.wall_s)
         _seconds("cpu_s", self.cpu_s)
         _seconds("overhead_s", self.overhead_s)
+        _extents("stdout_extents", self.stdout_extents)
+        _extents("stderr_extents", self.stderr_extents)
         if self.exit_code is not None and self.signal is not None:
             raise ValueError("at most one of exit_code and signal")
         if self.outcome == "ok" and self.exit_code != 0:
@@ -652,8 +673,9 @@ class ManifestInterrupted(_Record):
     peak_rss_bytes: U64
     maxrss_bytes: U64 | None = None
     overhead_s: float
-    stdout_bytes: U64 | None = None
-    stderr_bytes: U64 | None = None
+    stdout_extents: list[tuple[U64, U64]]
+    stderr_extents: list[tuple[U64, U64]]
+    output_complete: bool
 
     def validate(self) -> None:
         _seconds("at", self.at)
@@ -661,6 +683,8 @@ class ManifestInterrupted(_Record):
         _seconds("wall_s", self.wall_s)
         _seconds("cpu_s", self.cpu_s)
         _seconds("overhead_s", self.overhead_s)
+        _extents("stdout_extents", self.stdout_extents)
+        _extents("stderr_extents", self.stderr_extents)
 
 
 @dataclass(frozen=True, kw_only=True)

@@ -1,8 +1,8 @@
 {"format":"sls-manifest","version":1,"worker":"sls-20261201T143005Z-0123456789abcdef-3","run_id":"20261201T143005Z-0123456789abcdef","seq":3,"slurm_job_id":"4711","host":"ukko-07","pid":81234,"started_at":1764599405.25,"plugin_version":"0.1.0"}
 {"event":"started","task_id":"7-2","at":1764599406.25,"pid":81240}
 {"event":"started","task_id":"12-1","at":1764599406.75,"pid":81241}
-{"event":"finished","task_id":"7-2","at":1764599455.25,"started_at":1764599406.25,"outcome":"ok","exit_code":0,"wall_s":48.75,"cpu_s":47.5,"peak_rss_bytes":123456789,"maxrss_bytes":123731968,"overhead_s":0.25,"stdout_bytes":1234}
-{"event":"finished","task_id":"12-1","at":1764599805.25,"started_at":1764599406.75,"outcome":"mem_limit","signal":9,"wall_s":398.0,"cpu_s":790.125,"peak_rss_bytes":4294971392,"overhead_s":0.5,"stdout_bytes":0,"stderr_bytes":77}
+{"event":"finished","task_id":"7-2","at":1764599455.25,"started_at":1764599406.25,"outcome":"ok","exit_code":0,"wall_s":48.75,"cpu_s":47.5,"peak_rss_bytes":123456789,"maxrss_bytes":123731968,"overhead_s":0.25,"stdout_extents":[[0,1234]],"stderr_extents":[],"output_complete":true}
+{"event":"finished","task_id":"12-1","at":1764599805.25,"started_at":1764599406.75,"outcome":"mem_limit","signal":9,"wall_s":398.0,"cpu_s":790.125,"peak_rss_bytes":4294971392,"overhead_s":0.5,"stdout_extents":[[1234,4096],[9000,17]],"stderr_extents":[[0,77]],"output_complete":false}
 {"event":"not_started","task_id":"13-1","at":1764601805.25,"reason":"walltime"}
-{"event":"finished","task_id":"14-1","at":1764599806.25,"started_at":1764599806.25,"outcome":"error","exit_code":1,"wall_s":0.0,"cpu_s":0.0,"peak_rss_bytes":0,"overhead_s":0.125}
+{"event":"finished","task_id":"14-1","at":1764599806.25,"started_at":1764599806.25,"outcome":"error","exit_code":1,"wall_s":0.0,"cpu_s":0.0,"peak_rss_bytes":0,"overhead_s":0.125,"stdout_extents":[],"stderr_extents":[],"output_complete":true}
 {"event":"worker_done","at":1764601806.25,"reason":"completed"}

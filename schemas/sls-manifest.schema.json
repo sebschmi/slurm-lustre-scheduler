@@ -157,6 +157,10 @@
         "outcome": {
           "$ref": "#/$defs/Outcome"
         },
+        "output_complete": {
+          "description": "The extents cover all of the task's output. `false` only if the\nline had to be written before its output was flushed (a hard\ndeadline, a SIGTERM, a pipe held open by an escaped process);\nthe listed extents are exact either way.",
+          "type": "boolean"
+        },
         "overhead_s": {
           "description": "Preparation time (deleting old outputs, creating dirs), not part\nof `wall_s`.",
           "format": "double",
@@ -183,25 +187,51 @@
           "format": "double",
           "type": "number"
         },
-        "stderr_bytes": {
-          "description": "Like `stdout_bytes`, for `tasks/<task_id>.err`.",
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "stderr_extents": {
+          "description": "Likewise in `output.err`.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
         },
-        "stdout_bytes": {
-          "description": "Bytes written to `tasks/<task_id>.out`, a lower bound of its\nsize. Absent: the lazily created file does not exist. Present\nwhenever it was created, or may still be (0 when the count was\nnot final and nothing had been written yet).",
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "stdout_extents": {
+          "description": "Where the task's stdout is in the worker's `output.out`:\n`[offset, length]` pairs, ascending, adjacent ones merged\n(Q8 (ii)).",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
         },
         "task_id": {
           "$ref": "#/$defs/TaskId"
@@ -220,7 +250,10 @@
         "wall_s",
         "cpu_s",
         "peak_rss_bytes",
-        "overhead_s"
+        "overhead_s",
+        "stdout_extents",
+        "stderr_extents",
+        "output_complete"
       ],
       "type": "object"
     },
@@ -276,6 +309,10 @@
             "null"
           ]
         },
+        "output_complete": {
+          "description": "Always `false` for a running task's measurements so far, unless\nits output ended already.",
+          "type": "boolean"
+        },
         "overhead_s": {
           "format": "double",
           "type": "number"
@@ -290,23 +327,49 @@
           "format": "double",
           "type": "number"
         },
-        "stderr_bytes": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "stderr_extents": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
         },
-        "stdout_bytes": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "stdout_extents": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
         },
         "task_id": {
           "$ref": "#/$defs/TaskId"
@@ -324,7 +387,10 @@
         "wall_s",
         "cpu_s",
         "peak_rss_bytes",
-        "overhead_s"
+        "overhead_s",
+        "stdout_extents",
+        "stderr_extents",
+        "output_complete"
       ],
       "type": "object"
     },
