@@ -24,7 +24,14 @@ pub const BATCH_FILE_NAME: &str = "batch.json";
 /// Name of the append-only result manifest, inside the worker directory.
 pub const MANIFEST_FILE_NAME: &str = "manifest.jsonl";
 
-/// The directory of the per-task stdout/stderr files (`<task_id>.out|.err`).
+/// The worker's stdout stream, shared by all its tasks (Q8 (ii)).
+pub const OUTPUT_OUT_NAME: &str = "output.out";
+
+/// The worker's stderr stream, shared by all its tasks.
+pub const OUTPUT_ERR_NAME: &str = "output.err";
+
+/// The directory of the per-task stdout/stderr files (`<task_id>.out|.err`),
+/// copied from the streams for failed tasks (or all, `task_output_files`).
 pub const TASKS_DIR_NAME: &str = "tasks";
 
 /// The worker's temporary directory (one per task inside it with

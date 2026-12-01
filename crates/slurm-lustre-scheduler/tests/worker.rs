@@ -21,6 +21,7 @@ const MIB: u64 = 1024 * 1024;
 const RUN_ID: &str = "20261201T143005Z-0123456789abcdef";
 
 type Manifest = JsonlWithHeader<ManifestHeader, ManifestLine>;
+type Extents = Vec<(u64, u64)>;
 
 fn now_unix() -> f64 {
     SystemTime::now()
@@ -191,8 +192,47 @@ impl Setup {
             .join(format!("{task_id}.{extension}"))
     }
 
+    /// A task's output, reassembled from the extents of its last manifest
+    /// line in the worker's stream `output.<extension>` ("" without a line).
     fn read_task_file(&self, task_id: &str, extension: &str) -> String {
-        fs::read_to_string(self.task_file(task_id, extension)).unwrap_or_default()
+        let Some(manifest) = read_manifest(&self.dir) else {
+            return String::new();
+        };
+        let extents = manifest
+            .lines
+            .iter()
+            .rev()
+            .find_map(|l| match l {
+                ManifestLine::Finished {
+                    task_id: t,
+                    stdout_extents,
+                    stderr_extents,
+                    ..
+                }
+                | ManifestLine::Interrupted {
+                    task_id: t,
+                    stdout_extents,
+                    stderr_extents,
+                    ..
+                } if t.as_str() == task_id => Some(if extension == "out" {
+                    stdout_extents.clone()
+                } else {
+                    stderr_extents.clone()
+                }),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let stream = fs::read(self.dir.join(format!("output.{extension}"))).unwrap();
+        let mut text = Vec::new();
+        for (offset, length) in extents {
+            text.extend_from_slice(&stream[offset as usize..(offset + length) as usize]);
+        }
+        String::from_utf8(text).unwrap()
+    }
+
+    /// A per-task file (`None` if it does not exist).
+    fn per_task_file(&self, task_id: &str, extension: &str) -> Option<String> {
+        fs::read_to_string(self.task_file(task_id, extension)).ok()
     }
 
     fn log(&self) -> String {
@@ -350,23 +390,32 @@ impl Done {
         }
     }
 
-    /// `(started_at, at, stdout_bytes, stderr_bytes)` of the last line.
-    fn times_and_bytes(&self, task_id: &str) -> (f64, f64, Option<u64>, Option<u64>) {
+    /// `(started_at, at, stdout_extents, stderr_extents, output_complete)`
+    /// of the last line.
+    fn times_and_extents(&self, task_id: &str) -> (f64, f64, Extents, Extents, bool) {
         match self.last(task_id) {
             ManifestLine::Finished {
                 started_at,
                 at,
-                stdout_bytes,
-                stderr_bytes,
+                stdout_extents,
+                stderr_extents,
+                output_complete,
                 ..
             }
             | ManifestLine::Interrupted {
                 started_at,
                 at,
-                stdout_bytes,
-                stderr_bytes,
+                stdout_extents,
+                stderr_extents,
+                output_complete,
                 ..
-            } => (*started_at, *at, *stdout_bytes, *stderr_bytes),
+            } => (
+                *started_at,
+                *at,
+                stdout_extents.clone(),
+                stderr_extents.clone(),
+                *output_complete,
+            ),
             other => panic!("{task_id}: not finished: {other:?}"),
         }
     }
@@ -454,10 +503,13 @@ fn worker_runs_batch() {
     assert_eq!(s.read_task_file("1-1", "err"), "oops\n");
     let header = done.manifest.header.as_ref().unwrap();
     assert_eq!(header.plugin_version, env!("CARGO_PKG_VERSION"));
-    let (started_at, at, out, err) = done.times_and_bytes("1-1");
+    let (started_at, at, out, err, complete) = done.times_and_extents("1-1");
     assert!(header.started_at <= started_at && started_at <= at);
-    assert_eq!((out, err), (Some(6), Some(5)));
-    assert_eq!(done.times_and_bytes("2-1").2, None);
+    assert_eq!((out, err, complete), (vec![(0, 6)], vec![(0, 5)], true));
+    let (_, _, out, err, _) = done.times_and_extents("2-1");
+    assert!(out.is_empty() && err.is_empty());
+    // Successful tasks get no per-task files.
+    assert!(!s.dir.join("tasks").exists());
 }
 
 #[test]
@@ -472,41 +524,118 @@ fn worker_dir_layout() {
         .collect();
     assert_eq!(
         names,
-        ["batch.json", "manifest.jsonl", "tasks", "tmp"]
-            .map(String::from)
-            .into()
+        [
+            "batch.json",
+            "manifest.jsonl",
+            "output.err",
+            "output.out",
+            "tmp"
+        ]
+        .map(String::from)
+        .into()
     );
-    let tasks: Vec<_> = fs::read_dir(s.dir.join("tasks")).unwrap().collect();
-    assert_eq!(tasks.len(), 1, "only 1-1.out");
+    assert_eq!(
+        fs::read_to_string(s.dir.join("output.out")).unwrap(),
+        "out\n"
+    );
 }
 
 #[test]
-fn task_files_created_lazily() {
+fn per_task_files_only_for_failed_tasks() {
+    // Q8 (ii): a failed task gets tasks/<id>.out and .err with exactly its
+    // bytes, both created even if empty; a successful one gets none.
     let mut s = Setup::new();
-    s.task(1, "true");
-    s.task(2, "echo e >&2");
-    s.task(3, "echo o");
+    s.worker().insert("admission_cores".into(), json!(1));
+    s.task(1, "echo fine");
+    s.task(2, "echo e >&2; exit 1");
+    s.task(3, "printf 'o1\\no2\\n'; exit 2");
     let done = s.run();
     done.assert_success();
-    assert!(!s.task_file("1-1", "out").exists());
-    assert!(!s.task_file("1-1", "err").exists());
-    assert!(!s.task_file("2-1", "out").exists());
-    assert_eq!(s.read_task_file("2-1", "err"), "e\n");
-    assert_eq!(s.read_task_file("3-1", "out"), "o\n");
-    assert!(!s.task_file("3-1", "err").exists());
-    // The manifest says which files exist, so the plugin need not stat.
-    let bytes = |id| {
-        let (_, _, out, err) = done.times_and_bytes(id);
-        (out, err)
-    };
-    assert_eq!(bytes("1-1"), (None, None));
-    assert_eq!(bytes("2-1"), (None, Some(2)));
-    assert_eq!(bytes("3-1"), (Some(2), None));
-    // No task writes anything: no tasks/ directory at all.
+    assert_eq!(done.outcome("1-1"), Outcome::Ok);
+    assert_eq!(s.per_task_file("1-1", "out"), None);
+    assert_eq!(s.per_task_file("1-1", "err"), None);
+    assert_eq!(s.per_task_file("2-1", "out").as_deref(), Some(""));
+    assert_eq!(s.per_task_file("2-1", "err").as_deref(), Some("e\n"));
+    assert_eq!(s.per_task_file("3-1", "out").as_deref(), Some("o1\no2\n"));
+    assert_eq!(s.per_task_file("3-1", "err").as_deref(), Some(""));
+    assert_eq!(s.read_task_file("3-1", "out"), "o1\no2\n");
+}
+
+#[test]
+fn task_output_files_all() {
+    let mut s = Setup::new();
+    s.worker().insert("task_output_files".into(), json!("all"));
+    s.task(1, "echo fine");
+    s.task(2, "true");
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(s.per_task_file("1-1", "out").as_deref(), Some("fine\n"));
+    assert_eq!(s.per_task_file("1-1", "err").as_deref(), Some(""));
+    assert_eq!(s.per_task_file("2-1", "out").as_deref(), Some(""));
+    assert_eq!(s.per_task_file("2-1", "err").as_deref(), Some(""));
+}
+
+#[test]
+fn empty_streams_are_kept() {
+    // No task writes anything: both streams exist, empty; nothing is
+    // deleted for being empty.
     let mut s = Setup::new();
     s.task(1, "true");
     s.run().assert_success();
+    for name in ["output.out", "output.err"] {
+        assert_eq!(fs::metadata(s.dir.join(name)).unwrap().len(), 0, "{name}");
+    }
     assert!(!s.dir.join("tasks").exists());
+}
+
+#[test]
+fn interleaved_output_reassembles_per_task() {
+    // Q8 (ii): 4 tasks write to the shared streams at once; each task's
+    // extents give exactly its own output, and the extents of all tasks
+    // tile each stream.
+    let mut s = Setup::new();
+    for n in 1..=4 {
+        s.task(
+            n,
+            "for i in $(seq 300); do echo \"$SLS_TASK_ID out $i\"; echo \"$SLS_TASK_ID err $i\" >&2; \
+             if [ $((i % 50)) = 0 ]; then sleep 0.01; fi; done",
+        );
+    }
+    let done = s.run();
+    done.assert_success();
+    let mut interleaved = false;
+    for extension in ["out", "err"] {
+        let mut all: Vec<(u64, u64)> = Vec::new();
+        for n in 1..=4 {
+            let id = format!("{n}-1");
+            let expected: String = (1..=300)
+                .map(|i| format!("{id} {extension} {i}\n"))
+                .collect();
+            assert_eq!(
+                s.read_task_file(&id, extension),
+                expected,
+                "{id} {extension}"
+            );
+            let (_, _, out, err, complete) = done.times_and_extents(&id);
+            assert!(complete);
+            let extents = if extension == "out" { out } else { err };
+            interleaved |= extents.len() > 1;
+            all.extend(extents);
+        }
+        all.sort_unstable();
+        let mut end = 0;
+        for (offset, length) in all {
+            assert_eq!(offset, end, "the extents tile output.{extension}");
+            end = offset + length;
+        }
+        assert_eq!(
+            end,
+            fs::metadata(s.dir.join(format!("output.{extension}")))
+                .unwrap()
+                .len()
+        );
+    }
+    assert!(interleaved, "the tasks' output did not interleave");
 }
 
 #[test]
@@ -1046,10 +1175,10 @@ fn high_output_task_with_slow_writes() {
         s.read_task_file("1-1", "err")
     );
     assert_eq!(
-        fs::metadata(s.task_file("1-1", "out")).unwrap().len(),
+        fs::metadata(s.dir.join("output.out")).unwrap().len(),
         100_000_000
     );
-    assert_eq!(done.times_and_bytes("1-1").2, Some(100_000_000));
+    assert_eq!(done.times_and_extents("1-1").2, [(0, 100_000_000)]);
     assert_eq!(s.read_task_file("1-1", "err"), "done\n");
     let (_, _, wall, _, _, _) = done.finished("1-1");
     assert!(wall >= 1.0, "the task was not slowed down: {wall} s");
@@ -1077,7 +1206,7 @@ fn slow_writer_does_not_spin_the_worker() {
     s.task(1, "head -c 3145728 /dev/zero");
     let done = s.run();
     done.assert_success();
-    assert_eq!(done.times_and_bytes("1-1").2, Some(3 * MIB));
+    assert_eq!(done.times_and_extents("1-1").2, [(0, 3 * MIB)]);
     let log = s.log();
     let cpu: f64 = log
         .lines()
@@ -1129,7 +1258,15 @@ fn sigterm_with_slow_writer_stays_in_budget() {
             ..
         }
     )));
-    assert!(done.times_and_bytes("1-1").2.is_some());
+    // Written before the writer caught up: not complete, the extents
+    // listed are exact.
+    let (_, _, out, _, complete) = done.times_and_extents("1-1");
+    assert!(!complete);
+    assert!(out.iter().map(|e| e.1).sum::<u64>() < 3 * MIB);
+    // A failed task: its per-task files hold the listed extents.
+    let listed: u64 = out.iter().map(|e| e.1).sum();
+    let copied = fs::metadata(s.task_file("1-1", "out")).unwrap().len();
+    assert_eq!(copied, listed);
 }
 
 #[test]
@@ -1230,9 +1367,11 @@ fn missing_executable_is_an_error() {
     done.assert_success();
     assert_eq!(done.outcome("1-1"), Outcome::Error);
     assert_eq!(done.finished("1-1").0, None);
-    let err = s.read_task_file("1-1", "err");
+    let err = s.per_task_file("1-1", "err").unwrap();
     assert!(err.contains("cannot start /nonexistent/sh"), "{err}");
-    assert_eq!(done.times_and_bytes("1-1").3, Some(err.len() as u64));
+    assert_eq!(s.per_task_file("1-1", "out").as_deref(), Some(""));
+    let (_, _, out, err, complete) = done.times_and_extents("1-1");
+    assert!(out.is_empty() && err.is_empty() && complete);
 }
 
 #[test]
@@ -1511,6 +1650,14 @@ fn sigterm_records_interrupted_and_exits() {
     );
     assert_eq!(done.not_started("3-1"), NotStartedReason::Stopping);
     assert_eq!(done.worker_done(), WorkerDoneReason::Sigterm);
+    // Interrupted tasks count as failed: their per-task files exist.
+    for id in ["1-1", "2-1"] {
+        assert!(
+            s.task_file(id, "out").exists() && s.task_file(id, "err").exists(),
+            "{id}"
+        );
+    }
+    assert!(!s.task_file("3-1", "out").exists());
     for pid in pids {
         assert!(!alive(pid));
     }

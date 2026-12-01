@@ -29,13 +29,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sls_admission::{admit, time_budget, Capacity, Free, Need, Verdict};
-use sls_schema::batch::{Batch, Task};
+use sls_schema::batch::{Batch, Task, TaskOutputFiles};
 use sls_schema::manifest::{
     ManifestHeader, ManifestLine, NotStartedReason, Outcome, WorkerDoneReason,
 };
 use sls_schema::{SlurmJobId, V1};
 
-use crate::io::{IoHub, Token};
+use crate::io::{Extent, IoHub, Stream, TaskFiles, Token};
 use crate::manifest::Manifest;
 use crate::outcome::{classify, job_end_time, EndFacts};
 use crate::procfs;
@@ -128,9 +128,11 @@ struct Recent {
 }
 
 /// A `finished` line waiting until the task's output is written, so that
-/// `stdout_bytes`/`stderr_bytes` are final.
+/// its extents are complete; or (`line: None`) an interrupted task whose
+/// per-task files wait for its output.
 struct Pending {
-    line: ManifestLine,
+    idx: usize,
+    line: Option<ManifestLine>,
     out: Option<Token>,
     err: Option<Token>,
     ended: Instant,
@@ -282,8 +284,14 @@ impl Worker {
             .and_then(|v| v.parse::<f64>().ok())
             .map(|ms| dur(ms / 1000.0));
         let buffer = usize::try_from(spec.io_buffer_bytes).unwrap_or(usize::MAX);
-        let io = IoHub::start(buffer, write_delay, wake.clone())
-            .map_err(|e| format!("I/O threads: {e}"))?;
+        let io = IoHub::start(
+            buffer,
+            write_delay,
+            wake.clone(),
+            &dir.join(crate::OUTPUT_OUT_NAME),
+            &dir.join(crate::OUTPUT_ERR_NAME),
+        )
+        .map_err(|e| format!("I/O threads: {e}"))?;
         let mut order: Vec<usize> = (0..batch.tasks.len()).collect();
         order.sort_by_key(|&i| batch.tasks[i].order);
         let tags = batch
@@ -759,10 +767,14 @@ impl Worker {
             remove_in_background(tmpdir);
         }
         if run.interrupted {
-            run.out
-                .into_iter()
-                .chain(run.err)
-                .for_each(|t| self.io.forget(t));
+            // Its line is written; its per-task files wait for its output.
+            self.pending.push(Pending {
+                idx,
+                line: None,
+                out: run.out,
+                err: run.err,
+                ended: Instant::now(),
+            });
             return;
         }
         let oom_after = self.oom_kill_count();
@@ -791,8 +803,10 @@ impl Worker {
             peak_rss_bytes: run.peak_sampled,
             maxrss_bytes: Some(reaped.maxrss_bytes.max(run.maxrss_reaped)).filter(|&m| m > 0),
             overhead_s: run.overhead_s,
-            stdout_bytes: None,
-            stderr_bytes: None,
+            // Set when the line is written (`flush_pending`).
+            stdout_extents: Vec::new(),
+            stderr_extents: Vec::new(),
+            output_complete: false,
         };
         if outcome != Outcome::Ok {
             log(&format!(
@@ -802,19 +816,44 @@ impl Worker {
             ));
         }
         self.pending.push(Pending {
-            line,
+            idx,
+            line: Some(line),
             out: run.out,
             err: run.err,
             ended: Instant::now(),
         });
     }
 
-    /// The byte count of a stream for a manifest line (K10): absent if the
-    /// file does not exist and never will; else the bytes written so far
-    /// (a lower bound if the stream is not done).
-    fn bytes(&self, token: Option<Token>) -> Option<u64> {
-        let status = self.io.status(token?);
-        (status.created || !status.done).then_some(status.written)
+    /// A pipe's extents in its stream so far, and whether they are complete.
+    fn extents(&self, token: Option<Token>) -> (Vec<Extent>, bool) {
+        match token {
+            Some(token) => {
+                let status = self.io.status(token);
+                (status.extents, status.done)
+            }
+            None => (Vec::new(), true),
+        }
+    }
+
+    /// Asks the writer for the per-task files of a task (Q8 (ii)).
+    fn copy_task_files(
+        &self,
+        idx: usize,
+        out: Vec<Extent>,
+        err: Vec<Extent>,
+        text: Option<String>,
+    ) {
+        self.io.copy(TaskFiles {
+            out_path: self.task_file(idx, "out"),
+            err_path: self.task_file(idx, "err"),
+            out_extents: out,
+            err_extents: err,
+            err_text: text,
+        });
+    }
+
+    fn all_task_files(&self) -> bool {
+        self.batch.worker.task_output_files() == TaskOutputFiles::All
     }
 
     /// Writes the pending `finished` lines whose output is complete, or
@@ -834,16 +873,30 @@ impl Worker {
                 keep.push(pending);
                 continue;
             }
-            let (out, err) = (self.bytes(pending.out), self.bytes(pending.err));
-            if let ManifestLine::Finished {
+            let (out, out_done) = self.extents(pending.out);
+            let (err, err_done) = self.extents(pending.err);
+            let failed = !matches!(
+                pending.line,
+                Some(ManifestLine::Finished {
+                    outcome: Outcome::Ok,
+                    ..
+                })
+            );
+            if failed || self.all_task_files() {
+                self.copy_task_files(pending.idx, out.clone(), err.clone(), None);
+            }
+            if let Some(ManifestLine::Finished {
                 task_id,
-                stdout_bytes,
-                stderr_bytes,
+                stdout_extents,
+                stderr_extents,
+                output_complete,
                 outcome,
                 ..
-            } = &mut pending.line
+            }) = &mut pending.line
             {
-                (*stdout_bytes, *stderr_bytes) = (out, err);
+                *stdout_extents = out;
+                *stderr_extents = err;
+                *output_complete = out_done && err_done;
                 if !done {
                     log(&format!(
                         "task {task_id}: its output was not complete {:?} after it ended",
@@ -858,11 +911,13 @@ impl Worker {
                 ) {
                     self.recent.push(Recent {
                         at: pending.ended,
-                        line: pending.line.clone(),
+                        line: pending.line.clone().expect("a line"),
                     });
                 }
             }
-            self.manifest.write(&pending.line);
+            if let Some(line) = &pending.line {
+                self.manifest.write(line);
+            }
             [pending.out, pending.err]
                 .into_iter()
                 .flatten()
@@ -942,13 +997,16 @@ impl Worker {
     }
 
     /// A task that ended before it ran (`error`, or `interrupted` for a
-    /// problem of the worker, K3): the message goes to its `.err` file and
-    /// the manifest.
+    /// problem of the worker, K3): the message goes to its `.err` file
+    /// (written by the writer thread) and the manifest.
     fn end_before_start(&mut self, idx: usize, outcome: Outcome, message: &str, overhead_s: f64) {
         log(&format!("task {}: {message}", self.task(idx).task_id));
-        let path = self.task_file(idx, "err");
-        let _ = fs::create_dir_all(path.parent().expect("tasks dir"));
-        let written = fs::write(&path, format!("slurm-lustre-scheduler: {message}\n"));
+        self.copy_task_files(
+            idx,
+            Vec::new(),
+            Vec::new(),
+            Some(format!("slurm-lustre-scheduler: {message}\n")),
+        );
         self.states[idx] = State::Done;
         let at = now_unix();
         self.manifest.write(&ManifestLine::Finished {
@@ -963,11 +1021,9 @@ impl Worker {
             peak_rss_bytes: 0,
             maxrss_bytes: None,
             overhead_s,
-            stdout_bytes: None,
-            stderr_bytes: written
-                .ok()
-                .and_then(|()| fs::metadata(&path).ok())
-                .map(|m| m.len()),
+            stdout_extents: Vec::new(),
+            stderr_extents: Vec::new(),
+            output_complete: true,
         });
     }
 
@@ -1045,12 +1101,14 @@ impl Worker {
             }
         };
         let mut tokens = [None, None];
-        for (slot, (fd, extension)) in [(spawned.stdout, "out"), (spawned.stderr, "err")]
-            .into_iter()
-            .enumerate()
+        for (slot, (fd, stream, extension)) in [
+            (spawned.stdout, Stream::Out, "out"),
+            (spawned.stderr, Stream::Err, "err"),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let path = self.task_file(idx, extension);
-            match self.io.add(fd, path) {
+            match self.io.add(fd, stream) {
                 Ok(token) => tokens[slot] = Some(token),
                 Err(e) => log(&format!(
                     "task {}: cannot watch its {extension}: {e}",
@@ -1110,7 +1168,8 @@ impl Worker {
             let Some((out, err)) = self.run_mut(idx).map(|run| (run.out, run.err)) else {
                 continue;
             };
-            let (stdout_bytes, stderr_bytes) = (self.bytes(out), self.bytes(err));
+            let (stdout_extents, out_done) = self.extents(out);
+            let (stderr_extents, err_done) = self.extents(err);
             let run = self.run_mut(idx).expect("running");
             if run.interrupted || run.term_sent.is_some() || run.mem_killed {
                 continue;
@@ -1127,8 +1186,9 @@ impl Worker {
                 peak_rss_bytes: run.peak_sampled,
                 maxrss_bytes: Some(run.maxrss_reaped).filter(|&m| m > 0),
                 overhead_s: run.overhead_s,
-                stdout_bytes,
-                stderr_bytes,
+                stdout_extents,
+                stderr_extents,
+                output_complete: out_done && err_done,
             });
         }
         for line in &lines {
@@ -1302,8 +1362,11 @@ impl Worker {
             } else {
                 None
             };
+            let (stdout_extents, out_done) = self.extents(out);
+            let (stderr_extents, err_done) = self.extents(err);
+            // A task cut short: its per-task files with the output so far.
+            self.copy_task_files(idx, stdout_extents.clone(), stderr_extents.clone(), None);
             if let Some(outcome) = outcome {
-                let (stdout_bytes, stderr_bytes) = (self.bytes(out), self.bytes(err));
                 let task_id = self.task(idx).task_id.clone();
                 let State::Running(run) = &self.states[idx] else {
                     continue;
@@ -1322,8 +1385,9 @@ impl Worker {
                     peak_rss_bytes: run.peak_sampled,
                     maxrss_bytes: Some(run.maxrss_reaped).filter(|&m| m > 0),
                     overhead_s: run.overhead_s,
-                    stdout_bytes,
-                    stderr_bytes,
+                    stdout_extents,
+                    stderr_extents,
+                    output_complete: out_done && err_done,
                 };
                 self.manifest.write(&line);
             }
