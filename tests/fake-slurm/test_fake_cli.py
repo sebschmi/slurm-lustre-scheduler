@@ -18,8 +18,8 @@ def test_fake_slurm_cli_surface(fake: FakeSlurm, workdir: Path) -> None:
     """The calls of plan §1.1/§1.3 work end to end on the fake (X1)."""
     script = write_script(
         workdir / "w.sh",
-        "echo hello from $SLURM_JOB_ID\n",
-        "#SBATCH --cpus-per-task=2\n#SBATCH --mem=100\n#SBATCH --time=1\n"
+        "echo hello from $SLURM_JOB_ID\nsleep 1\n",
+        "#SBATCH --cpus-per-task=2\n#SBATCH --mem=100\n#SBATCH --time=5\n"
         "#SBATCH --constraint=ukko&c\n#SBATCH --no-requeue\n"
         "#SBATCH --signal=B:USR1@30\n"
         f"#SBATCH --output={workdir}/slurm-%j.out\n"
@@ -39,7 +39,7 @@ def test_fake_slurm_cli_surface(fake: FakeSlurm, workdir: Path) -> None:
     assert (workdir / f"slurm-{job_id}.out").read_text() == f"hello from {job_id}\n"
     assert job.cpus_per_task == 2
     assert job.mem_mib == 100
-    assert job.time_limit_min == 1
+    assert job.time_limit_min == 5
     assert job.constraint == "ukko&c"
     assert job.requeue is False
     assert job.signal == (10, "USR1", 30, True)
@@ -406,3 +406,48 @@ def test_state_env_required(fake: FakeSlurm) -> None:
     )
     assert res.returncode == 2
     assert "FAKE_SLURM_STATE is not set" in res.stderr
+
+
+def test_sbatch_input_environment(fake: FakeSlurm, workdir: Path) -> None:
+    """SBATCH_* input variables override #SBATCH lines; the command line
+    overrides them; unsupported ones are rejected (#14 F12)."""
+    script = write_script(
+        workdir / "s.sh", ":\n", "#SBATCH --time=5\n#SBATCH -J dname\n#SBATCH -C a\n"
+    )
+    env = {
+        **os.environ,
+        "SBATCH_TIMELIMIT": "7",
+        "SBATCH_JOB_NAME": "ename",
+        "SBATCH_CONSTRAINT": "b",
+    }
+    res = fake.run("sbatch", "--parsable", str(script), cwd=workdir, env=env)
+    job = fake.job(int(res.stdout))
+    assert (job.time_limit_min, job.name, job.constraint) == (7, "ename", "b")
+    res = fake.run("sbatch", "--parsable", "-t", "9", str(script), cwd=workdir, env=env)
+    assert fake.job(int(res.stdout)).time_limit_min == 9
+    res = fake.run(
+        "sbatch", str(script), cwd=workdir, env={**os.environ, "SBATCH_GRES": "gpu:1"}
+    )
+    assert res.returncode == 1
+    assert "SBATCH_GRES" in res.stderr
+
+
+def test_memory_and_passed_on_environment(fake: FakeSlurm, workdir: Path) -> None:
+    """Without --mem: SLURM_MEM_PER_CPU = DefMemPerCPU (512); submitter
+    SLURM_* variables the job does not set are passed on."""
+    script = write_script(workdir / "e.sh", "env > env.txt\n")
+    res = fake.run(
+        "sbatch",
+        "--parsable",
+        str(script),
+        cwd=workdir,
+        env={**os.environ, "SLURM_FOO": "bar", "SLURM_JOB_ID": "1"},
+    )
+    job = fake.wait(int(res.stdout))
+    text = (workdir / "env.txt").read_text().splitlines()
+    assert "SLURM_MEM_PER_CPU=512" in text
+    assert "SLURM_FOO=bar" in text
+    assert f"SLURM_JOB_ID={job.id}" in text
+    res = fake.run("sbatch", "--parsable", "--mem-per-cpu=1G", str(script), cwd=workdir)
+    fake.wait(int(res.stdout))
+    assert "SLURM_MEM_PER_CPU=1024" in (workdir / "env.txt").read_text().splitlines()

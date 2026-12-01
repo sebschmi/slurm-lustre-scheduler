@@ -40,8 +40,8 @@ def fields(cfg: Config, t: float) -> dict[str, tuple[str, Callable[[Job], str]]]
         "i": ("JOBID", lambda j: str(j.id)),
         "A": ("JOBID", lambda j: str(j.id)),
         "j": ("NAME", lambda j: j.name),
-        "T": ("STATE", lambda j: j.state),
-        "t": ("ST", lambda j: STATE_CODES[j.state]),
+        "T": ("STATE", lambda j: j.shown_state),
+        "t": ("ST", lambda j: STATE_CODES[j.shown_state]),
         "r": ("REASON", _reason),
         "R": (
             "NODELIST(REASON)",
@@ -184,7 +184,7 @@ def main(argv: list[str]) -> int:
             continue
         if partitions and job.partition not in partitions:
             continue
-        if states is not None and job.state not in states:
+        if states is not None and job.shown_state not in states:
             continue
         selected.append(job)
     fmt = opts.format or DEFAULT_FORMAT

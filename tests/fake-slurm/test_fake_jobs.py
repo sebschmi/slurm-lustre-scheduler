@@ -3,10 +3,14 @@ injected terminal states, accounting lag."""
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import time
 from pathlib import Path
 
-from fake_slurm import FakeSlurm
+import pytest
+
+from fake_slurm import FakeSlurm, FakeSlurmError, procs
 from fake_slurm.testing import proc_state, wait_file, write_script
 
 SQ = ("squeue", "--me", "--noheader", "-o", "%i|%j|%T|%r")
@@ -142,18 +146,44 @@ def test_completing_kills_leftovers(fake: FakeSlurm, workdir: Path) -> None:
 
 
 def test_completing_time(fake: FakeSlurm, workdir: Path) -> None:
+    """While the job is COMPLETING, sacct already shows its final state and
+    End (as on turso, #14 F1); only the .batch step is still running."""
     fake.configure(completing_time=60)
     job_id = fake.sbatch(write_script(workdir / "a.sh", ":\n"), "-J", "c", cwd=workdir)
     job = fake.wait(job_id, {"COMPLETING"})
     assert fake.run("squeue", "-h", "-o", "%t").stdout == "CG\n"
-    # sacct (slurmdbd) still sees the job running until it has completed.
-    res = fake.run("sacct", "-j", str(job_id), "-X", "-n", "-P", "-o", "State")
-    assert res.stdout == "RUNNING\n"
+    res = fake.run("sacct", "-j", str(job_id), "-n", "-P", "-o", "JobID,State,End")
+    rows = [line.split("|") for line in res.stdout.splitlines()]
+    assert rows[0][:2] == [str(job_id), "COMPLETED"]
+    assert rows[0][2] != "Unknown"
+    assert rows[1] == [f"{job_id}.batch", "RUNNING", "Unknown"]
     job = fake.wait(job_id)
     assert job.state == "COMPLETED"
     t_cg = next(t for t, s in job.history if s == "COMPLETING")
     assert job.end_time is not None
     assert job.end_time - t_cg >= fake.real(60)
+    assert job.acct_end == t_cg
+    res = fake.run("sacct", "-j", str(job_id), "-n", "-P", "-o", "JobID,State")
+    assert res.stdout.splitlines()[:2] == [
+        f"{job_id}|COMPLETED",
+        f"{job_id}.batch|COMPLETED",
+    ]
+
+
+def test_default_completing_time_is_random_per_job(
+    fake: FakeSlurm, workdir: Path
+) -> None:
+    """Default: COMPLETING lasts a seeded random 1-5 Slurm seconds."""
+    script = write_script(workdir / "a.sh", ":\n")
+    durations = []
+    for _ in range(3):
+        job = fake.wait(fake.sbatch(script, cwd=workdir))
+        t_cg = next(t for t, s in job.history if s == "COMPLETING")
+        assert job.end_time is not None
+        durations.append(job.end_time - t_cg)
+    for d in durations:
+        assert fake.real(1) <= d <= fake.real(5) + 0.3
+    assert len({round(d, 3) for d in durations}) > 1
 
 
 def test_sacct_injected_states(fake: FakeSlurm, workdir: Path) -> None:
@@ -239,3 +269,91 @@ def test_late_jobs_have_increasing_ids(fake: FakeSlurm, workdir: Path) -> None:
     b = fake.sbatch(script, cwd=workdir)
     assert b == a + 1
     assert a == fake.config.first_job_id
+
+
+def test_configuring_then_whole_second_start(fake: FakeSlurm, workdir: Path) -> None:
+    """PrologFlags=Alloc: the job is CONFIGURING (CF) for configuring_time,
+    and the script starts on a whole second = SLURM_JOB_START_TIME."""
+    fake.configure(configuring_time=90)  # 1.5 s
+    out = workdir / "start"
+    script = write_script(
+        workdir / "a.sh", f"echo $SLURM_JOB_START_TIME $(date +%s.%N) > {out}\n"
+    )
+    job_id = fake.sbatch(script, "-J", "cf", cwd=workdir)
+    fake.wait(job_id, {"CONFIGURING"})
+    assert fake.run(*SQ).stdout == f"{job_id}|cf|CONFIGURING|None\n"
+    assert fake.run("squeue", "-h", "-t", "CF", "-o", "%t").stdout == "CF\n"
+    res = fake.run("sacct", "-j", str(job_id), "-X", "-n", "-P", "-o", "State")
+    assert res.stdout == "RUNNING\n"
+    job = fake.wait(job_id)
+    start_env, launched = wait_file(out)[0].split()
+    assert job.start_time is not None
+    assert float(start_env) == job.start_env
+    assert 0 <= float(launched) - float(start_env) < 0.3
+    t_cf = next(t for t, s in job.history if s == "CONFIGURING")
+    assert job.start_time - t_cf >= fake.real(90)
+
+
+def test_cancel_while_configuring(fake: FakeSlurm, workdir: Path) -> None:
+    fake.configure(configuring_time=600)
+    job_id = fake.sbatch(write_script(workdir / "a.sh", "touch ran\n"), cwd=workdir)
+    fake.wait(job_id, {"CONFIGURING"})
+    assert fake.run("scancel", str(job_id)).returncode == 0
+    job = fake.wait(job_id)
+    assert job.state == "CANCELLED"
+    assert not (workdir / "ran").exists()
+
+
+def test_show_state_rule(fake: FakeSlurm, workdir: Path) -> None:
+    """A rule shows an arbitrary listed state (here STAGE_OUT) for a while;
+    plain squeue lists it (not ended) and -t accepts every state name."""
+    fake.add_rule(
+        name="so", show_state="STAGE_OUT", show_state_after=0, show_state_for=60
+    )
+    job_id = fake.sbatch(
+        write_script(workdir / "a.sh", "sleep 30\n"), "-J", "so", cwd=workdir
+    )
+    fake.wait(job_id, lambda j: j.display_state == "STAGE_OUT")
+    assert fake.run(*SQ).stdout == f"{job_id}|so|STAGE_OUT|None\n"
+    assert fake.run("squeue", "-h", "-t", "SO", "-o", "%t").stdout == "SO\n"
+    assert fake.run("squeue", "-h", "-t", "running", "-o", "%t").stdout == ""
+    fake.wait(job_id, lambda j: j.state == "RUNNING" and j.display_state is None)
+    assert fake.run(*SQ).stdout == f"{job_id}|so|RUNNING|None\n"
+    for name in (
+        "CONFIGURING", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED", "RESIZING",
+        "REVOKED", "SIGNALING", "SPECIAL_EXIT", "STAGE_OUT", "STOPPED",
+        "RESV_DEL_HOLD", "BOOT_FAIL", "DEADLINE", "OOM", "rq", "st", "si",
+    ):  # fmt: skip
+        assert fake.run("squeue", "-t", name).returncode == 0, name
+    with pytest.raises(FakeSlurmError):
+        fake.add_rule(name="x", show_state="COMPLETED")
+
+
+def test_owner_death_stops_runners(tmp_path: Path, workdir: Path) -> None:
+    """When the process that created the instance dies without shutdown,
+    the runners kill their jobs and exit (#14 F9)."""
+    code = (
+        "import os, sys, time\n"
+        f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+        "from pathlib import Path\n"
+        "from fake_slurm import FakeSlurm\n"
+        "from fake_slurm.testing import write_script\n"
+        f"fs = FakeSlurm(Path({str(tmp_path / 'owned')!r}), time_factor=60)\n"
+        "fs.add_rule(name='held', pending_forever=True)\n"
+        f"w = Path({str(workdir)!r})\n"
+        "s = write_script(w / 's.sh', 'sleep 300\\n')\n"
+        "fs.sbatch(s, '-J', 'held', cwd=w)\n"
+        "j = fs.sbatch(s, cwd=w)\n"
+        "fs.wait(j, {'RUNNING'})\n"
+        "print(fs.instance, flush=True)\n"
+        "os.kill(os.getpid(), 9)\n"
+    )
+    res = subprocess.run(  # noqa: PLW1510
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=30
+    )
+    instance = res.stdout.strip()
+    assert len(instance) == 16, res.stderr
+    deadline = time.monotonic() + 10
+    while procs.find(env_name="FAKE_SLURM_INSTANCE", env_value=instance):
+        assert time.monotonic() < deadline, "runners outlived their owner"
+        time.sleep(0.05)

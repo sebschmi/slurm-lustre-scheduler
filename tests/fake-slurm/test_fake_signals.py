@@ -85,9 +85,17 @@ def test_usr1_jitter(fake: FakeSlurm, workdir: Path) -> None:
 
 
 def test_usr1_fixed_jitter_and_steps(fake: FakeSlurm, workdir: Path) -> None:
-    """A rule can fix the jitter; without B: the signal goes to the other
-    processes of the job (the steps), not to the batch shell."""
+    """A rule can fix the jitter; without B: the signal goes to the job
+    steps only, and the fake has none, so no process gets it."""
     fake.add_rule(name="*", usr1_jitter=0)
+    nolog = workdir / "nousr1.log"
+    quiet = write_script(
+        workdir / "q.sh",
+        f"trap 'echo got >> {nolog}' USR1\n"
+        f"bash -c 'trap \"echo got >> {nolog}\" USR1; sleep 3' &\nsleep 1.5\n",
+        "#SBATCH --time=1\n#SBATCH --signal=USR1@30\n",
+    )
+    quiet_id = fake.sbatch(quiet, cwd=workdir)
     log = workdir / "usr1.log"
     child = workdir / "child.sh"
     child.write_text(
@@ -97,18 +105,22 @@ def test_usr1_fixed_jitter_and_steps(fake: FakeSlurm, workdir: Path) -> None:
     child.chmod(0o755)
     script = write_script(
         workdir / "u.sh",
-        f"trap 'echo batch $(date +%s.%N) >> {log}' USR1\n{child} &\nwait\n",
-        "#SBATCH --time=2\n#SBATCH --signal=USR1@30\n",
+        f"trap 'echo batch $(date +%s.%N) >> {log}; exit 0' USR1\n{child} &\n"
+        "while :; do sleep 0.02; done\n",
+        "#SBATCH --time=2\n#SBATCH --signal=B:USR1@30\n",
     )
     job_id = fake.sbatch(script, cwd=workdir)
     [line] = wait_file(log)
     who, t = line.split()
     job = fake.wait(job_id)
-    assert who == "child"
+    assert who == "batch"
     assert job.end_env is not None
     assert job.usr1_jitter == 0
     assert float(t) == pytest.approx(job.end_env - fake.real(30), abs=0.3)
-    assert job.state == "COMPLETED"
+    quiet_job = fake.wait(quiet_id)
+    [usr1] = [s for s in quiet_job.signals if s["sig"] == "USR1"]
+    assert (usr1["to"], usr1["pids"]) == ("steps", [])
+    assert not nolog.exists()
 
 
 @pytest.mark.parametrize("how", ["walltime", "scancel", "preempt"])
@@ -124,7 +136,7 @@ def test_sigterm_all_then_killwait(fake: FakeSlurm, workdir: Path, how: str) -> 
         f"exec {helper} batch {log} {workdir}/batch.pid\n",
         "#SBATCH --time=1\n",
     )
-    job_id = fake.sbatch(script, "-J", how, cwd=workdir)
+    job_id = fake.sbatch(script, "-J", how, "--no-requeue", cwd=workdir)
     wait_file(workdir / "child.pid")
     wait_file(workdir / "batch.pid")
     pids = [int((workdir / f"{w}.pid").read_text()) for w in ("batch", "child")]
@@ -163,7 +175,11 @@ def test_sigterm_all_then_killwait(fake: FakeSlurm, workdir: Path, how: str) -> 
 def test_preempt_after_rule(fake: FakeSlurm, workdir: Path) -> None:
     fake.add_rule(name="victim", preempt_after=30)
     job_id = fake.sbatch(
-        write_script(workdir / "s.sh", "sleep 30\n"), "-J", "victim", cwd=workdir
+        write_script(workdir / "s.sh", "sleep 30\n"),
+        "-J",
+        "victim",
+        "--no-requeue",
+        cwd=workdir,
     )
     job = fake.wait(job_id)
     assert job.state == "PREEMPTED"
@@ -187,7 +203,7 @@ def test_node_fail(fake: FakeSlurm, workdir: Path, injected: str) -> None:
         f"setsid {helper} child {log} {workdir}/child.pid &\n"
         f"exec {helper} batch {log} {workdir}/batch.pid\n",
     )
-    job_id = fake.sbatch(script, "-J", "nf", cwd=workdir)
+    job_id = fake.sbatch(script, "-J", "nf", "--no-requeue", cwd=workdir)
     wait_file(workdir / "child.pid")
     wait_file(workdir / "batch.pid")
     pids = [int((workdir / f"{w}.pid").read_text()) for w in ("batch", "child")]
@@ -293,3 +309,93 @@ def test_shutdown_leaves_nothing(fake: FakeSlurm, workdir: Path) -> None:
     assert not pid_alive(envless)
     assert fake.job(running).state == "NODE_FAIL"
     assert fake.job(held).ended
+
+
+def test_leftovers_killed_once_batch_exits(fake: FakeSlurm, workdir: Path) -> None:
+    """After scancel, a batch shell that exits on SIGTERM leaves a child
+    that ignores it: the child is killed at once, not after KillWait
+    (#14 F5)."""
+    fake.configure(kill_wait=600)  # 10 s
+    helper = stubborn(workdir)
+    log = workdir / "term.log"
+    script = write_script(
+        workdir / "s.sh",
+        f"trap 'exit 0' TERM\n{helper} child {log} {workdir}/child.pid &\n"
+        "while :; do sleep 0.02; done\n",
+    )
+    job_id = fake.sbatch(script, cwd=workdir)
+    wait_file(workdir / "child.pid")
+    child = int((workdir / "child.pid").read_text())
+    t0 = time.time()
+    fake.run("scancel", str(job_id))
+    job = fake.wait(job_id, timeout=5)
+    assert job.state == "CANCELLED"
+    assert not pid_alive(child)
+    [t_kill] = signal_times(job.signals, "KILL")
+    assert t_kill - t0 < 1.0
+
+
+def test_real_time_kill_wait_and_over_time_limit(
+    fake: FakeSlurm, workdir: Path
+) -> None:
+    """kill_wait_real / over_time_limit_real are unscaled seconds (#14 F6)."""
+    fake.configure(kill_wait_real=0.8, over_time_limit_real=0.3)
+    script = write_script(
+        workdir / "s.sh",
+        "trap '' TERM\nwhile :; do sleep 0.02; done\n",
+        "#SBATCH -t 1\n",
+    )
+    job = fake.wait(fake.sbatch(script, cwd=workdir))
+    assert job.state == "TIMEOUT"
+    assert job.end_env is not None
+    [t_term] = signal_times(job.signals, "TERM")
+    [t_kill] = signal_times(job.signals, "KILL")
+    assert job.end_env + 0.3 <= t_term <= job.end_env + 0.3 + LATE
+    assert 0.8 <= t_kill - t_term <= 0.8 + LATE
+
+
+def test_timeout_jitter(fake: FakeSlurm, workdir: Path) -> None:
+    """The time limit may be enforced up to timeout_jitter_max late."""
+    fake.configure(timeout_jitter_max=30)
+    script = write_script(workdir / "s.sh", "sleep 30\n", "#SBATCH -t 1\n")
+    jobs = [fake.sbatch(script, cwd=workdir) for _ in range(3)]
+    lates = []
+    for job_id in jobs:
+        job = fake.wait(job_id)
+        assert job.state == "TIMEOUT"
+        assert job.term_at is not None
+        assert job.end_env is not None
+        late = job.term_at - job.end_env - fake.real(60)
+        assert 0 <= late <= fake.real(30)
+        lates.append(late)
+    assert len(set(lates)) == len(lates)
+
+
+def test_node_fail_with_delayed_or_no_kill(fake: FakeSlurm, workdir: Path) -> None:
+    """The node can fail with the processes still running: NODE_FAIL at
+    once, the processes are killed later, or never (#14 F11)."""
+    pids = workdir / "pids"
+    script = write_script(
+        workdir / "s.sh", f"echo $$ >> {pids}\nwhile :; do sleep 0.02; done\n"
+    )
+    late = fake.sbatch(script, cwd=workdir)
+    never = fake.sbatch(script, cwd=workdir)
+    lines = wait_file(pids, lines=2)
+    fake.wait(late, {"RUNNING"})
+    fake.wait(never, {"RUNNING"})
+    by_job = {fake.job(j).batch_pid: j for j in (late, never)}
+    pid_of = {by_job[int(p)]: int(p) for p in lines}
+    fake.node_fail(late, kill_after=60)  # 1 s
+    fake.node_fail(never, kill_after=None)
+    for job_id in (late, never):
+        job = fake.wait(job_id)
+        assert job.state == "NODE_FAIL"
+        assert job.restart_count == 0  # not requeued while processes run
+        assert pid_alive(pid_of[job_id])
+    deadline = time.monotonic() + 5
+    while pid_alive(pid_of[late]) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert not pid_alive(pid_of[late])
+    assert pid_alive(pid_of[never])
+    assert fake.shutdown() == []
+    assert not pid_alive(pid_of[never])

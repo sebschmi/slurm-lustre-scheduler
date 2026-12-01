@@ -69,6 +69,46 @@ def directives(script: str) -> list[str]:
     return args
 
 
+# Input environment variables (man sbatch) the fake understands: name ->
+# option dest. They override #SBATCH lines; the command line overrides them.
+ENV_OPTIONS = {
+    "SBATCH_TIMELIMIT": "time",
+    "SBATCH_JOB_NAME": "job_name",
+    "SBATCH_CONSTRAINT": "constraint",
+    "SBATCH_PARTITION": "partition",
+    "SBATCH_SIGNAL": "signal",
+    "SBATCH_OPEN_MODE": "open_mode",
+    "SBATCH_MEM_PER_NODE": "mem",
+    "SBATCH_MEM_PER_CPU": "mem_per_cpu",
+    "SBATCH_EXPORT": "export",
+    "SBATCH_ACCOUNT": "account",
+    "SBATCH_QOS": "qos",
+    "SBATCH_OUTPUT": "output",
+    "SBATCH_ERROR": "error",
+}
+# Variables without an effect here (binding, debugging).
+ENV_IGNORED_PREFIXES = ("SBATCH_MEM_BIND", "SBATCH_DEBUG", "SBATCH_CPU_BIND")
+
+
+def env_options(environ: dict[str, str]) -> dict[str, Any]:
+    opts: dict[str, Any] = {}
+    for name, value in environ.items():
+        if not name.startswith("SBATCH_") or name.startswith(ENV_IGNORED_PREFIXES):
+            continue
+        if name in ENV_OPTIONS:
+            opts[ENV_OPTIONS[name]] = value
+        elif name == "SBATCH_REQUEUE":
+            opts["requeue"] = True
+        elif name == "SBATCH_NO_REQUEUE":
+            opts["requeue"] = False
+        else:
+            raise ExitError(
+                f"sbatch: error: input environment variable {name} is not "
+                "supported by the fake Slurm"
+            )
+    return opts
+
+
 def build_submission(argv: list[str], cfg: Config) -> tuple[Submission, bool]:
     cmd = make_parser(True).parse_args(argv)
     command: list[str] = cmd.command or []
@@ -97,15 +137,20 @@ def build_submission(argv: list[str], cfg: Config) -> tuple[Submission, bool]:
     if not script_text.startswith("#!"):
         raise ExitError(NOT_A_SCRIPT)
     dirs = make_parser(False).parse_args(directives(script_text))
+    from_env = env_options(dict(os.environ))
     opts: dict[str, Any] = {}
     for key, value in vars(dirs).items():
         override = getattr(cmd, key)
+        if override is None:
+            override = from_env.get(key)
         opts[key] = override if override is not None else value
 
     if opts["export"] not in (None, "ALL") and not str(opts["export"]).startswith(
         "ALL,"
     ):
         raise ExitError("sbatch: error: the fake supports only --export=ALL[,...]")
+    if opts["open_mode"] not in (None, "append", "truncate"):
+        raise ExitError(f"sbatch: error: Invalid --open-mode: {opts['open_mode']}")
     if opts["nodes"] not in (None, "1", "1-1"):
         raise ExitError("sbatch: error: the fake runs single-node jobs only")
     try:
@@ -120,11 +165,12 @@ def build_submission(argv: list[str], cfg: Config) -> tuple[Submission, bool]:
     if cpus is not None and cpus < 1:
         raise ExitError("sbatch: error: Invalid --cpus-per-task argument")
     mem = None
+    mem_per_cpu = None
     try:
         if opts["mem"] is not None:
             mem = parse_mem_mib(opts["mem"])
         elif opts["mem_per_cpu"] is not None:
-            mem = parse_mem_mib(opts["mem_per_cpu"]) * (cpus or 1)
+            mem_per_cpu = parse_mem_mib(opts["mem_per_cpu"])
     except ParseError as e:
         raise ExitError("sbatch: error: invalid memory constraint") from e
     sig = None
@@ -152,9 +198,10 @@ def build_submission(argv: list[str], cfg: Config) -> tuple[Submission, bool]:
         open_mode=opts["open_mode"] or "truncate",
         cpus_per_task=cpus,
         mem_mib=mem,
+        mem_per_cpu_mib=mem_per_cpu,
         time_limit_min=time_limit,
         constraint=opts["constraint"],
-        requeue=bool(opts["requeue"]),
+        requeue=cfg.job_requeue if opts["requeue"] is None else opts["requeue"],
         signal=sig,
         comment=opts["comment"],
         partition=opts["partition"] or cfg.partition,

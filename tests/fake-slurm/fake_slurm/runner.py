@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import random
 import signal
@@ -82,19 +83,65 @@ def expand_path(pattern: str, job: Job, node: str) -> str:
     return path if os.path.isabs(path) else os.path.join(job.workdir, path)
 
 
+# How often the runner looks for leftover processes while COMPLETING.
+SCAN_INTERVAL = 0.1
+# How often it checks that the owner of the instance is still alive.
+OWNER_CHECK_INTERVAL = 0.25
+REQUEUE_STATES = ("PREEMPTED", "NODE_FAIL", "REQUEUED")
+
+
+def seeded_uniform(seed: int, job_id: int, what: str, low: float, high: float) -> float:
+    if high <= low:
+        return low
+    return random.Random(f"{seed}:{job_id}:{what}").uniform(low, high)
+
+
+def usr1_jitter(seed: int, job_id: int, jitter_max: float) -> float:
+    """How early (Slurm seconds, in [0, jitter_max]) the --signal of a job
+    is sent; deterministic for a seed and job id."""
+    return random.Random(f"{seed}:{job_id}").uniform(0.0, jitter_max)
+
+
 class Runner:
     def __init__(self, state: State, job_id: int) -> None:
         self.state = state
         self.job_id = job_id
         self.cfg: Config = state.config()
+        cfg = self.cfg
         job = state.read_job(job_id)
         assert job is not None
         self.key = job.key
         self.clock = Clock(job.time_factor)
-        self.jitter = usr1_jitter(self.cfg.seed, job_id, self.cfg.signal_jitter_max)
+        self.jitter = usr1_jitter(cfg.seed, job_id, cfg.signal_jitter_max)
+        self.timeout_jitter = self.clock.real(
+            seeded_uniform(cfg.seed, job_id, "timeout", 0.0, cfg.timeout_jitter_max)
+        )
+        completing = cfg.completing_time
+        if completing is None:
+            completing = seeded_uniform(
+                cfg.seed, job_id, "completing", cfg.completing_min, cfg.completing_max
+            )
+        self.completing = self.clock.real(completing)
+        self.kill_wait = (
+            cfg.kill_wait_real
+            if cfg.kill_wait_real is not None
+            else self.clock.real(cfg.kill_wait)
+        )
+        self.over_time = (
+            cfg.over_time_limit_real
+            if cfg.over_time_limit_real is not None
+            else self.clock.real(cfg.over_time_limit)
+        )
         self.batch_pid: int | None = None
         self.batch_status: int | None = None
         self.stop_signal: int | None = None
+        self.procs_gone = False
+        self.next_scan = 0.0
+        self.owner_ok = True
+        self.next_owner_check = 0.0
+        # After a NODE_FAIL that leaves the processes running: when to kill
+        # them (inf: never, i.e. at shutdown).
+        self.orphan_kill_at: float | None = None
 
     # Processes -----------------------------------------------------------
 
@@ -117,75 +164,88 @@ class Runner:
         return self.batch_pid is None or self.batch_status is not None
 
     def signal_all(self, job: Job, sig: int, t: float, what: str = "all") -> None:
-        found = self.find()
-        if what == "batch":
-            found = {p: i for p, i in found.items() if p == self.batch_pid}
-        elif what == "steps":
-            found = {p: i for p, i in found.items() if p != self.batch_pid}
+        """Signal ``all`` processes, the ``batch`` shell, or the ``steps``
+        (the fake has no job steps, so that signals nothing)."""
+        if what == "steps":
+            found: dict[int, procs.ProcInfo] = {}
+        else:
+            found = self.find()
+            if what == "batch":
+                found = {p: i for p, i in found.items() if p == self.batch_pid}
         sent = procs.send(found, sig)
         job.signals.append(
             {"t": t, "sig": procs.signal_name(sig), "to": what, "pids": sorted(sent)}
         )
         log(f"sent {procs.signal_name(sig)} to {what}: {sorted(sent)}")
 
-    def kill_all_sync(self) -> None:
+    def kill_all_sync(self) -> list[int]:
+        killed: set[int] = set()
         for _ in range(500):
             found = self.find()
             if not found:
                 break
-            procs.send(found, SIGKILL)
+            killed.update(procs.send(found, SIGKILL))
             self.reap()
             time.sleep(0.01)
         self.reap()
+        return sorted(killed)
 
     # Job phases ----------------------------------------------------------
 
-    def start(self, job: Job, t: float) -> None:
+    def start(self, job: Job, t: float, start_env: int) -> None:
         env: dict[str, str] = json.loads(
             (self.state.job_dir(job.id) / "env.json").read_text()
         )
-        start_env, end_env = self.clock.env_times(t, job.time_limit_min)
+        _, end_env = self.clock.env_times(start_env, job.time_limit_min)
         cpus = job.cpus_per_task or 1
-        node = self.cfg.node_name
-        slurm_env = {
-            "SLURM_JOB_ID": str(job.id),
-            "SLURM_JOBID": str(job.id),
-            "SLURM_JOB_NAME": job.name,
-            "SLURM_JOB_USER": job.user,
-            "SLURM_JOB_UID": str(job.uid),
-            "SLURM_JOB_PARTITION": job.partition,
-            "SLURM_JOB_QOS": "default",
-            "SLURM_JOB_ACCOUNT": "fake",
-            "SLURM_CLUSTER_NAME": self.cfg.cluster,
-            "SLURM_SUBMIT_DIR": job.workdir,
-            "SLURM_SUBMIT_HOST": os.uname().nodename,
-            "SLURM_JOB_NUM_NODES": "1",
-            "SLURM_NNODES": "1",
-            "SLURM_JOB_NODELIST": node,
-            "SLURM_NODELIST": node,
-            "SLURMD_NODENAME": node,
-            "SLURM_CPUS_ON_NODE": str(cpus),
-            "SLURM_JOB_CPUS_PER_NODE": str(cpus),
-            "SLURM_JOB_START_TIME": str(start_env),
-            "ENVIRONMENT": "BATCH",
-            JOB_KEY_ENV: job.key,
-            INSTANCE_ENV: self.cfg.instance,
-            TIME_FACTOR_ENV: repr(job.time_factor),
-        }
+        cfg = self.cfg
+        node = cfg.node_name
+        # The submitter's environment is passed on (--export=ALL), including
+        # SLURM_* variables that this job does not set itself.
+        env.update(
+            {
+                "SLURM_JOB_ID": str(job.id),
+                "SLURM_JOBID": str(job.id),
+                "SLURM_JOB_NAME": job.name,
+                "SLURM_JOB_USER": job.user,
+                "SLURM_JOB_UID": str(job.uid),
+                "SLURM_JOB_PARTITION": job.partition,
+                "SLURM_JOB_QOS": "default",
+                "SLURM_JOB_ACCOUNT": "fake",
+                "SLURM_CLUSTER_NAME": cfg.cluster,
+                "SLURM_SUBMIT_DIR": job.workdir,
+                "SLURM_SUBMIT_HOST": os.uname().nodename,
+                "SLURM_JOB_NUM_NODES": "1",
+                "SLURM_NNODES": "1",
+                "SLURM_JOB_NODELIST": node,
+                "SLURM_NODELIST": node,
+                "SLURMD_NODENAME": node,
+                "SLURM_CPUS_ON_NODE": str(cpus),
+                "SLURM_JOB_CPUS_PER_NODE": str(cpus),
+                "SLURM_JOB_START_TIME": str(start_env),
+                "ENVIRONMENT": "BATCH",
+                JOB_KEY_ENV: job.key,
+                INSTANCE_ENV: cfg.instance,
+                TIME_FACTOR_ENV: repr(job.time_factor),
+            }
+        )
         if end_env is not None:
-            slurm_env["SLURM_JOB_END_TIME"] = str(end_env)
+            env["SLURM_JOB_END_TIME"] = str(end_env)
         if job.cpus_per_task is not None:
-            slurm_env["SLURM_CPUS_PER_TASK"] = str(job.cpus_per_task)
+            env["SLURM_CPUS_PER_TASK"] = str(job.cpus_per_task)
         if job.mem_mib is not None:
-            slurm_env["SLURM_MEM_PER_NODE"] = str(job.mem_mib)
-        for name in list(env):
-            if name.startswith(("SLURM_", "SBATCH_")):
-                del env[name]
-        env.update(slurm_env)
+            env["SLURM_MEM_PER_NODE"] = str(job.mem_mib)
+        else:
+            env["SLURM_MEM_PER_CPU"] = str(job.mem_per_cpu_mib or cfg.def_mem_per_cpu)
+        if job.restart_count:
+            env["SLURM_RESTART_COUNT"] = str(job.restart_count)
         output = expand_path(job.output, job, node)
         error = None if job.error is None else expand_path(job.error, job, node)
         flags = os.O_WRONLY | os.O_CREAT
-        flags |= os.O_APPEND if job.open_mode == "append" else os.O_TRUNC
+        append = job.open_mode == "append" or (
+            job.restart_count > 0 and cfg.requeue_output_append
+        )
+        flags |= os.O_APPEND if append else os.O_TRUNC
 
         pid = os.fork()
         if pid == 0:  # pragma: no cover - child
@@ -196,6 +256,7 @@ class Runner:
                     signal.SIGXFSZ,
                     signal.SIGINT,
                     signal.SIGTERM,
+                    signal.SIGHUP,
                 ):
                     signal.signal(s, signal.SIG_DFL)
                 signal.pthread_sigmask(signal.SIG_SETMASK, set())
@@ -214,6 +275,8 @@ class Runner:
                     os.write(2, f"slurmstepd: error: {e}\n".encode())
             os._exit(1)
         self.batch_pid = pid
+        self.batch_status = None
+        self.procs_gone = False
         job.batch_pid = pid
         job.start_time = t
         job.start_env = start_env
@@ -227,17 +290,85 @@ class Runner:
                     jitter = self.jitter
                 job.usr1_jitter = jitter
                 job.usr1_at = end_env - self.clock.real(offset + jitter)
-            job.term_at = end_env + self.clock.real(self.cfg.over_time_limit)
-        log(f"started batch pid {pid}, end {end_env}, usr1_at {job.usr1_at}")
+            job.term_at = end_env + self.over_time + self.timeout_jitter
+        log(f"started batch pid {pid}, start {start_env}, end {end_env}")
+
+    def will_requeue(self, job: Job, final: str) -> bool:
+        return job.requeue and final in REQUEUE_STATES
 
     def terminate(self, job: Job, final: str, t: float, reason: str | None) -> None:
         """Begin SIGTERM-all, then SIGKILL after KillWait."""
         if job.terminating is not None:
             return
         job.terminating = final
-        job.final_state = final
-        job.set_state("COMPLETING", t, reason)
+        job.display_state = "REQUEUED" if self.will_requeue(job, final) else None
+        job.enter_completing(final, t, reason)
         log(f"terminating: {final}")
+
+    def requeue(self, job: Job, t: float) -> None:
+        """Archive this run's accounting record and queue the job again
+        (same id; the script runs again from the start)."""
+        assert job.final_state is not None
+        if self.batch_status is not None:
+            job.exit_code = exit_code(self.batch_status)
+        job.set_state(job.final_state, t)
+        job.end_time = t
+        if job.acct_end is None:
+            job.acct_end = t
+        job.runs.append(job.acct_record())
+        job.restart_count += 1
+        job.submit_time = t
+        job.eligible_time = t + self.clock.real(self.cfg.requeue_delay)
+        for name in (
+            "start_time",
+            "start_env",
+            "end_env",
+            "end_time",
+            "acct_end",
+            "terminating",
+            "kill_at",
+            "final_state",
+            "completing_until",
+            "cancel_uid",
+            "batch_pid",
+            "usr1_at",
+            "usr1_jitter",
+            "term_at",
+            "suspended_at",
+            "display_state",
+            "configuring_until",
+        ):
+            setattr(job, name, None)
+        job.term_sent = False
+        job.usr1_sent = False
+        job.exit_code = "0:0"
+        job.set_state("PENDING", t, "BeginTime")
+        self.batch_pid = None
+        self.batch_status = None
+        self.procs_gone = False
+        log(f"requeued (restart {job.restart_count})")
+
+    def node_fail(self, job: Job, t: float, kill_after: float | None) -> bool:
+        """The node fails. kill_after: real seconds until the processes are
+        killed (None: never). True if the job has ended."""
+        job.display_state = None
+        if kill_after is not None and kill_after <= 0:
+            killed = self.kill_all_sync()
+            job.signals.append({"t": t, "sig": "KILL", "to": "all", "pids": killed})
+            if job.requeue:
+                job.terminating = "NODE_FAIL"
+                job.enter_completing("NODE_FAIL", t, "NodeDown")
+                self.requeue(job, t)
+                return False
+        else:
+            self.orphan_kill_at = float("inf") if kill_after is None else t + kill_after
+        if self.batch_status is not None:
+            job.exit_code = exit_code(self.batch_status)
+        job.final_state = "NODE_FAIL"
+        job.acct_end = t
+        job.set_state("NODE_FAIL", t, "NodeDown")
+        job.end_time = t
+        return True
 
     def handle_requests(self, job: Job, t: float) -> bool:
         """Carry out queued requests. True if the job ended."""
@@ -259,22 +390,78 @@ class Runner:
                 job.set_state("RUNNING", t, "None")
             elif req == "preempt" and job.state in ("RUNNING", "SUSPENDED"):
                 self.terminate(job, "PREEMPTED", t, None)
-            elif req == "node_fail" and not job.ended:
-                self.node_fail(job, t)
-                return True
+            elif req == "requeue" and job.state in ("RUNNING", "SUSPENDED"):
+                self.terminate(job, "REQUEUED", t, None)
+            elif req.startswith("node_fail") and job.state != "COMPLETING":
+                arg = req.partition(":")[2]
+                kill_after = None if arg == "never" else float(arg or 0)
+                if self.node_fail(job, t, kill_after):
+                    return True
             elif req.startswith("signal:"):
                 _, num, what = req.split(":")
                 self.signal_all(job, int(num), t, what)
         return False
 
-    def node_fail(self, job: Job, t: float) -> None:
-        self.kill_all_sync()
-        job.signals.append({"t": t, "sig": "KILL", "to": "all", "pids": []})
-        job.final_state = "NODE_FAIL"
-        job.set_state("NODE_FAIL", t, "NodeDown")
-        job.end_time = now()
-        if self.batch_status is not None:
-            job.exit_code = exit_code(self.batch_status)
+    def running_timers(self, job: Job, t: float) -> bool:
+        """Deadlines of a running job. True if the job has ended."""
+        rule = job.rule
+        assert job.start_time is not None
+        since = t - job.start_time
+        real = self.clock.real
+        if rule.show_state is not None and job.display_state in (None, rule.show_state):
+            after = real(rule.show_state_after or 0.0)
+            until = after + real(rule.show_state_for or 0.0)
+            job.display_state = rule.show_state if after <= since < until else None
+        # Failure rules apply to the first run only (no endless requeues).
+        first = job.restart_count == 0
+        if (
+            first
+            and rule.node_fail_after is not None
+            and since >= real(rule.node_fail_after)
+        ):
+            kill_after = (
+                None
+                if rule.node_fail_never_kill
+                else real(rule.node_fail_kill_after or 0.0)
+            )
+            return self.node_fail(job, t, kill_after)
+        if (
+            first
+            and rule.preempt_after is not None
+            and since >= real(rule.preempt_after)
+        ):
+            self.terminate(job, "PREEMPTED", t, None)
+            return False
+        if job.usr1_at is not None and not job.usr1_sent and t >= job.usr1_at:
+            assert job.signal is not None
+            num, _, _, batch_only = job.signal
+            job.usr1_sent = True
+            self.signal_all(job, num, t, "batch" if batch_only else "steps")
+        if job.term_at is not None and t >= job.term_at:
+            self.terminate(job, "TIMEOUT", t, "TimeLimit")
+        return False
+
+    def natural_end(self, job: Job, t: float) -> None:
+        """The batch script ended by itself."""
+        rule = job.rule
+        status = self.batch_status if self.batch_status is not None else 1 << 8
+        job.exit_code = exit_code(status)
+        if rule.final_state is not None:
+            final = rule.final_state
+            if rule.final_exit_code is not None:
+                job.exit_code = rule.final_exit_code
+            elif final == "OUT_OF_MEMORY":
+                job.exit_code = "0:125"
+        elif os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
+            final = "COMPLETED"
+        else:
+            final = "FAILED"
+        job.kill_at = t
+        job.display_state = None
+        job.enter_completing(
+            final, t, "NonZeroExitCode" if final == "FAILED" else "None"
+        )
+        log(f"batch ended with {job.exit_code} -> {final}")
 
     def step(self, job: Job, t: float) -> bool:
         """One tick. True when the job has ended."""
@@ -283,100 +470,116 @@ class Runner:
         cfg = self.cfg
         rule = job.rule
         if job.state == "PENDING":
-            if rule.pending_forever:
-                return False
-            pending = rule.pending_time
-            if pending is None:
-                pending = cfg.pending_time
-            if t >= job.submit_time + self.clock.real(pending):
-                self.start(job, t)
+            if job.eligible_time is None:
+                if rule.pending_forever:
+                    return False
+                pending = rule.pending_time
+                if pending is None:
+                    pending = cfg.pending_time
+                job.eligible_time = job.submit_time + self.clock.real(pending)
+            if t >= job.eligible_time:
+                # Prolog: CONFIGURING; the script starts on a whole second.
+                job.configuring_until = float(
+                    math.ceil(t + self.clock.real(cfg.configuring_time))
+                )
+                job.set_state("CONFIGURING", t, "None")
+            return False
+        if job.state == "CONFIGURING":
+            assert job.configuring_until is not None
+            if t >= job.configuring_until:
+                self.start(job, t, int(job.configuring_until))
             return False
 
         if self.handle_requests(job, t):
             return True
+        if job.state == "PENDING":  # requeued after a NODE_FAIL
+            return False
 
         if job.state == "RUNNING" and job.terminating is None:
-            assert job.start_time is not None
-            since = t - job.start_time
-            if rule.node_fail_after is not None and since >= self.clock.real(
-                rule.node_fail_after
-            ):
-                self.node_fail(job, t)
+            if self.running_timers(job, t):
                 return True
-            if rule.preempt_after is not None and since >= self.clock.real(
-                rule.preempt_after
-            ):
-                self.terminate(job, "PREEMPTED", t, None)
-            elif job.usr1_at is not None and not job.usr1_sent and t >= job.usr1_at:
-                assert job.signal is not None
-                num, _, _, batch_only = job.signal
-                job.usr1_sent = True
-                self.signal_all(job, num, t, "batch" if batch_only else "steps")
-            if job.term_at is not None and t >= job.term_at:
-                self.terminate(job, "TIMEOUT", t, "TimeLimit")
+            if job.state == "PENDING":
+                return False
 
         if job.terminating is None and job.final_state is None and self.batch_done:
-            # The batch script ended by itself: kill what is left (as
-            # slurmstepd does with the step's cgroup).
-            status = self.batch_status if self.batch_status is not None else 1 << 8
-            job.exit_code = exit_code(status)
-            if rule.final_state is not None:
-                job.final_state = rule.final_state
-                if rule.final_exit_code is not None:
-                    job.exit_code = rule.final_exit_code
-                elif rule.final_state == "OUT_OF_MEMORY":
-                    job.exit_code = "0:125"
-            elif os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
-                job.final_state = "COMPLETED"
-            else:
-                job.final_state = "FAILED"
-            job.kill_at = t
-            job.set_state(
-                "COMPLETING",
-                t,
-                "NonZeroExitCode" if job.final_state == "FAILED" else "None",
-            )
-            log(f"batch ended with {job.exit_code} -> {job.final_state}")
+            self.natural_end(job, t)
 
         if job.terminating is not None and not job.term_sent:
             job.term_sent = True
-            job.kill_at = t + self.clock.real(cfg.kill_wait)
+            job.kill_at = t + self.kill_wait
             self.signal_all(job, SIGTERM, t)
             self.signal_all(job, SIGCONT, t)
 
         if job.state != "COMPLETING":
             return False
 
-        found = self.find()
-        if found:
-            if job.kill_at is not None and t >= job.kill_at:
-                procs.send(found, SIGKILL)
-                if not any(s["sig"] == "KILL" for s in job.signals):
-                    job.signals.append(
-                        {"t": t, "sig": "KILL", "to": "all", "pids": sorted(found)}
-                    )
-                    log(f"sent KILL to all: {sorted(found)}")
-            return False
-        if not self.batch_done:
-            return False
+        if not self.procs_gone:
+            # Once the batch shell has exited, what is left is killed at
+            # once (as slurmstepd does with the step), else after KillWait.
+            kill_due = self.batch_done or (job.kill_at is not None and t >= job.kill_at)
+            if not kill_due and t < self.next_scan:
+                return False
+            self.next_scan = t + SCAN_INTERVAL
+            found = self.find()
+            if found:
+                if kill_due:
+                    procs.send(found, SIGKILL)
+                    if not any(s["sig"] == "KILL" for s in job.signals[-3:]):
+                        job.signals.append(
+                            {"t": t, "sig": "KILL", "to": "all", "pids": sorted(found)}
+                        )
+                        log(f"sent KILL to all: {sorted(found)}")
+                return False
+            if not self.batch_done:
+                return False
+            self.procs_gone = True
         if job.completing_until is None:
-            job.completing_until = t + self.clock.real(cfg.completing_time)
+            job.completing_until = t + self.completing
         if t < job.completing_until:
+            return False
+        assert job.final_state is not None
+        if job.terminating is not None and self.will_requeue(job, job.terminating):
+            self.requeue(job, t)
             return False
         if self.batch_status is not None and job.terminating is not None:
             job.exit_code = exit_code(self.batch_status)
-        assert job.final_state is not None
+        job.display_state = None
         job.set_state(job.final_state, t)
         job.end_time = t
         log(f"ended: {job.state} {job.exit_code}")
         return True
+
+    def owner_alive(self) -> bool:
+        cfg = self.cfg
+        if cfg.owner_pid is None:
+            return True
+        t = time.monotonic()
+        if t >= self.next_owner_check:
+            self.next_owner_check = t + OWNER_CHECK_INTERVAL
+            self.owner_ok = procs.alive(cfg.owner_pid, cfg.owner_start)
+        return self.owner_ok
 
     def stop_requested(self) -> bool:
         return (
             self.stop_signal is not None
             or not self.state.root.exists()
             or self.state.shutdown_path.exists()
+            or not self.owner_alive()
         )
+
+    def stop(self) -> None:
+        log(f"stopping (signal {self.stop_signal})")
+        self.kill_all_sync()
+        with (
+            contextlib.suppress(Exception),
+            self.state.locked_job(self.job_id) as job,
+        ):
+            if not job.ended:
+                t = now()
+                job.display_state = None
+                job.set_state("NODE_FAIL", t, "NodeDown")
+                job.end_time = t
+                job.acct_end = t
 
     def run(self) -> None:
         with self.state.locked_job(self.job_id) as job:
@@ -385,34 +588,39 @@ class Runner:
         while True:
             self.reap()
             if self.stop_requested():
-                log(f"stopping (signal {self.stop_signal})")
-                self.kill_all_sync()
-                with (
-                    contextlib.suppress(Exception),
-                    self.state.locked_job(self.job_id) as job,
-                ):
-                    if not job.ended:
-                        job.set_state("NODE_FAIL", now(), "NodeDown")
-                        job.end_time = now()
+                self.stop()
                 return
             with self.state.locked_job(self.job_id) as job:
                 done = self.step(job, now())
             if done:
                 break
             time.sleep(self.cfg.tick)
-        self.kill_all_sync()
-
-
-def usr1_jitter(seed: int, job_id: int, jitter_max: float) -> float:
-    """How early (Slurm seconds, in [0, jitter_max]) the --signal of a job
-    is sent; deterministic for a seed and job id."""
-    return random.Random(f"{seed}:{job_id}").uniform(0.0, jitter_max)
+        # After a NODE_FAIL that left the processes running.
+        while self.orphan_kill_at is not None and now() < self.orphan_kill_at:
+            self.reap()
+            if self.stop_requested():
+                break
+            time.sleep(min(0.05, max(0.0, self.orphan_kill_at - now())))
+        killed = self.kill_all_sync()
+        if self.orphan_kill_at is not None:
+            with (
+                contextlib.suppress(Exception),
+                self.state.locked_job(self.job_id) as job,
+            ):
+                job.signals.append(
+                    {"t": now(), "sig": "KILL", "to": "all", "pids": killed}
+                )
 
 
 def exit_code(status: int) -> str:
     if os.WIFSIGNALED(status):
         return f"0:{os.WTERMSIG(status)}"
     return f"{os.WEXITSTATUS(status)}:0"
+
+
+def owner_gone(state: State) -> bool:
+    cfg = state.config()
+    return cfg.owner_pid is not None and not procs.alive(cfg.owner_pid, cfg.owner_start)
 
 
 def main(argv: list[str]) -> int:
@@ -436,7 +644,12 @@ def main(argv: list[str]) -> int:
             incoming = Path(argv[2])
             deadline = time.time() + float(argv[3])
             while time.time() < deadline:
-                if stop or state.shutdown_path.exists() or not state.root.exists():
+                if (
+                    stop
+                    or state.shutdown_path.exists()
+                    or not state.root.exists()
+                    or owner_gone(state)
+                ):
                     return 0
                 time.sleep(min(0.05, max(0.0, deadline - time.time())))
             sub = load_incoming(incoming)

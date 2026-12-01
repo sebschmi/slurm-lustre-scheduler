@@ -26,17 +26,21 @@ def cancel(state: State, job_id: int, uid: int) -> str | None:
             job.final_state = "CANCELLED"
             job.set_state("CANCELLED", t)
             job.end_time = t
-        elif job.state in ("RUNNING", "SUSPENDED") and job.terminating is None:
+            job.acct_end = t
+        elif (
+            job.state in ("CONFIGURING", "RUNNING", "SUSPENDED")
+            and job.terminating is None
+        ):
             job.cancel_uid = uid
             job.terminating = "CANCELLED"
-            job.final_state = "CANCELLED"
-            job.set_state("COMPLETING", t)
+            job.display_state = None
+            job.enter_completing("CANCELLED", t)
     return None
 
 
 def signal_job(state: State, job_id: int, sig: int, what: str) -> str | None:
     with state.locked_job(job_id) as job:
-        if job.state not in ("RUNNING", "SUSPENDED", "COMPLETING"):
+        if job.state not in ("CONFIGURING", "RUNNING", "SUSPENDED", "COMPLETING"):
             return (
                 f"scancel: error: Kill job error on job id {job_id}: "
                 "Job/step already completing or completed"
@@ -129,7 +133,7 @@ def main(argv: list[str]) -> int:
             err = signal_job(state, job_id, sig, what)
         if err:
             errors.append(err)
-    if fault is not None:
+    if fault is not None and fault.effect:
         apply_fault(state, fault, "scancel")
     for err in errors:
         if not opts.quiet:

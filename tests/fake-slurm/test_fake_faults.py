@@ -165,6 +165,18 @@ def test_fault_validation(fake: FakeSlurm) -> None:
     with pytest.raises(FakeSlurmError):
         fake.add_fault("srun")
     with pytest.raises(FakeSlurmError):
-        fake.add_fault("squeue", result="ok")
+        fake.add_fault("sbatch", result="ok", create="later")
+    with pytest.raises(FakeSlurmError):
+        fake.add_fault("sbatch", result="ok", create="never")
     with pytest.raises(FakeSlurmError):
         fake.configure(no_such_setting=1)
+
+
+@pytest.mark.parametrize("command", ["squeue", "sacct", "scancel"])
+def test_slow_but_successful(fake: FakeSlurm, command: str) -> None:
+    fake.add_fault(command, result="ok", result_delay=60)  # 1 s
+    t0 = time.monotonic()
+    args = ["--me"] if command == "scancel" else []
+    res = fake.run(command, *args)
+    assert res.returncode == 0, res.stderr
+    assert time.monotonic() - t0 >= 1.0

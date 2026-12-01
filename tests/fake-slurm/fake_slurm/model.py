@@ -54,6 +54,19 @@ STATE_CODES: dict[str, str] = {
     "OUT_OF_MEMORY": "OOM",
     "BOOT_FAIL": "BF",
     "DEADLINE": "DL",
+    # States the fake shows only on request (JobRule.show_state), except
+    # CONFIGURING (between PENDING and RUNNING) and REQUEUED (requeue).
+    "CONFIGURING": "CF",
+    "REQUEUED": "RQ",
+    "REQUEUE_HOLD": "RH",
+    "REQUEUE_FED": "RF",
+    "RESIZING": "RS",
+    "REVOKED": "RV",
+    "SIGNALING": "SI",
+    "SPECIAL_EXIT": "SE",
+    "STAGE_OUT": "SO",
+    "STOPPED": "ST",
+    "RESV_DEL_HOLD": "RD",
 }
 TERMINAL_STATES = frozenset(
     {
@@ -68,9 +81,9 @@ TERMINAL_STATES = frozenset(
         "DEADLINE",
     }
 )
-# What squeue lists without -t (real squeue: pending, running, completing,
-# and suspended jobs, i.e. every job that is not finished).
-ACTIVE_STATES = frozenset({"PENDING", "RUNNING", "SUSPENDED", "COMPLETING"})
+# What squeue lists without -t: every job that has not finished (pending,
+# configuring, running, suspended, completing, ...).
+ACTIVE_STATES = frozenset(set(STATE_CODES) - TERMINAL_STATES - {"REVOKED"})
 
 
 class FakeSlurmError(Exception):
@@ -95,12 +108,31 @@ class JobRule:
     # (e.g. OUT_OF_MEMORY, which this fake cannot detect without cgroups).
     final_state: str | None = None
     final_exit_code: str | None = None
-    # Seconds after the start: kill -9 the whole job, state NODE_FAIL.
+    # Seconds after the start: the node fails, state NODE_FAIL (requeued
+    # if the job is requeueable). Its processes are killed with SIGKILL
+    # node_fail_kill_after seconds later (default 0: at once), or never with
+    # node_fail_never_kill (then the job is not requeued).
     node_fail_after: float | None = None
+    node_fail_kill_after: float | None = None
+    node_fail_never_kill: bool | None = None
     # Seconds after the start: preempt (SIGTERM all, KillWait, PREEMPTED).
     preempt_after: float | None = None
     # Fixed jitter in [0, signal_jitter_max] instead of a random one.
     usr1_jitter: float | None = None
+    # Show this (non-terminal) state in squeue from show_state_after to
+    # show_state_after + show_state_for seconds after the start, while the
+    # job keeps running (e.g. SIGNALING, STAGE_OUT, STOPPED, REQUEUED).
+    show_state: str | None = None
+    show_state_after: float | None = None
+    show_state_for: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.show_state is not None and (
+            self.show_state not in STATE_CODES or self.show_state in TERMINAL_STATES
+        ):
+            raise FakeSlurmError("show_state must be a non-terminal state name")
+        if self.final_state is not None and self.final_state not in TERMINAL_STATES:
+            raise FakeSlurmError("final_state must be a terminal state")
 
     def matches(self, job_name: str) -> bool:
         return fnmatch.fnmatchcase(job_name, self.name)
@@ -115,7 +147,7 @@ class Fault:
     matching command (and, for sbatch, a matching job name) and a non-zero
     count is used and its count decremented.
 
-    ``result``: ``ok`` (sbatch only: report success), ``fail`` (exit 1 with a
+    ``result``: ``ok`` (succeed, possibly slowly), ``fail`` (exit 1 with a
     Slurm-like error) or ``hang`` (sleep for Config.hang_seconds real seconds,
     then fail; tests normally kill the call through their timeout first).
     ``result_delay`` (Slurm s) delays the result; with ``result_after_job_end``
@@ -143,10 +175,11 @@ class Fault:
             raise FakeSlurmError(f"unknown fault command {self.command!r}")
         if self.result not in ("ok", "fail", "hang"):
             raise FakeSlurmError(f"unknown fault result {self.result!r}")
-        if self.result == "ok" and self.command != "sbatch":
-            raise FakeSlurmError("result 'ok' is only meaningful for sbatch")
         if self.create not in ("now", "later", "never"):
             raise FakeSlurmError(f"unknown fault create {self.create!r}")
+        if self.command == "sbatch" and self.result == "ok" and self.create != "now":
+            # Real sbatch can only print an id it got from slurmctld.
+            raise FakeSlurmError("an sbatch that succeeds must create the job now")
 
 
 @dataclass
@@ -168,18 +201,43 @@ class Config:
     min_job_age: float = 300.0
     kill_wait: float = 30.0
     over_time_limit: float = 60.0
+    # The same two in real (unscaled) seconds; they win when set, so a test
+    # can keep KillWait above the worker's fixed real-time timeouts.
+    kill_wait_real: float | None = None
+    over_time_limit_real: float | None = None
+    # The time limit is enforced up to this much later (slurmctld checks
+    # time limits periodically); seeded per job.
+    timeout_jitter_max: float = 0.0
+    # JobRequeue=1: jobs are requeueable unless --no-requeue.
+    job_requeue: bool = True
+    # A requeued job is eligible again after this delay (reason BeginTime).
+    requeue_delay: float = 60.0
+    # Output of a requeued job is appended (not truncated).
+    requeue_output_append: bool = True
+    # DefMemPerCPU (MiB) when --mem is not given.
+    def_mem_per_cpu: int = 512
+    # Prolog (PrologFlags=Alloc): CONFIGURING before the script starts; the
+    # start is then rounded up to a whole second.
+    configuring_time: float = 3.0
     # USR1 may be sent up to this many seconds before its nominal time.
     signal_jitter_max: float = 60.0
     default_time_limit_min: int = 10
     # The accounting database lags behind slurmctld by this much.
     sacct_lag: float = 0.0
-    # Extra time in COMPLETING after all processes of a job are gone.
-    completing_time: float = 0.0
+    # Extra time in COMPLETING after all processes of a job are gone;
+    # None: seeded random per job in [completing_min, completing_max].
+    completing_time: float | None = None
+    completing_min: float = 1.0
+    completing_max: float = 5.0
     pending_time: float = 0.0
     pending_reason: str = "Priority"
     # Real seconds.
     tick: float = 0.02
     hang_seconds: float = 600.0
+    # The process that owns this instance (the test); runners stop and kill
+    # their jobs when it is gone. None: no owner check.
+    owner_pid: int | None = None
+    owner_start: int | None = None
     job_rules: list[JobRule] = field(default_factory=list)
     faults: list[Fault] = field(default_factory=list)
 
@@ -227,6 +285,7 @@ class Job:
     open_mode: str
     cpus_per_task: int | None
     mem_mib: int | None
+    mem_per_cpu_mib: int | None
     time_limit_min: int  # 0 = unlimited
     constraint: str | None
     requeue: bool
@@ -243,7 +302,17 @@ class Job:
     start_env: int | None = None
     end_env: int | None = None
     end_time: float | None = None
+    # End as the accounting database sees it: when the job entered
+    # COMPLETING with its final state (sacct shows the final state from then).
+    acct_end: float | None = None
     exit_code: str = "0:0"
+    # Shown by squeue instead of state (JobRule.show_state, REQUEUED).
+    display_state: str | None = None
+    restart_count: int = 0
+    # Earlier runs of a requeued job: the accounting records (see sacct).
+    runs: list[dict[str, Any]] = field(default_factory=list)
+    configuring_until: float | None = None
+    eligible_time: float | None = None
     # Termination in progress (TIMEOUT, CANCELLED, PREEMPTED, NODE_FAIL).
     terminating: str | None = None
     term_sent: bool = False
@@ -279,6 +348,17 @@ class Job:
             data["signal"] = (int(num), str(name), int(offset), bool(batch))
         return cls(**data)
 
+    def enter_completing(self, final: str, t: float, reason: str | None = None) -> None:
+        """The job ends: COMPLETING now, ``final`` once its processes are
+        gone. The accounting record gets ``final`` and End now."""
+        self.final_state = final
+        self.acct_end = t
+        self.set_state("COMPLETING", t, reason)
+
+    @property
+    def shown_state(self) -> str:
+        return self.display_state or self.state
+
     def set_state(self, state: str, now: float, reason: str | None = None) -> None:
         if state != self.state:
             self.state = state
@@ -290,15 +370,18 @@ class Job:
     def ended(self) -> bool:
         return self.state in TERMINAL_STATES
 
-    def state_at(self, t: float) -> str | None:
-        """The state at real time t (None: not submitted yet)."""
-        result = None
-        for when, state in self.history:
-            if when <= t:
-                result = state
-            else:
-                break
-        return result
+    def acct_record(self) -> dict[str, Any]:
+        """The accounting record of the current run (see sacct.py)."""
+        return {
+            "submit": self.submit_time,
+            "start": self.start_time,
+            "acct_end": self.acct_end,
+            "end": self.end_time,
+            "final": self.final_state,
+            "exit_code": self.exit_code,
+            "cancel_uid": self.cancel_uid,
+            "history": [[t, st] for t, st in self.history if t >= self.submit_time],
+        }
 
 
 def write_json_atomic(path: Path, data: Any) -> None:

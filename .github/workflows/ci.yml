@@ -65,7 +65,7 @@ jobs:
         env:
           PYTHONPATH: python
       # The fake Slurm used by the integration tests (tests/fake-slurm,
-      # standard library only): type check and self-tests (about 40 s).
+      # standard library only): type check and self-tests (about 100 s).
       - name: Fake Slurm (mypy, self-tests)
         working-directory: tests/fake-slurm
         run: |

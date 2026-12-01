@@ -47,14 +47,16 @@ def split_list(values: list[str] | None) -> list[str]:
 
 
 def apply_fault(state: State, fault: Fault | None, command: str) -> None:
-    """Fail or hang as the fault says (sbatch handles its own faults)."""
+    """Fail, hang, or succeed slowly as the fault says (sbatch handles its
+    own faults)."""
     if fault is None:
         return
     if fault.result == "hang":
         time.sleep(state.config().hang_seconds)
     elif fault.result_delay > 0:
         time.sleep(fault.result_delay / state.config().time_factor)
-    raise ExitError(FAULT_MESSAGES[command])
+    if fault.result != "ok":
+        raise ExitError(FAULT_MESSAGES[command])
 
 
 def write(text: str) -> None:

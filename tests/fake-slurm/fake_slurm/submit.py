@@ -40,6 +40,7 @@ class Submission:
     open_mode: str
     cpus_per_task: int | None
     mem_mib: int | None
+    mem_per_cpu_mib: int | None
     time_limit_min: int
     constraint: str | None
     requeue: bool
@@ -87,6 +88,7 @@ def create_job(state: State, sub: Submission, cfg: Config) -> Job:
         open_mode=sub.open_mode,
         cpus_per_task=sub.cpus_per_task,
         mem_mib=sub.mem_mib,
+        mem_per_cpu_mib=sub.mem_per_cpu_mib,
         time_limit_min=sub.time_limit_min,
         constraint=sub.constraint,
         requeue=sub.requeue,
@@ -155,8 +157,10 @@ def reconcile(state: State, job: Job) -> Job:
             leftovers = procs.find(env_name=JOB_KEY_ENV, env_value=locked.key)
             procs.send(leftovers, 9)
             t = now()
+            locked.display_state = None
             locked.set_state("NODE_FAIL", t, "NodeDown")
             locked.end_time = t
+            locked.acct_end = t
         job = locked
     return job
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from .common import ExitError, SlurmArgParser, apply_fault, split_list, write
 from .model import STATE_CODES, TERMINAL_STATES, Config, Job, State, now
@@ -17,11 +18,14 @@ BRIEF_FIELDS = "JobID,State,ExitCode"
 
 @dataclass
 class Row:
-    """One sacct line: the job allocation or one of its steps."""
+    """One sacct line: the job allocation or one of its steps, of one
+    accounting record (a requeued job has one record per run)."""
 
     job: Job
+    rec: dict[str, Any]
     step: str | None  # None, "batch" or "extern"
     state: str
+    start: float | None
     end: float | None
 
 
@@ -35,16 +39,17 @@ def _jobid(r: Row, t: float, c: Config) -> str:
 
 
 def _state(r: Row, t: float, c: Config) -> str:
-    if r.state == "CANCELLED" and r.step is None and r.job.cancel_uid is not None:
-        return f"CANCELLED by {r.job.cancel_uid}"
+    uid = r.rec["cancel_uid"]
+    if r.state == "CANCELLED" and r.step is None and uid is not None:
+        return f"CANCELLED by {uid}"
     return r.state
 
 
 def _elapsed(r: Row, t: float, c: Config) -> str:
-    if r.job.start_time is None:
+    if r.start is None:
         return "00:00:00"
     end = r.end if r.end is not None else t
-    return fmt_duration(end - r.job.start_time)
+    return fmt_duration(end - r.start)
 
 
 def _timelimit(r: Row, t: float, c: Config) -> str:
@@ -68,7 +73,7 @@ def _mem(mib: int | None) -> str:
 def _exit(r: Row, t: float, c: Config) -> str:
     if r.step == "extern" or r.state not in TERMINAL_STATES:
         return "0:0"
-    return r.job.exit_code
+    return str(r.rec["exit_code"])
 
 
 FIELDS: dict[str, tuple[int, bool, FieldFn]] = {
@@ -81,8 +86,8 @@ FIELDS: dict[str, tuple[int, bool, FieldFn]] = {
     ),
     "state": (10, True, _state),
     "exitcode": (8, True, _exit),
-    "submit": (19, True, lambda r, t, c: fmt_timestamp(r.job.submit_time)),
-    "start": (19, True, lambda r, t, c: fmt_timestamp(r.job.start_time)),
+    "submit": (19, True, lambda r, t, c: fmt_timestamp(r.rec["submit"])),
+    "start": (19, True, lambda r, t, c: fmt_timestamp(r.start)),
     "end": (19, True, lambda r, t, c: fmt_timestamp(r.end)),
     "elapsed": (10, True, _elapsed),
     "timelimit": (10, True, _timelimit),
@@ -104,7 +109,7 @@ FIELDS: dict[str, tuple[int, bool, FieldFn]] = {
     "nodelist": (
         15,
         True,
-        lambda r, t, c: c.node_name if r.job.start_time else "None assigned",
+        lambda r, t, c: c.node_name if r.start else "None assigned",
     ),
     "workdir": (10, True, lambda r, t, c: r.job.workdir),
     "comment": (10, True, lambda r, t, c: r.job.comment or ""),
@@ -137,20 +142,38 @@ HEADERS = {
 }
 
 
-def rows_for(job: Job, at: float, steps: bool) -> list[Row]:
-    """The accounting view of a job as of time ``at`` (None if unknown)."""
-    state = job.state_at(at)
-    if state is None:
+def _visible(t: float | None, at: float) -> float | None:
+    return t if t is not None and t <= at else None
+
+
+def rows_for(job: Job, rec: dict[str, Any], at: float, steps: bool) -> list[Row]:
+    """The view of one accounting record as of time ``at`` (empty if the
+    database does not know it yet).
+
+    As on turso, the job row gets its final state and End as soon as the
+    job enters COMPLETING; the .batch step stays RUNNING until the job's
+    processes are gone, the .extern step ends with the job."""
+    shown = None
+    for when, st in rec["history"]:
+        if when <= at:
+            shown = st
+        else:
+            break
+    if shown is None:
         return []
-    # slurmdbd sees the base state; COMPLETING is still RUNNING there.
-    if state == "COMPLETING":
-        state = "RUNNING"
-    end = job.end_time if job.end_time is not None and job.end_time <= at else None
-    rows = [Row(job, None, state, end)]
-    started = job.start_time is not None and job.start_time <= at
-    if steps and started:
-        rows.append(Row(job, "batch", state, end))
-        rows.append(Row(job, "extern", "COMPLETED" if end else "RUNNING", end))
+    if shown == "COMPLETING":
+        shown = rec["final"]
+    elif shown == "CONFIGURING":
+        shown = "RUNNING"
+    start = _visible(rec["start"], at)
+    acct_end = _visible(rec["acct_end"], at)
+    rows = [Row(job, rec, None, shown, start, acct_end)]
+    if steps and start is not None:
+        end = _visible(rec["end"], at)
+        batch = shown if end is not None else "RUNNING"
+        rows.append(Row(job, rec, "batch", batch, start, end))
+        extern = "COMPLETED" if end is not None else "RUNNING"
+        rows.append(Row(job, rec, "extern", extern, start, end))
     return rows
 
 
@@ -237,19 +260,26 @@ def main(argv: list[str]) -> int:
             continue
         if users and job.user not in users:
             continue
-        job_rows = rows_for(job, at, steps=not opts.allocations)
-        if not job_rows:
-            continue
-        main_row = job_rows[0]
-        # The time window: the job was known before `end` and had not
-        # ended before `start`.
-        if job.submit_time > end:
-            continue
-        if main_row.end is not None and main_row.end < start:
-            continue
-        if states and main_row.state not in states:
-            continue
-        rows.extend(job_rows)
+        # One record per run of a requeued job; without -D only the most
+        # recent one the database knows.
+        views = [
+            v
+            for rec in [*job.runs, job.acct_record()]
+            if (v := rows_for(job, rec, at, steps=not opts.allocations))
+        ]
+        if not opts.duplicates:
+            views = views[-1:]
+        for job_rows in views:
+            main_row = job_rows[0]
+            # The time window: the record was known before `end` and had
+            # not ended before `start`.
+            if main_row.rec["submit"] > end:
+                continue
+            if main_row.end is not None and main_row.end < start:
+                continue
+            if states and main_row.state not in states:
+                continue
+            rows.extend(job_rows)
 
     lines = []
     if opts.parsable or opts.parsable2:

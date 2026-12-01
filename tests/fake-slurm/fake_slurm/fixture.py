@@ -54,14 +54,19 @@ class FakeSlurm:
     ``root`` must be a fresh directory under the test's tmp dir (never
     /tmp itself). Config fields can be passed as keyword arguments.
     Always call :meth:`shutdown` (the pytest fixture does), which kills
-    every runner and job process of this instance.
+    every runner and job process of this instance. The creating process is
+    the instance's owner: if it dies without a shutdown, the runners kill
+    their jobs and exit by themselves (``owner=False`` turns that off).
     """
 
-    def __init__(self, root: Path, **config: Any) -> None:
+    def __init__(self, root: Path, *, owner: bool = True, **config: Any) -> None:
         self.root = Path(root)
         self.state_dir = self.root / "state"
         self.bin_dir = install_bin(self.root / "bin")
         cfg = Config()
+        if owner:
+            cfg.owner_pid = os.getpid()
+            cfg.owner_start = procs.starttime(os.getpid())
         for key, value in config.items():
             if not hasattr(cfg, key):
                 raise FakeSlurmError(f"unknown config key {key}")
@@ -186,16 +191,33 @@ class FakeSlurm:
             time.sleep(0.02)
 
     def _request(self, job_id: int, request: str) -> None:
+        """Queue a request for the job's runner. Refused while the job is
+        PENDING or has ended; queued while it is CONFIGURING (carried out
+        once it runs)."""
         with self.state.locked_job(job_id) as job:
+            if job.state == "PENDING" or job.ended:
+                raise FakeSlurmError(f"job {job_id} is {job.state}")
             job.requests.append(request)
 
     def preempt(self, job_id: int) -> None:
-        """Preempt a running job (SIGTERM all, KillWait, PREEMPTED)."""
+        """Preempt a running job: SIGTERM all, SIGKILL after KillWait, then
+        PREEMPTED, or requeued if the job is requeueable."""
         self._request(job_id, "preempt")
 
-    def node_fail(self, job_id: int) -> None:
-        """Fail the node: SIGKILL every process at once, NODE_FAIL."""
-        self._request(job_id, "node_fail")
+    def requeue(self, job_id: int) -> None:
+        """Requeue a running job (like ``scontrol requeue``; the old run's
+        record says REQUEUED). Only for requeueable jobs."""
+        if not self.job(job_id).requeue:
+            raise FakeSlurmError(f"job {job_id} is not requeueable")
+        self._request(job_id, "requeue")
+
+    def node_fail(self, job_id: int, kill_after: float | None = 0.0) -> None:
+        """Fail the node: state NODE_FAIL at once. The job's processes are
+        killed with SIGKILL ``kill_after`` Slurm seconds later (default: at
+        once; None: never, i.e. only at shutdown). With an immediate kill a
+        requeueable job is requeued; otherwise it stays NODE_FAIL."""
+        arg = "never" if kill_after is None else repr(self.real(kill_after))
+        self._request(job_id, f"node_fail:{arg}")
 
     def suspend(self, job_id: int) -> None:
         self._request(job_id, "suspend")
