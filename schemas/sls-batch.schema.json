@@ -1,0 +1,379 @@
+{
+  "$defs": {
+    "Output": {
+      "additionalProperties": false,
+      "description": "A file or directory path of a task (outputs; inputs in `.tasks.json`).",
+      "properties": {
+        "is_directory": {
+          "description": "A `directory()` output, deleted with `rm -rf`.",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "Relative to the task's `workdir`, or absolute.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "is_directory"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "Task": {
+      "additionalProperties": false,
+      "description": "One task (plan §3.1 `tasks[]`). The worker runs `executable` with\n`argv[0] = argv0` and either the arguments `args`, or the single\nargument `script_file`.",
+      "oneOf": [
+        {
+          "properties": {
+            "args": {
+              "type": "array"
+            }
+          },
+          "required": [
+            "args"
+          ]
+        },
+        {
+          "properties": {
+            "script_file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "script_file"
+          ]
+        }
+      ],
+      "properties": {
+        "admission_mem_bytes": {
+          "description": "The memory admission reserves for the task (Q5: the kill limit by\ndefault; ≤ `mem_limit_bytes`).",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "args": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "argv0": {
+          "type": "string"
+        },
+        "env_prepend": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Variables to prefix, as a `:`-separated search path: the worker sets\n`NAME=<value>:<inherited value>`, or `NAME=<value>` if the variable is\nunset or empty in the worker's environment. Used for a conda env's\n`PATH` (`{\"PATH\": \"<env>/bin\"}`), whose inherited value is known only\non the compute node. Values are literal.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "env_set": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Variables to set; values are literal. Duplicate keys are an error.",
+          "type": "object"
+        },
+        "env_unset": {
+          "description": "Variables to remove.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "executable": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/TaskKind"
+        },
+        "logs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mem_limit_bytes": {
+          "description": "The kill limit for the task's memory (RssAnon + RssShmem + VmSwap).",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "order": {
+          "description": "The admission order computed by `plan` (smaller first).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outputs": {
+          "items": {
+            "$ref": "#/$defs/Output"
+          },
+          "type": "array"
+        },
+        "planned_time_s": {
+          "description": "The planned (expected) wall time, used by admission.",
+          "format": "double",
+          "type": "number"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "script_file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "threads": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "time_limit_s": {
+          "description": "The kill limit for the task's wall time.",
+          "format": "double",
+          "type": "number"
+        },
+        "workdir": {
+          "description": "The absolute working directory of the workflow.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "rule",
+        "kind",
+        "workdir",
+        "executable",
+        "argv0",
+        "env_set",
+        "env_unset",
+        "outputs",
+        "logs",
+        "threads",
+        "mem_limit_bytes",
+        "admission_mem_bytes",
+        "time_limit_s",
+        "planned_time_s",
+        "order"
+      ],
+      "type": "object"
+    },
+    "TaskId": {
+      "description": "task id (<snakemake jobid>-<try>, try >= 1)",
+      "pattern": "^(0|[1-9][0-9]*)-[1-9][0-9]*$",
+      "type": "string"
+    },
+    "TaskKind": {
+      "description": "How a task's command was built (plan §3.2).",
+      "oneOf": [
+        {
+          "const": "shell",
+          "description": "The rendered shell command of a `shell:` rule.",
+          "type": "string"
+        },
+        {
+          "const": "fallback",
+          "description": "A Snakemake call that runs this one job (`run:`, `script:`, …).",
+          "type": "string"
+        }
+      ]
+    },
+    "WorkerName": {
+      "description": "worker name (sls-<run-id>-<seq>)",
+      "pattern": "^sls-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}-(0|[1-9][0-9]*)$",
+      "type": "string"
+    },
+    "WorkerSpec": {
+      "additionalProperties": false,
+      "description": "The worker as submitted (plan §3.1 `worker`).",
+      "properties": {
+        "admission_cores": {
+          "description": "The cores the worker may hand out to tasks (the simulated peak,\n≤ `cores`).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "admission_mem_bytes": {
+          "description": "The memory the worker may hand out to tasks (the simulated peak,\n≤ `mem_bytes`).",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cores": {
+          "description": "`--cpus-per-task`.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fsync_interval_s": {
+          "description": "The manifest is fsynced at least this often.",
+          "format": "double",
+          "type": "number"
+        },
+        "grace_s": {
+          "description": "The `--signal=B:USR1@<grace>` lead time.",
+          "format": "double",
+          "type": "number"
+        },
+        "io_buffer_bytes": {
+          "description": "The bound of each per-task stdout/stderr buffer.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kill_delay_s": {
+          "description": "Delay between SIGTERM and SIGKILL at a task's time limit (default\n[`WorkerSpec::DEFAULT_KILL_DELAY_S`]; tests scale it down).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "mem_bytes": {
+          "description": "`--mem`, in bytes (a whole number of MiB).",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "memory_events_path": {
+          "description": "Override of the cgroup `memory.events` path (tests).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "$ref": "#/$defs/WorkerName",
+          "description": "`sls-<run_id>-<seq>`, also the Slurm job name."
+        },
+        "per_task_tmpdir": {
+          "description": "One TMPDIR per task instead of one per worker.",
+          "type": "boolean"
+        },
+        "plugin_version": {
+          "description": "The version of the plugin that wrote the batch (= binary version).",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId"
+        },
+        "seq": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sigterm_wait_s": {
+          "description": "After a SIGTERM to the worker, how long it waits for its tasks before\nSIGKILL (default [`WorkerSpec::DEFAULT_SIGTERM_WAIT_S`], below Slurm's\nKillWait of 30 s).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "term_lead_kill_delay_s": {
+          "description": "Delay between SIGTERM and SIGKILL at walltime − `term_lead_s`\n(default [`WorkerSpec::DEFAULT_TERM_LEAD_KILL_DELAY_S`]).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "term_lead_s": {
+          "description": "The worker interrupts its tasks at walltime − `term_lead_s`.",
+          "format": "double",
+          "type": "number"
+        },
+        "walltime_s": {
+          "description": "`--time`, in seconds: a whole number of minutes.",
+          "format": "double",
+          "type": "number"
+        },
+        "watchdog_interval_s": {
+          "description": "The period of the memory/time watchdog (0.5 s by default).",
+          "format": "double",
+          "type": "number"
+        },
+        "worker_creates_dirs": {
+          "description": "Whether the worker creates the parent dirs of outputs and logs\n(Q1, provisional default false: the plugin creates them).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "seq",
+        "run_id",
+        "cores",
+        "mem_bytes",
+        "admission_cores",
+        "admission_mem_bytes",
+        "walltime_s",
+        "grace_s",
+        "term_lead_s",
+        "plugin_version",
+        "watchdog_interval_s",
+        "fsync_interval_s",
+        "worker_creates_dirs",
+        "per_task_tmpdir",
+        "io_buffer_bytes"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "`batch.json`.",
+  "properties": {
+    "format": {
+      "const": "sls-batch",
+      "type": "string"
+    },
+    "tasks": {
+      "description": "At least one task. Their `order`s are distinct.",
+      "items": {
+        "$ref": "#/$defs/Task"
+      },
+      "type": "array"
+    },
+    "version": {
+      "const": 1,
+      "type": "integer"
+    },
+    "worker": {
+      "$ref": "#/$defs/WorkerSpec"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "worker",
+    "tasks"
+  ],
+  "title": "sls-batch: batch.json of one worker",
+  "type": "object"
+}

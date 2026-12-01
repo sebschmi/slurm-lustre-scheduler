@@ -8,6 +8,12 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+libc.workspace = true
+sls-admission.workspace = true
+sls-schema.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

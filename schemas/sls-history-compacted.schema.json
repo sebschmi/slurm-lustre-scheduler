@@ -1,0 +1,57 @@
+{
+  "$defs": {
+    "RunId": {
+      "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "`history/<rule>/compacted.json`: names the current compacted file(s).\nReplaced by write + rename.",
+  "properties": {
+    "files": {
+      "description": "File names in `history/<rule>/` (no directories).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "format": {
+      "const": "sls-history-compacted",
+      "type": "string"
+    },
+    "obsolete": {
+      "description": "Earlier compacted files that the next compaction deletes (a reader\nholding the previous pointer may still read them).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "rule": {
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "type": "integer"
+    },
+    "written_at": {
+      "format": "double",
+      "type": "number"
+    },
+    "written_by": {
+      "$ref": "#/$defs/RunId"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "rule",
+    "files",
+    "obsolete",
+    "written_at",
+    "written_by"
+  ],
+  "title": "sls-history-compacted: history/<rule>/compacted.json",
+  "type": "object"
+}

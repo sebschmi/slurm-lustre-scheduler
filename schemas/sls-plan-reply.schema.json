@@ -1,0 +1,522 @@
+{
+  "$defs": {
+    "Distribution": {
+      "additionalProperties": false,
+      "description": "A predicted distribution: mean and median on the natural scale\n(seconds or bytes), `sd_log` on the log scale.",
+      "properties": {
+        "mean": {
+          "format": "double",
+          "type": "number"
+        },
+        "median": {
+          "format": "double",
+          "type": "number"
+        },
+        "sd_log": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "mean",
+        "median",
+        "sd_log"
+      ],
+      "type": "object"
+    },
+    "PackReason": {
+      "description": "Which holding rule produced a worker (plan §4.1).",
+      "enum": [
+        "full",
+        "hold_time",
+        "nothing_more",
+        "long_run",
+        "calibration"
+      ],
+      "type": "string"
+    },
+    "PackedTask": {
+      "additionalProperties": false,
+      "description": "A task in a planned worker; the values go into `batch.json`.",
+      "properties": {
+        "admission_mem_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mem_limit_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "order": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "planned_time_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "time_limit_s": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "task_id",
+        "time_limit_s",
+        "mem_limit_bytes",
+        "admission_mem_bytes",
+        "planned_time_s",
+        "order"
+      ],
+      "type": "object"
+    },
+    "PackedWorker": {
+      "additionalProperties": false,
+      "description": "A planned worker (U7).",
+      "properties": {
+        "admission_cores": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "admission_mem_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cores": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mem_bytes": {
+          "description": "`--mem`: the admission memory plus the worker overhead.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "$ref": "#/$defs/PackReason"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/PackedTask"
+          },
+          "type": "array"
+        },
+        "walltime_s": {
+          "description": "A whole number of minutes, in seconds.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "cores",
+        "mem_bytes",
+        "admission_cores",
+        "admission_mem_bytes",
+        "walltime_s",
+        "reason",
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "Prediction": {
+      "additionalProperties": false,
+      "description": "A prediction for one task (plan §5.1).",
+      "properties": {
+        "admission_mem_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cold_start": {
+          "description": "No history for the rule: from Snakemake's resources.",
+          "type": "boolean"
+        },
+        "mem": {
+          "$ref": "#/$defs/Distribution"
+        },
+        "mem_limit_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "planned_time_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "time": {
+          "$ref": "#/$defs/Distribution"
+        },
+        "time_limit_s": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "time_limit_s",
+        "mem_limit_bytes",
+        "planned_time_s",
+        "admission_mem_bytes",
+        "time",
+        "mem",
+        "cold_start"
+      ],
+      "type": "object"
+    },
+    "StateChange": {
+      "description": "A change of the co-process's state, reported by `pack` so that the\nplugin can keep its replay mirror (the `calibration` request and the\n`packable_since` of `add`) without re-implementing the holding rules.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Rule 5 drew a calibration sample for a group.",
+          "properties": {
+            "change": {
+              "const": "calibration_sampled",
+              "type": "string"
+            },
+            "factor_group": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "rule": {
+              "type": "string"
+            },
+            "sample": {
+              "items": {
+                "$ref": "#/$defs/TaskId"
+              },
+              "type": "array"
+            },
+            "started_at": {
+              "format": "double",
+              "type": "number"
+            },
+            "version_hash": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "change",
+            "rule",
+            "version_hash",
+            "sample",
+            "started_at"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The group's calibration completed (sample collected or max wait).",
+          "properties": {
+            "at": {
+              "format": "double",
+              "type": "number"
+            },
+            "change": {
+              "const": "calibration_done",
+              "type": "string"
+            },
+            "factor_group": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "rule": {
+              "type": "string"
+            },
+            "version_hash": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "change",
+            "rule",
+            "version_hash",
+            "at"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A held task became packable (`packable_since` set) or stopped being\npackable (absent).",
+          "properties": {
+            "change": {
+              "const": "packable_since",
+              "type": "string"
+            },
+            "packable_since": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "task_id": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "change",
+            "task_id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TaskId": {
+      "description": "task id (<snakemake jobid>-<try>, try >= 1)",
+      "pattern": "^(0|[1-9][0-9]*)-[1-9][0-9]*$",
+      "type": "string"
+    },
+    "TaskPrediction": {
+      "additionalProperties": false,
+      "properties": {
+        "prediction": {
+          "$ref": "#/$defs/Prediction"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "task_id",
+        "prediction"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A reply line (`plan --serve` → plugin).",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "binary_version": {
+          "type": "string"
+        },
+        "format": {
+          "const": "sls-plan-reply",
+          "type": "string"
+        },
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "hello",
+          "type": "string"
+        },
+        "version": {
+          "const": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "op",
+        "format",
+        "version",
+        "id",
+        "binary_version"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The predictions of the added tasks.",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "add",
+          "type": "string"
+        },
+        "predictions": {
+          "items": {
+            "$ref": "#/$defs/TaskPrediction"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "predictions"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "changed_predictions": {
+          "description": "Held tasks whose prediction changed since it was last sent.",
+          "items": {
+            "$ref": "#/$defs/TaskPrediction"
+          },
+          "type": "array"
+        },
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model_token": {
+          "description": "Opaque; compared only for inequality.",
+          "type": "string"
+        },
+        "op": {
+          "const": "pack",
+          "type": "string"
+        },
+        "state_changes": {
+          "description": "Changes of the co-process's state that the plugin mirrors for a\nreplay (R14): calibration decisions and packable-since times.",
+          "items": {
+            "$ref": "#/$defs/StateChange"
+          },
+          "type": "array"
+        },
+        "workers": {
+          "items": {
+            "$ref": "#/$defs/PackedWorker"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "workers",
+        "changed_predictions",
+        "model_token",
+        "state_changes"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The ids the co-process did not know (the plugin sends `add`).",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "release",
+          "type": "string"
+        },
+        "unknown": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "unknown"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "predict",
+          "type": "string"
+        },
+        "prediction": {
+          "$ref": "#/$defs/Prediction"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "prediction"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "ack",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "id"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The request failed; `id` is absent if the line was unreadable.",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "message": {
+          "type": "string"
+        },
+        "op": {
+          "const": "error",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "message"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "sls-plan-reply: one reply line"
+}

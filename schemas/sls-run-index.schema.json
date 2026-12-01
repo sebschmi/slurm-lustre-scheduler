@@ -1,0 +1,264 @@
+{
+  "$defs": {
+    "RunId": {
+      "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "SlurmJobId": {
+      "description": "Slurm job id (decimal)",
+      "pattern": "^(0|[1-9][0-9]*)$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "An event line of a run index. Each one is a single `write()` plus\n`fsync`. `seq` names a worker of this run, unless a `run_id` is given.",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "description": "Written before `sbatch`.",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "submitting",
+          "type": "string"
+        },
+        "seq": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "event",
+        "at",
+        "seq"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "`sbatch` returned the id, or the existence check found the job.\n`run_id` is given for a worker of another run (an adopted one).",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "submitted",
+          "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seq": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slurm_job_id": {
+          "$ref": "#/$defs/SlurmJobId"
+        }
+      },
+      "required": [
+        "event",
+        "at",
+        "seq",
+        "slurm_job_id"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The existence check found no job: its tasks are released. `run_id`\nas for `submitted`.",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "abandoned",
+          "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seq": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "event",
+        "at",
+        "seq"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The worker's results were collected. `run_id` is given for a worker\nof another run that this run adopted.",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "collected",
+          "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seq": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "event",
+        "at",
+        "seq"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The run was cancelled (Ctrl-C, `cancel_jobs`).",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "cancelled",
+          "type": "string"
+        }
+      },
+      "required": [
+        "event",
+        "at"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "This run adopted a worker of a dead run.",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "adopted",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId"
+        },
+        "seq": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slurm_job_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlurmJobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "event",
+        "at",
+        "run_id",
+        "seq"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Heartbeat (heartbeat liveness only), every 5 min.",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "alive",
+          "type": "string"
+        }
+      },
+      "required": [
+        "event",
+        "at"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The run ended; `recovered_by` when another run wrote it.",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "ended",
+          "type": "string"
+        },
+        "recovered_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "event",
+        "at"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "sls-run-index: event line of runs/<run-id>.jsonl"
+}

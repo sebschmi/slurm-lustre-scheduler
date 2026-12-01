@@ -2,7 +2,7 @@
 //! Snakemake executor plugin. CLI glue only; the work is done by the
 //! `sls-*` library crates.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -10,6 +10,9 @@ use clap::{Parser, Subcommand};
 /// Exit code of subcommands that are not implemented yet: `EX_UNAVAILABLE`
 /// from sysexits.h (clap uses 2 for usage errors).
 const EXIT_NOT_IMPLEMENTED: u8 = 69;
+
+/// Exit code of `check` for an invalid or unreadable file.
+const EXIT_INVALID: u8 = 1;
 
 #[derive(Debug, Parser)]
 #[command(name = "slurm-lustre-scheduler", version, about)]
@@ -36,9 +39,16 @@ enum Command {
         worker_dir: PathBuf,
     },
     /// Validate a file of any slurm-lustre-scheduler format (for debugging).
+    /// The format is detected from its `format`/`version` envelope. Exit
+    /// status 0: valid, 1: invalid.
     Check {
-        /// The file to validate.
-        file: PathBuf,
+        /// Print one JSON object per file (valid, format, error kind and
+        /// line, torn lines, canonical lines) instead of a summary.
+        #[arg(long)]
+        json: bool,
+        /// The files to validate.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
     /// Import existing runtime and memory measurements into the history, so
     /// a pipeline can start with warm predictions.
@@ -62,11 +72,76 @@ impl Command {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    eprintln!(
-        "slurm-lustre-scheduler {}: not implemented yet",
-        cli.command.name()
-    );
-    ExitCode::from(EXIT_NOT_IMPLEMENTED)
+    match &cli.command {
+        Command::Check { json, files } => {
+            let mut all_valid = true;
+            for file in files {
+                all_valid &= check(file, *json);
+            }
+            if all_valid {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(EXIT_INVALID)
+            }
+        }
+        Command::Run { worker_dir } => {
+            ExitCode::from(u8::try_from(sls_worker::run(worker_dir)).unwrap_or(1))
+        }
+        _ => {
+            eprintln!(
+                "slurm-lustre-scheduler {}: not implemented yet",
+                cli.command.name()
+            );
+            ExitCode::from(EXIT_NOT_IMPLEMENTED)
+        }
+    }
+}
+
+/// `check <file>`: prints a summary to stdout if the file is valid, else
+/// the error to stderr; with `--json`, one JSON object to stdout. Returns
+/// whether the file is valid.
+fn check(file: &Path, json: bool) -> bool {
+    let shown = file.display();
+    let result = std::fs::read(file)
+        .map_err(|e| sls_schema::Error::new(sls_schema::ErrorKind::Io, e.to_string()))
+        .and_then(|bytes| sls_schema::check::check_bytes(&bytes));
+    if json {
+        let object = match &result {
+            Ok(summary) => serde_json::json!({
+                "file": shown.to_string(),
+                "valid": true,
+                "format": summary.format.name(),
+                "torn": summary.torn,
+                "canonical": summary.canonical,
+            }),
+            Err(error) => serde_json::json!({
+                "file": shown.to_string(),
+                "valid": false,
+                "kind": error.kind.name(),
+                "line": error.line,
+                "message": error.message,
+            }),
+        };
+        println!("{object}");
+        return result.is_ok();
+    }
+    match result {
+        Ok(summary) => {
+            println!(
+                "{shown}: valid {} version {}",
+                summary.format,
+                summary.format.version()
+            );
+            for line in &summary.lines {
+                println!("  {line}");
+            }
+            true
+        }
+        Err(error) => {
+            eprintln!("{shown}: invalid: {error}");
+            false
+        }
+    }
 }
 
 #[cfg(test)]

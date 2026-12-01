@@ -1,0 +1,224 @@
+{
+  "$defs": {
+    "Output": {
+      "additionalProperties": false,
+      "description": "A file or directory path of a task (outputs; inputs in `.tasks.json`).",
+      "properties": {
+        "is_directory": {
+          "description": "A `directory()` output, deleted with `rm -rf`.",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "Relative to the task's `workdir`, or absolute.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "is_directory"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "Sha256Hex": {
+      "description": "SHA-256 digest (64 lower-case hex digits)",
+      "pattern": "^[0-9a-f]{64}$",
+      "type": "string"
+    },
+    "TaskId": {
+      "description": "task id (<snakemake jobid>-<try>, try >= 1)",
+      "pattern": "^(0|[1-9][0-9]*)-[1-9][0-9]*$",
+      "type": "string"
+    },
+    "TaskKind": {
+      "description": "How a task's command was built (plan §3.2).",
+      "oneOf": [
+        {
+          "const": "shell",
+          "description": "The rendered shell command of a `shell:` rule.",
+          "type": "string"
+        },
+        {
+          "const": "fallback",
+          "description": "A Snakemake call that runs this one job (`run:`, `script:`, …).",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskPaths": {
+      "additionalProperties": false,
+      "description": "One task of a worker: its paths (absolute and lexically normalized) and\nthe history identity of the run, so that recovery can write history\nrecords for orphans (plan §2 step 7) without the Snakemake job.",
+      "properties": {
+        "attempt": {
+          "description": "Snakemake's attempt (≥ 1).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "factor_group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inputs": {
+          "description": "`directory()` inputs have `is_directory` (conflict subtrees).",
+          "items": {
+            "$ref": "#/$defs/Output"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/TaskKind"
+        },
+        "logs": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "outputs": {
+          "items": {
+            "$ref": "#/$defs/Output"
+          },
+          "type": "array"
+        },
+        "params": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "shellcmd_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Sha256Hex"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`sha256(job.shellcmd)` as rendered in `run_jobs`; `shell` tasks only\n(fallback orphans are never reused)."
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "threads": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version_first_seen": {
+          "format": "double",
+          "type": "number"
+        },
+        "version_hash": {
+          "description": "The history identity (as in `HistoryRecord`).",
+          "type": "string"
+        },
+        "wildcards": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "task_id",
+        "rule",
+        "kind",
+        "outputs",
+        "logs",
+        "inputs",
+        "version_hash",
+        "version_first_seen",
+        "wildcards",
+        "params",
+        "attempt",
+        "threads"
+      ],
+      "type": "object"
+    },
+    "WorkerName": {
+      "description": "worker name (sls-<run-id>-<seq>)",
+      "pattern": "^sls-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}-(0|[1-9][0-9]*)$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "`runs/<run-id>/<seq>.tasks.json`: the paths and command hash of every\ntask of a worker, written before `sbatch` and kept out of the index\n(R18). Recovery uses it for the conflict map and the orphan match map.",
+  "properties": {
+    "format": {
+      "const": "sls-tasks",
+      "type": "string"
+    },
+    "run_id": {
+      "$ref": "#/$defs/RunId"
+    },
+    "seq": {
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "tasks": {
+      "items": {
+        "$ref": "#/$defs/TaskPaths"
+      },
+      "type": "array"
+    },
+    "version": {
+      "const": 1,
+      "type": "integer"
+    },
+    "worker": {
+      "$ref": "#/$defs/WorkerName"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "run_id",
+    "seq",
+    "worker",
+    "tasks"
+  ],
+  "title": "sls-tasks: runs/<run-id>/<seq>.tasks.json",
+  "type": "object"
+}
