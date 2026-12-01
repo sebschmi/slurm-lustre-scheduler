@@ -6,6 +6,8 @@ the first status cycle) and locating the binary. Submitting and collecting
 workers is implemented in part P6 (see docs/plan.md §1.1).
 """
 
+import sys
+import threading
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,7 @@ from snakemake_interface_executor_plugins.jobs import JobExecutorInterface
 from snakemake_interface_executor_plugins.settings import SharedFSUsage
 
 from .binary import locate_binary
+from .profile_check import check_profiles
 from .selftest import run_scheduler_selftest, run_selftest
 from .settings import (
     SNAKEMAKE_DEFAULT_SECONDS_BETWEEN_STATUS_CHECKS,
@@ -86,17 +89,33 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
 
     settings: ParsedSettings
     binary: Path
-    # Class-level default: check_active_jobs may run before __post_init__
-    # finishes (Snakemake starts the status thread first).
     _scheduler_checked: bool = False
 
+    def __init__(self, workflow: Any, logger: Any) -> None:
+        # RemoteExecutor.__init__ starts the status thread before it calls
+        # __post_init__, so check_active_jobs can run before start-up has
+        # finished. Status cycles do nothing until _ready is set.
+        self._ready = threading.Event()
+        super().__init__(workflow, logger)
+
     def __post_init__(self) -> None:
+        try:
+            self._start_up()
+        except WorkflowError as e:
+            # Snakemake prints the frames of a plugin exception; a settings or
+            # start-up error is the user's to fix, so keep only the message.
+            raise WorkflowError(str(e)) from None
+        self._ready.set()
+
+    def _start_up(self) -> None:
         settings = self.workflow.executor_settings
         if not isinstance(settings, ExecutorSettings):
             raise WorkflowError(
                 "The slurm-lustre executor got no settings of its own type."
             )
+        check_profiles(sys.argv[1:], Path(self.workflow.workdir_init))
         self.settings = parse_settings(settings)
+        self.settings.check_rule_names(rule.name for rule in self.workflow.rules)
         check_refusals(
             self.workflow.remote_execution_settings, self.workflow.storage_settings
         )
@@ -116,6 +135,11 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
     async def check_active_jobs(
         self, active_jobs: list[SubmittedJobInfo]
     ) -> AsyncGenerator[SubmittedJobInfo, None]:
+        if not self._ready.is_set():
+            # Start-up has not finished: change nothing.
+            for job_info in active_jobs:
+                yield job_info
+            return
         self._first_cycle()
         # Nothing is ever submitted yet, so nothing can finish.
         for job_info in active_jobs:

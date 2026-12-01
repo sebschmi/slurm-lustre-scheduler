@@ -19,7 +19,17 @@ Per-rule settings are strings in the *rule map* format::
 
 i.e. ``;``-separated entries of ``<rule>:<comma-separated names>``. Whitespace
 around names is ignored, and an entry with no names (``rule_a:``) maps the rule
-to an empty list. Rule lists (``shared_dirs_ok``) are comma-separated rule names.
+to an empty list. Rule lists (``shared_dirs_ok``) and pattern lists
+(``fatal_pending_reasons``) are comma-separated.
+
+In a profile they must be quoted YAML strings::
+
+    slurm-lustre-input-wildcards: "tsalign:pair_a,pair_b;fpa_scan:pair_a,pair_b"
+
+Snakemake's profile loader silently drops a YAML mapping for a plugin key and
+replaces an empty string by the profile directory's path. So an empty value is
+written as the sentinel ``none`` (:data:`NONE_SENTINEL`), and
+:mod:`.profile_check` reports mappings and empty strings in profiles.
 
 Note: this module must not use ``from __future__ import annotations`` or
 ``X | None``: Snakemake's settings parser inspects the field types at runtime
@@ -28,7 +38,7 @@ and only understands plain types and ``typing.Optional``.
 
 import fnmatch
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Optional, TypeVar
@@ -40,6 +50,14 @@ from snakemake_interface_executor_plugins.settings import (
 )
 
 T = TypeVar("T")
+
+# Explicitly empty value of a list or map setting (an empty string does not
+# survive Snakemake's profile loader).
+NONE_SENTINEL = "none"
+_PROFILE_HINT = (
+    " In a profile, write the value as a quoted string such as "
+    "'rule:a,b;rule2:c', and an empty value as none."
+)
 
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PATTERN_RE = re.compile(r"^[A-Za-z0-9_*?\[\]-]+$")
@@ -82,8 +100,8 @@ def _setting(
 class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
     """Settings of the slurm-lustre executor plugin.
 
-    Durations are in seconds, memory sizes in GB (10^9 bytes), unless the name
-    says otherwise. See docs/plan.md for the behaviour behind each setting.
+    Durations are in seconds; memory sizes are in GiB or MiB (binary units) as
+    the name says, or in bytes. See docs/plan.md for the behaviour behind each setting.
     """
 
     # --- Files and the binary -------------------------------------------------
@@ -154,8 +172,8 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "Comma-separated Slurm pending reasons (shell-style patterns) that can "
         "never resolve: a worker pending for one of them is cancelled and its "
         "jobs are reported as errors. Other pending reasons only mean waiting. "
-        "Empty: none. QOSMax*PerJob* covers Slurm's QOSMax...PerJob and "
-        "QOSMax...PerJobLimit reasons.",
+        "none: no reason is fatal. QOSMax*PerJob* covers Slurm's QOSMax...PerJob "
+        "and QOSMax...PerJobLimit reasons. In a profile, quote the value.",
     )
     constraint: str = _setting(
         "ukko&c",
@@ -245,9 +263,9 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "has more threads.",
         minimum=1,
     )
-    worker_mem_gb: int = _setting(
+    worker_mem_gib: int = _setting(
         64,
-        "Admission memory of a default worker in GB. A worker gets more when "
+        "Admission memory of a default worker in GiB. A worker gets more when "
         "one of its tasks has a larger limit.",
         minimum=1,
     )
@@ -256,18 +274,19 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "Largest worker in cores. Jobs with more threads are refused.",
         minimum=1,
     )
-    max_worker_mem_gb: int = _setting(
+    max_worker_mem_gib: int = _setting(
         500,
-        "Largest worker --mem in GB. Initial memory limits are clamped below "
-        "it; only a run whose escalated limit exceeds it is reported as an "
-        "error.",
+        "Largest worker --mem in GiB. Initial memory limits are clamped to it "
+        "minus the largest worker overhead; only a run whose escalated limit "
+        "exceeds that is reported as an error.",
         minimum=1,
     )
-    worker_overhead_base: int = _setting(
+    worker_overhead_base_mib: int = _setting(
         512,
-        "Base memory overhead of a worker in MB, added to its admission memory "
-        "for --mem (plus 2 x io_buffer_bytes per task, capped at 4 GB, plus "
-        "3 percent).",
+        "Base memory overhead of a worker in MiB. A worker's --mem is its "
+        "admission memory plus its overhead: this base + min(tasks, cores) x 2 x "
+        "io_buffer_bytes + 3 percent of the admission memory, at most 4 GiB + 3 "
+        "percent of max_worker_mem_gib (19 GiB by default).",
         minimum=0,
     )
     max_tasks_per_worker: int = _setting(
@@ -307,7 +326,7 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
     shared_dirs_ok: Optional[str] = _setting(
         None,
         "Comma-separated rules whose jobs are exempt from the directory "
-        "conflict check.",
+        "conflict check, e.g. 'rule_a,rule_b'. none or unset: no rule.",
         question="Q2",
     )
 
@@ -332,19 +351,22 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
     )
     input_wildcards: Optional[str] = _setting(
         None,
-        "Per rule, the wildcards that identify the input of a run, as "
-        "'rule:wc1,wc2;rule2:wc3'. Default: no input part.",
+        "Per rule, the wildcards that identify the input of a run, as one "
+        "string 'rule:wc1,wc2;rule2:wc3' (in a profile: a quoted string, not a "
+        "YAML mapping). none or unset: no input part.",
     )
     version_inputs: Optional[str] = _setting(
         None,
         "Per rule, the named inputs whose file content hash is the code "
-        "version, as 'rule:input1,input2;rule2:input3'. Default: hash of the "
-        "shell template and the conda env file.",
+        "version, as one string 'rule:input1,input2;rule2:input3' (in a "
+        "profile: a quoted string, not a YAML mapping). none or unset: hash of "
+        "the shell template and the conda env file.",
     )
     version_factor_by: Optional[str] = _setting(
         None,
-        "Per rule, the wildcards that split the code-version factor, as "
-        "'rule:wc1;rule2:wc2,wc3'. Default: one factor per rule.",
+        "Per rule, the wildcards that split the code-version factor, as one "
+        "string 'rule:wc1;rule2:wc2,wc3' (in a profile: a quoted string, not a "
+        "YAML mapping). none or unset: one factor per rule.",
     )
     max_limit_retries: int = _setting(
         5,
@@ -384,6 +406,25 @@ class ParsedSettings:
         raw = self.raw
         return raw.max_walltime - raw.signal_grace - USR1_EARLY_MARGIN_S - raw.term_lead
 
+    def check_rule_names(self, workflow_rules: Iterable[str]) -> None:
+        """Reject rule names in per-rule settings that the workflow lacks."""
+        known = set(workflow_rules)
+        problems = []
+        for setting, names in (
+            ("input_wildcards", self.input_wildcards.keys()),
+            ("version_inputs", self.version_inputs.keys()),
+            ("version_factor_by", self.version_factor_by.keys()),
+            ("shared_dirs_ok", self.shared_dirs_ok),
+        ):
+            unknown = sorted(set(names) - known)
+            if unknown:
+                problems.append(f"{setting}: {', '.join(unknown)}")
+        if problems:
+            raise WorkflowError(
+                "Settings of the slurm-lustre executor name rules that are not "
+                "in the workflow (" + "; ".join(problems) + ")."
+            )
+
     def is_fatal_pending_reason(self, reason: str) -> bool:
         """Whether a Slurm pending reason can never resolve (plan §1.1)."""
         return any(
@@ -396,26 +437,33 @@ def _check_name(name: str, setting: str, what: str) -> str:
     if not _NAME_RE.match(name):
         raise WorkflowError(
             f"Invalid {what} {name!r} in setting slurm-lustre {setting}: "
-            "expected a Python identifier."
+            "expected a Python identifier." + _PROFILE_HINT
         )
     return name
 
 
+def _is_none(value: Optional[str]) -> bool:
+    return value is None or value.strip() == NONE_SENTINEL
+
+
 def parse_rule_list(value: Optional[str], setting: str) -> frozenset[str]:
-    """Parse a comma-separated list of rule names."""
-    if value is None:
+    """Parse a comma-separated list of rule names (``none``: empty)."""
+    if value is None or _is_none(value):
         return frozenset()
     names = [part.strip() for part in value.split(",")]
     return frozenset(_check_name(name, setting, "rule name") for name in names if name)
 
 
 def parse_pattern_list(value: str, setting: str) -> tuple[str, ...]:
-    """Parse a comma-separated list of shell-style patterns."""
+    """Parse a comma-separated list of shell-style patterns (``none``: empty)."""
+    if _is_none(value):
+        return ()
     patterns = tuple(part.strip() for part in value.split(",") if part.strip())
     for pattern in patterns:
         if not _PATTERN_RE.match(pattern):
             raise WorkflowError(
                 f"Invalid pattern {pattern!r} in setting slurm-lustre {setting}."
+                + _PROFILE_HINT
             )
     return patterns
 
@@ -423,7 +471,7 @@ def parse_pattern_list(value: str, setting: str) -> tuple[str, ...]:
 def parse_rule_map(value: Optional[str], setting: str) -> dict[str, tuple[str, ...]]:
     """Parse a rule map ``rule:a,b;rule2:c`` into ``{rule: (a, b), ...}``."""
     result: dict[str, tuple[str, ...]] = {}
-    if value is None:
+    if value is None or _is_none(value):
         return result
     for raw_entry in value.split(";"):
         entry = raw_entry.strip()
@@ -433,7 +481,7 @@ def parse_rule_map(value: Optional[str], setting: str) -> dict[str, tuple[str, .
         if not sep:
             raise WorkflowError(
                 f"Invalid entry {entry!r} in setting slurm-lustre {setting}: "
-                "expected '<rule>:<name>,<name>,...'."
+                "expected '<rule>:<name>,<name>,...'." + _PROFILE_HINT
             )
         rule = _check_name(rule.strip(), setting, "rule name")
         if rule in result:
@@ -488,9 +536,9 @@ def parse_settings(settings: ExecutorSettings) -> ParsedSettings:
         raise WorkflowError(
             "Setting slurm-lustre worker_cores must not exceed max_worker_cores."
         )
-    if settings.worker_mem_gb > settings.max_worker_mem_gb:
+    if settings.worker_mem_gib > settings.max_worker_mem_gib:
         raise WorkflowError(
-            "Setting slurm-lustre worker_mem_gb must not exceed max_worker_mem_gb."
+            "Setting slurm-lustre worker_mem_gib must not exceed max_worker_mem_gib."
         )
     if settings.target_worker_time > settings.max_walltime:
         raise WorkflowError(
@@ -506,6 +554,17 @@ def parse_settings(settings: ExecutorSettings) -> ParsedSettings:
         raise WorkflowError(
             "Settings slurm-lustre max_walltime - signal_grace - 60 s - term_lead "
             f"(the task time cap) must be at least {MIN_TASK_TIME_CAP_S} s."
+        )
+    if settings.walltime_extra < settings.signal_grace + USR1_EARLY_MARGIN_S:
+        raise WorkflowError(
+            "Setting slurm-lustre walltime_extra must be at least signal_grace + "
+            f"60 s ({settings.signal_grace + USR1_EARLY_MARGIN_S} s), so a worker "
+            "can finish its planned work before the walltime signal."
+        )
+    if settings.term_lead >= settings.signal_grace:
+        raise WorkflowError(
+            "Setting slurm-lustre term_lead must be below signal_grace: the worker "
+            "terminates its tasks after the walltime signal, not before."
         )
     if settings.walltime_extra >= settings.target_worker_time:
         raise WorkflowError(

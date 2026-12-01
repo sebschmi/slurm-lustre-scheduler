@@ -105,7 +105,10 @@ def test_unsupported_modes_are_refused(
 
 FIRST_CYCLE_SCRIPT = """
 import sys, time
-from snakemake_executor_plugin_slurm_lustre import executor as ex
+from snakemake_executor_plugin_slurm_lustre import executor as ex, settings
+
+# Start status cycles after 1 s and run them every second (default: 5 s).
+settings.common_settings.init_seconds_before_status_checks = 1
 
 original = ex.Executor._first_cycle
 
@@ -114,8 +117,8 @@ def first_cycle(self):
     print("SCHEDULER-CHECKED", self._scheduler_checked, flush=True)
 
 def run_jobs(self, jobs):
-    # Keep Snakemake alive past the first status cycle (5 s).
-    time.sleep(8)
+    # Keep Snakemake alive past the first status cycles.
+    time.sleep(2.5)
     raise ex.WorkflowError(ex.NOT_IMPLEMENTED)
 
 ex.Executor._first_cycle = first_cycle
@@ -139,6 +142,7 @@ def test_scheduler_selftest_runs_in_the_first_status_cycle(
     script = tmp_path / "first_cycle.py"
     script.write_text(FIRST_CYCLE_SCRIPT)
     args = ["--executor", "slurm-lustre", "--jobs", "1"]
+    args += ["--seconds-between-status-checks", "1"]
     if not wheel_installed():
         args += ["--slurm-lustre-binary", str(fake_binary)]
     env = plugin_env()
