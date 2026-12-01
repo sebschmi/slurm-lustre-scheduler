@@ -21,7 +21,7 @@
 //!   which is woken through the `main_wake` eventfd when a pipe reaches EOF
 //!   or is completely written.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -39,8 +39,17 @@ const CHUNK: usize = 64 * 1024;
 const READS_PER_EVENT: usize = 16;
 /// The token of the reader's own wake-up eventfd.
 const WAKE: u64 = 0;
-/// The buffer of a copy into a per-task file.
-const COPY_BUFFER: usize = 1 << 20;
+/// A copy into a per-task file goes in slices of at most this (S6b).
+const COPY_SLICE: usize = 1 << 20;
+
+/// Test hooks of the writer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TestHooks {
+    /// A sleep after each chunk write (a slow file system).
+    pub write_delay: Option<Duration>,
+    /// The n-th chunk write (1-based) fails (S3).
+    pub fail_write: Option<u64>,
+}
 
 /// A pipe's id.
 pub type Token = u64;
@@ -62,8 +71,19 @@ pub struct PipeStatus {
     pub extents: Vec<Extent>,
     /// The reader saw EOF: every writer of the pipe is gone.
     pub eof: bool,
-    /// EOF, and every byte was written: the extents are complete.
+    /// EOF, and every byte was handled by the writer.
     pub done: bool,
+    /// Bytes whose write failed (S3): they are in no extent, so the extents
+    /// are not complete even when `done`.
+    pub lost: u64,
+}
+
+/// The cheap part of a [`PipeStatus`] (no extents cloned, S4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    pub eof: bool,
+    pub done: bool,
+    pub lost: u64,
 }
 
 /// Appends an extent, merging it with the last one if adjacent.
@@ -151,7 +171,7 @@ impl IoHub {
     /// each write) that emulates a slow file system.
     pub fn start(
         buffer_bytes: usize,
-        write_delay: Option<Duration>,
+        hooks: TestHooks,
         main_wake: Arc<EventFd>,
         out: &Path,
         err: &Path,
@@ -197,24 +217,46 @@ impl IoHub {
                         main_wake: &main_wake,
                         files,
                         limit: buffer_bytes,
-                        write_delay,
+                        hooks,
+                        writes: 0,
                         stats: IoStats::default(),
                         failed: HashSet::new(),
+                        buffer: vec![0u8; COPY_SLICE.min(buffer_bytes.max(4096))],
                     };
+                    // Copies go in slices of at most COPY_SLICE, each
+                    // followed by up to 16 chunk writes, so a large copy
+                    // never starves the other tasks' output (S6b).
+                    let mut copies: VecDeque<CopyJob> = VecDeque::new();
                     loop {
                         while let Ok(files) = copy_rx.try_recv() {
-                            writer.copy(&files);
+                            copies.push_back(CopyJob::new(files));
                         }
-                        match rx.recv_timeout(Duration::from_millis(50)) {
-                            Ok(message) => writer.handle(message),
+                        if let Some(job) = copies.front_mut() {
+                            if writer.copy_slice(job) {
+                                copies.pop_front();
+                            }
+                        }
+                        let wait = if copies.is_empty() {
+                            Duration::from_millis(50)
+                        } else {
+                            Duration::ZERO
+                        };
+                        match rx.recv_timeout(wait) {
+                            Ok(message) => {
+                                writer.handle(message);
+                                for message in rx.try_iter().take(15) {
+                                    writer.handle(message);
+                                }
+                            }
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     }
                     // The reader is gone; the last copy requests may follow
                     // the main thread's close.
-                    for files in copy_rx {
-                        writer.copy(&files);
+                    copies.extend(copy_rx.into_iter().map(CopyJob::new));
+                    for mut job in copies {
+                        while !writer.copy_slice(&mut job) {}
                     }
                     let _ = done_tx.send(writer.stats);
                     main_wake.notify();
@@ -245,6 +287,23 @@ impl IoHub {
                 eof: true,
                 ..PipeStatus::default()
             })
+    }
+
+    /// The progress on a pipe, without its extents (a forgotten pipe counts
+    /// as done).
+    pub fn progress(&self, token: Token) -> Progress {
+        self.shared.lock().unwrap().status.get(&token).map_or(
+            Progress {
+                eof: true,
+                done: true,
+                lost: 0,
+            },
+            |s| Progress {
+                eof: s.eof,
+                done: s.done,
+                lost: s.lost,
+            },
+        )
     }
 
     /// Forgets a pipe's status (after its task's line is written).
@@ -432,10 +491,36 @@ struct Writer<'a> {
     /// `output.out`, `output.err`.
     files: [StreamFile; 2],
     limit: usize,
-    write_delay: Option<Duration>,
+    hooks: TestHooks,
+    /// Chunk writes so far.
+    writes: u64,
     stats: IoStats,
     /// Streams whose write failed (logged once).
     failed: HashSet<usize>,
+    buffer: Vec<u8>,
+}
+
+/// A copy into per-task files in progress.
+struct CopyJob {
+    files: TaskFiles,
+    /// 0: `.out`, 1: `.err`, 2: done.
+    part: usize,
+    extent: usize,
+    /// Bytes of the current extent copied.
+    within: u64,
+    target: Option<File>,
+}
+
+impl CopyJob {
+    fn new(files: TaskFiles) -> CopyJob {
+        CopyJob {
+            files,
+            part: 0,
+            extent: 0,
+            within: 0,
+            target: None,
+        }
+    }
 }
 
 impl Writer<'_> {
@@ -462,10 +547,17 @@ impl Writer<'_> {
 
     /// Appends a chunk to its stream and records its extent.
     fn chunk(&mut self, token: Token, data: &[u8]) {
+        self.writes += 1;
+        let inject = self.hooks.fail_write == Some(self.writes);
         let written = self.stream_file(token).and_then(|i| {
             let stream = &mut self.files[i];
             let offset = stream.offset;
-            match stream.file.write_all(data) {
+            let result = if inject {
+                Err(std::io::Error::other("injected write error (test hook)"))
+            } else {
+                stream.file.write_all(data)
+            };
+            match result {
                 Ok(()) => {
                     stream.offset += data.len() as u64;
                     Some(offset)
@@ -482,14 +574,15 @@ impl Writer<'_> {
                 }
             }
         });
-        if let Some(delay) = self.write_delay {
+        if let Some(delay) = self.hooks.write_delay {
             std::thread::sleep(delay);
         }
         let mut guard = self.shared.lock().unwrap();
         guard.total_pending -= data.len();
-        if let Some(offset) = written {
-            if let Some(s) = guard.status.get_mut(&token) {
-                push_extent(&mut s.extents, offset, data.len() as u64);
+        if let Some(s) = guard.status.get_mut(&token) {
+            match written {
+                Some(offset) => push_extent(&mut s.extents, offset, data.len() as u64),
+                None => s.lost += data.len() as u64,
             }
         }
         if let Some(pipe) = guard.pipes.get_mut(&token) {
@@ -503,44 +596,62 @@ impl Writer<'_> {
         }
     }
 
-    /// Writes a task's per-task files from its extents.
-    fn copy(&mut self, files: &TaskFiles) {
-        let jobs = [
-            (&files.out_path, &files.out_extents, 0usize, None),
-            (
-                &files.err_path,
-                &files.err_extents,
-                1usize,
-                files.err_text.as_deref(),
-            ),
-        ];
-        let mut buffer = vec![0u8; COPY_BUFFER.min(self.limit.max(4096))];
-        for (path, extents, stream, text) in jobs {
-            let result = (|| -> std::io::Result<()> {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut target = File::create(path)?;
-                for &(offset, length) in extents {
-                    let mut done = 0u64;
-                    while done < length {
-                        let n = (length - done).min(buffer.len() as u64) as usize;
-                        self.files[stream]
-                            .file
-                            .read_exact_at(&mut buffer[..n], offset + done)?;
-                        target.write_all(&buffer[..n])?;
-                        done += n as u64;
+    /// Copies the next slice (at most [`COPY_SLICE`]) of a job; returns
+    /// whether the job is done.
+    fn copy_slice(&mut self, job: &mut CopyJob) -> bool {
+        let mut budget = COPY_SLICE;
+        while job.part < 2 && budget > 0 {
+            let (path, extents) = if job.part == 0 {
+                (&job.files.out_path, &job.files.out_extents)
+            } else {
+                (&job.files.err_path, &job.files.err_extents)
+            };
+            let step = (|| -> std::io::Result<bool> {
+                if job.target.is_none() {
+                    if let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)?;
                     }
+                    job.target = Some(File::create(path)?);
                 }
-                if let Some(text) = text {
-                    target.write_all(text.as_bytes())?;
+                let target = job.target.as_mut().expect("open");
+                let Some(&(offset, length)) = extents.get(job.extent) else {
+                    if job.part == 1 {
+                        if let Some(text) = &job.files.err_text {
+                            target.write_all(text.as_bytes())?;
+                        }
+                    }
+                    return Ok(true);
+                };
+                let n = (length - job.within)
+                    .min(budget as u64)
+                    .min(self.buffer.len() as u64) as usize;
+                self.files[job.part]
+                    .file
+                    .read_exact_at(&mut self.buffer[..n], offset + job.within)?;
+                target.write_all(&self.buffer[..n])?;
+                budget -= n;
+                job.within += n as u64;
+                if job.within == length {
+                    job.extent += 1;
+                    job.within = 0;
                 }
-                Ok(())
+                Ok(false)
             })();
-            if let Err(e) = result {
-                crate::log(&format!("cannot write {}: {e}", path.display()));
+            let part_done = match step {
+                Ok(done) => done,
+                Err(e) => {
+                    crate::log(&format!("cannot write {}: {e}", path.display()));
+                    true
+                }
+            };
+            if part_done {
+                job.part += 1;
+                job.extent = 0;
+                job.within = 0;
+                job.target = None;
             }
         }
+        job.part >= 2
     }
 }
 

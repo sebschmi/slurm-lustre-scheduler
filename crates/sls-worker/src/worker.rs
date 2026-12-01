@@ -284,9 +284,15 @@ impl Worker {
             .and_then(|v| v.parse::<f64>().ok())
             .map(|ms| dur(ms / 1000.0));
         let buffer = usize::try_from(spec.io_buffer_bytes).unwrap_or(usize::MAX);
+        let hooks = crate::io::TestHooks {
+            write_delay,
+            fail_write: std::env::var(crate::TEST_FAIL_WRITE_ENV)
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok()),
+        };
         let io = IoHub::start(
             buffer,
-            write_delay,
+            hooks,
             wake.clone(),
             &dir.join(crate::OUTPUT_OUT_NAME),
             &dir.join(crate::OUTPUT_ERR_NAME),
@@ -391,7 +397,7 @@ impl Worker {
         let eof = [pending.out, pending.err]
             .into_iter()
             .flatten()
-            .all(|t| self.io.status(t).eof);
+            .all(|t| self.io.progress(t).eof);
         let wait = if eof { WRITER_WAIT } else { OUTPUT_WAIT };
         (pending.ended + wait).min(self.hard_deadline)
     }
@@ -514,9 +520,14 @@ impl Worker {
         // After a SIGTERM no slow reads (they could block up to 1 s each):
         // the remaining kill decisions use the status memory.
         let slow = !matches!(self.phase, Phase::Sigterm { .. });
-        self.snapshot = self
-            .tracker
-            .scan(self.me, &self.leaders, &self.tags, &self.limits, slow);
+        self.snapshot = self.tracker.scan(
+            self.me,
+            &self.leaders,
+            &self.tags,
+            &self.limits,
+            slow,
+            false,
+        );
         for (stat, owner) in &self.snapshot.procs {
             if let Owner::Task(idx) = owner {
                 if !matches!(self.states[*idx], State::Running(_)) {
@@ -825,14 +836,25 @@ impl Worker {
     }
 
     /// A pipe's extents in its stream so far, and whether they are complete.
+    /// The extents are cloned here only, when a line is written (S4);
+    /// "complete" means done and no byte lost to a failed write (S3).
     fn extents(&self, token: Option<Token>) -> (Vec<Extent>, bool) {
         match token {
             Some(token) => {
                 let status = self.io.status(token);
-                (status.extents, status.done)
+                (status.extents, status.done && status.lost == 0)
             }
             None => (Vec::new(), true),
         }
+    }
+
+    /// Bytes of a task's output lost to failed writes.
+    fn lost(&self, out: Option<Token>, err: Option<Token>) -> u64 {
+        [out, err]
+            .into_iter()
+            .flatten()
+            .map(|t| self.io.progress(t).lost)
+            .sum()
     }
 
     /// Asks the writer for the per-task files of a task (Q8 (ii)).
@@ -862,12 +884,10 @@ impl Worker {
         let now = Instant::now();
         let mut keep = Vec::new();
         for mut pending in std::mem::take(&mut self.pending) {
-            let statuses: Vec<_> = [pending.out, pending.err]
+            let done = [pending.out, pending.err]
                 .into_iter()
                 .flatten()
-                .map(|t| self.io.status(t))
-                .collect();
-            let done = statuses.iter().all(|s| s.done);
+                .all(|t| self.io.progress(t).done);
             let force = force || self.sigterm_killed();
             if !(force || done || now >= self.pending_deadline(&pending)) {
                 keep.push(pending);
@@ -875,6 +895,13 @@ impl Worker {
             }
             let (out, out_done) = self.extents(pending.out);
             let (err, err_done) = self.extents(pending.err);
+            let lost = self.lost(pending.out, pending.err);
+            if lost > 0 {
+                log(&format!(
+                    "task {}: {lost} bytes of its output were lost to failed writes",
+                    self.task(pending.idx).task_id
+                ));
+            }
             let failed = !matches!(
                 pending.line,
                 Some(ManifestLine::Finished {
@@ -1416,7 +1443,10 @@ impl Worker {
         self.finish_deadline = self.bounded(KILL_LEFTOVERS);
         let all_gone = self.finish_wait(|w| {
             w.reap_all();
-            w.snapshot = w.tracker.scan(w.me, &w.leaders, &w.tags, &w.limits, false);
+            // Unknown reparented processes count as orphans and die (S5).
+            w.snapshot = w
+                .tracker
+                .scan(w.me, &w.leaders, &w.tags, &w.limits, false, true);
             for (stat, owner) in &w.snapshot.procs {
                 if *owner == Owner::Orphan {
                     log(&format!("killing untagged orphan {}", stat.pid));

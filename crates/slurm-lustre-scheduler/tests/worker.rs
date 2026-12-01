@@ -743,6 +743,68 @@ fn slow_pss_read_is_not_a_hang() {
 }
 
 #[test]
+fn real_hog_next_to_cow_task_is_killed_promptly() {
+    // S1: a copy-on-write task stays over its status-sum limit but under it
+    // by PSS. With 1.5 s per smaps_rollup read, it must not keep the
+    // helper busy with back-to-back re-reads: a real hog that starts after
+    // the first PSS answer is killed after about one read of its own.
+    let mut s = Setup::new();
+    s.env("SLS_WORKER_TEST_PSS_DELAY_MS", "1500");
+    s.task(1, &cow_fork_script_for(14.0))
+        .insert("mem_limit_bytes".into(), json!(150 * MIB));
+    s.task(2, &format!("sleep 7; exec {}", hog(80, 30.0)))
+        .insert("mem_limit_bytes".into(), json!(48 * MIB));
+    let done = s.run();
+    done.assert_success();
+    let log = s.log();
+    assert_eq!(done.outcome("1-1"), Outcome::Ok, "{log}");
+    assert_eq!(done.outcome("2-1"), Outcome::MemLimit, "{log}");
+    let (_, _, wall, ..) = done.finished("2-1");
+    // About 7 s + one 1.5 s read (+ a tick); back-to-back re-reads of the
+    // copy-on-write task (6 s per round) would make it about 13.7 s.
+    assert!(wall < 11.5, "the hog lived {wall} s\n{log}");
+}
+
+#[test]
+fn failed_write_marks_output_incomplete() {
+    // S3: the first chunk write fails (a test hook): its bytes are in no
+    // extent, `output_complete` is false, and the loss is logged.
+    let mut s = Setup::new();
+    s.env("SLS_WORKER_TEST_FAIL_WRITE", "1");
+    s.task(1, "echo a; sleep 0.3; echo b");
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(done.outcome("1-1"), Outcome::Ok);
+    let (_, _, out, _, complete) = done.times_and_extents("1-1");
+    assert!(!complete);
+    assert_eq!(out, [(0, 2)]);
+    assert_eq!(s.read_task_file("1-1", "out"), "b\n");
+    assert!(
+        s.log().contains("1-1: 2 bytes of its output were lost"),
+        "{}",
+        s.log()
+    );
+}
+
+#[test]
+fn unresolved_daemon_is_killed_at_exit() {
+    // S5: a setsid'ed daemon reparented to the worker that no scan saw
+    // while the task ran (30 s watchdog) is an untagged orphan at the end
+    // and dies.
+    let mut s = Setup::new();
+    s.worker().insert("watchdog_interval_s".into(), json!(30.0));
+    s.task(1, "( setsid sleep 30 & echo $! > daemon )");
+    let done = s.run();
+    done.assert_success();
+    let daemon = read_pid(&s.path("daemon"));
+    assert!(
+        !alive(daemon),
+        "the daemon survived the worker\n{}",
+        s.log()
+    );
+}
+
+#[test]
 fn non_dumpable_hog_is_killed() {
     // R2: smaps_rollup of a non-dumpable process is unreadable (EACCES);
     // its status memory counts instead of 0.

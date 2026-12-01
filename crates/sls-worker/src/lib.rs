@@ -58,6 +58,9 @@ pub const TEST_PSS_DELAY_ENV: &str = "SLS_WORKER_TEST_PSS_DELAY_MS";
 /// 60 s admission margin).
 pub const TEST_HARD_DEADLINE_ENV: &str = "SLS_WORKER_TEST_HARD_DEADLINE_S";
 
+/// Test hook: the n-th chunk write (1-based) to the output streams fails.
+pub const TEST_FAIL_WRITE_ENV: &str = "SLS_WORKER_TEST_FAIL_WRITE";
+
 /// The current Unix time in seconds.
 pub(crate) fn now_unix() -> f64 {
     std::time::SystemTime::now()
