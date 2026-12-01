@@ -254,6 +254,8 @@ fn escalation_carries_the_exceeded_bound() {
         mem: sls_predict::LogNormal { mu: 20.0, sd: 0.3 },
         time_floor: None,
         mem_floor: None,
+        time_unobserved: false,
+        mem_unobserved: false,
     };
     let mut p = prediction(Some(m), &ColdStartResources::default(), Some(0.0), &s);
     apply_escalation(&mut p, &e.limits, Some(0.0), &s);

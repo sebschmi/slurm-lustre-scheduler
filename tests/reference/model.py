@@ -305,7 +305,7 @@ class Model:
                     m_b = float(eff[i][seen].mean())
                     eff[i] = np.where(seen, eff[i] - m_b, eff[i])
                     mu += m_b
-                    total = total - m_b
+                    total = total - m_b * seen[self.blocks[i].levels]
             # 5. the noise variance (with the conditional variances of the
             #    imputed runs)
             if df >= WITHIN_DF_MIN:

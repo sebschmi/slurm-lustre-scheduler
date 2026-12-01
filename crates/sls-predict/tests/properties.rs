@@ -35,6 +35,8 @@ proptest! {
             mem: LogNormal { mu: mu_m, sd: sd_m },
             time_floor: None,
             mem_floor: None,
+            time_unobserved: false,
+            mem_unobserved: false,
         };
         let r = ColdStartResources::default();
         let lo = prediction(Some(m), &r, None, &settings(q1, q1, cap_t, cap_m));
