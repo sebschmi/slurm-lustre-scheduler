@@ -223,7 +223,10 @@ impl Validate for FatalPending {
             ));
         }
         if self.worker.seq() != self.seq {
-            return Err(format!("worker {} does not have seq {}", self.worker, self.seq));
+            return Err(format!(
+                "worker {} does not have seq {}",
+                self.worker, self.seq
+            ));
         }
         Ok(())
     }
