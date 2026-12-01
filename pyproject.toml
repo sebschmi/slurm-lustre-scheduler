@@ -49,7 +49,7 @@ module-name = "snakemake_executor_plugin_slurm_lustre"
 [tool.ruff]
 target-version = "py311"
 line-length = 88
-src = ["python", "tests/python"]
+src = ["python", "tests/python", "tests/e2e"]
 
 [tool.ruff.lint]
 select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "PT", "PL"]
@@ -60,6 +60,8 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+# Snakefiles embedded as strings keep their natural line lengths.
+"tests/e2e/*" = ["E501"]
 # Snakemake's settings parser only understands `Optional[X]`, not `X | None`
 # (typing.get_origin(X | None) is not typing.Union before Python 3.14).
 # The settings fields call _setting(), which returns dataclasses.field().
@@ -69,8 +71,11 @@ ignore = [
 strict = true
 python_version = "3.11"
 # The tests are checked too (they import conftest and each other).
-files = ["python/snakemake_executor_plugin_slurm_lustre", "tests/python"]
-mypy_path = "python:tests/python"
+files = ["python/snakemake_executor_plugin_slurm_lustre", "tests/python", "tests/e2e"]
+mypy_path = "python:tests/python:tests/e2e:tests/fake-slurm"
+# Two conftest.py modules cannot both be checked; the e2e one only
+# re-exports the fixture from e2e_harness.py.
+exclude = ["tests/e2e/conftest\\.py"]
 
 [[tool.mypy.overrides]]
 # These packages ship no type information.

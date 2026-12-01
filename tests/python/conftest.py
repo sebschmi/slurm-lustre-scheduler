@@ -25,6 +25,16 @@ def wheel_installed() -> bool:
     return True
 
 
+#: What the plugin prints when it got as far as running jobs: the test
+#: workflows request a GPU, so the job is refused without any Slurm call;
+#: with a fake binary (no wheel), plan --serve cannot start.
+PLUGIN_RAN_MARKERS = ("slurm-lustre refuses the job", "slurm-lustre could not start")
+
+
+def plugin_ran(output: str) -> bool:
+    return any(marker in output for marker in PLUGIN_RAN_MARKERS)
+
+
 @pytest.fixture
 def require_wheel() -> None:
     if not wheel_installed():

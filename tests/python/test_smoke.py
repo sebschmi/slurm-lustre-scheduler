@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import snakemake_executor_plugin_slurm_lustre as plugin
-from conftest import wheel_installed
+from conftest import plugin_ran, wheel_installed
 from snakemake_executor_plugin_slurm_lustre.settings import ExecutorSettings
 
 pytest.importorskip("snakemake")
@@ -59,7 +59,8 @@ def run_one_rule_workflow(
     workdir = tmp_path / "workflow"
     workdir.mkdir()
     (workdir / "Snakefile").write_text(
-        'rule a:\n    output: "a.txt"\n    shell: "touch {output}"\n'
+        'rule a:\n    output: "a.txt"\n    resources: gpu=1\n'
+        '    shell: "touch {output}"\n'
     )
     args = ["--executor", "slurm-lustre", "--jobs", "1", *extra_args]
     if not wheel_installed():
@@ -68,19 +69,17 @@ def run_one_rule_workflow(
     return result, result.stdout + result.stderr, workdir
 
 
-def test_executor_starts_and_refuses_to_run_jobs(
-    tmp_path: Path, fake_binary: Path
-) -> None:
+def test_executor_starts_and_runs_jobs(tmp_path: Path, fake_binary: Path) -> None:
     """The executor is created (settings, refusals, self-test against the real
-    Snakemake objects, binary check) and then reports that it cannot run jobs
-    yet."""
+    Snakemake objects, binary check) and runs the job: it requests a GPU, so
+    the plugin refuses it (no Slurm call is needed)."""
     result, output, workdir = run_one_rule_workflow(
         tmp_path, fake_binary, ["--slurm-lustre-hold-time=7"]
     )
     assert result.returncode != 0, output
     assert "internal attributes are missing" not in output, output
     assert "Cannot find the slurm-lustre-scheduler" not in output, output
-    assert "cannot run jobs yet" in output, output
+    assert plugin_ran(output), output
     assert not (workdir / "a.txt").exists()
 
 
@@ -115,13 +114,14 @@ settings.common_settings.init_seconds_before_status_checks = 1
 original = ex.Executor._first_cycle
 
 def first_cycle(self):
-    original(self)
+    result = original(self)
     print("SCHEDULER-CHECKED", self._scheduler_checked, flush=True)
+    return result
 
 def run_jobs(self, jobs):
     # Keep Snakemake alive past the first status cycles.
     time.sleep(2.5)
-    raise ex.WorkflowError(ex.NOT_IMPLEMENTED)
+    raise ex.WorkflowError("stop here")
 
 ex.Executor._first_cycle = first_cycle
 ex.Executor.run_jobs = run_jobs
@@ -139,7 +139,8 @@ def test_scheduler_selftest_runs_in_the_first_status_cycle(
     workdir = tmp_path / "workflow"
     workdir.mkdir()
     (workdir / "Snakefile").write_text(
-        'rule a:\n    output: "a.txt"\n    shell: "touch {output}"\n'
+        'rule a:\n    output: "a.txt"\n    resources: gpu=1\n'
+        '    shell: "touch {output}"\n'
     )
     script = tmp_path / "first_cycle.py"
     script.write_text(FIRST_CYCLE_SCRIPT)

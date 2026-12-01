@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import wheel_installed
+from conftest import plugin_ran, wheel_installed
 from snakemake_executor_plugin_slurm_lustre.profile_check import (
     check_profiles,
     cli_plugin_keys,
@@ -23,7 +23,9 @@ from test_smoke import run_snakemake
 
 pytest.importorskip("snakemake")
 
-SNAKEFILE = 'rule a:\n    output: "a.txt"\n    shell: "touch {output}"\n'
+SNAKEFILE = (
+    'rule a:\n    output: "a.txt"\n    resources: gpu=1\n    shell: "touch {output}"\n'
+)
 
 
 def make_workflow(tmp_path: Path, profile_lines: str, fake_binary: Path) -> Path:
@@ -69,7 +71,7 @@ def test_valid_string_form_and_none_sentinel(tmp_path: Path, fake_binary: Path) 
         "slurm-lustre-fatal-pending-reasons: none\n",
         fake_binary,
     )
-    assert "cannot run jobs yet" in output, output
+    assert plugin_ran(output), output
 
 
 def test_mapping_is_reported(tmp_path: Path, fake_binary: Path) -> None:
@@ -79,7 +81,7 @@ def test_mapping_is_reported(tmp_path: Path, fake_binary: Path) -> None:
         fake_binary,
     )
     assert "slurm-lustre-input-wildcards is a YAML mapping" in output, output
-    assert "cannot run jobs yet" not in output
+    assert not plugin_ran(output)
 
 
 def test_empty_string_is_reported(tmp_path: Path, fake_binary: Path) -> None:
@@ -146,7 +148,7 @@ def test_cli_value_overrides_a_profile_mapping(
         ("--slurm-lustre-input-wildcards", "a:x"),
     )
     assert "YAML mapping" not in output, output
-    assert "cannot run jobs yet" in output, output
+    assert plugin_ran(output), output
 
 
 def test_later_profile_overrides_an_earlier_mapping() -> None:
@@ -262,4 +264,4 @@ def test_directory_option_ignores_target_profiles(
     result = run_snakemake(["--profile", "profile", "--directory", str(target)], launch)
     output = result.stdout + result.stderr
     assert "YAML mapping" not in output, output
-    assert "cannot run jobs yet" in output, output
+    assert plugin_ran(output), output

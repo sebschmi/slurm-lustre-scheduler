@@ -1,0 +1,1608 @@
+"""The plugin's engine: the state owned by Snakemake's status thread
+(plan §1.1).
+
+``run_jobs`` (scheduler thread) only evaluates jobs and puts
+:class:`~.taskbuild.JobRecord` s into :attr:`Engine.inbox`. Everything else
+happens in :meth:`Engine.cycle`, called from ``check_active_jobs`` on the
+status thread, which is the only owner of the plugin state:
+
+1. drain the inbox (refusals, conflict map, ``add`` to ``plan``);
+2. poll Slurm (one ``squeue --me`` per ``slurm_poll_interval``);
+3. collect every ended worker once (§3.4);
+4. ask ``plan`` what to pack and submit it (§1.1 step 5), with the
+   existence check after a failed ``sbatch``.
+
+A cycle never raises: errors are logged and retried with a backoff, and
+after ``max_cycle_error_time`` of continuous failure the held jobs are
+reported as errors (D11). ``cancel_jobs`` only sets :attr:`Engine.stop`;
+the next cycle does the cancel work and acknowledges (R2, U4).
+
+The host (the Snakemake executor, or a fake in tests) reports to
+Snakemake; see :class:`Host`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import os
+import queue
+import shutil
+import threading
+import time
+from collections import Counter
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal, Protocol
+
+from . import outcomes
+from ._version import __version__
+from .conflicts import FORBIDDEN_LAYOUT_HINT, ConflictMap, JobDirs, local_conflicts
+from .coprocess import CrashCounter, PlanCrash, PlanProcess
+from .formats import (
+    MIB,
+    AddReply,
+    AddRequest,
+    Batch,
+    CalibrationDone,
+    CalibrationSampled,
+    CollectedRequest,
+    Features,
+    FormatError,
+    HistoryRecord,
+    ManifestHeader,
+    ManifestLine,
+    ManifestSummary,
+    PackedWorker,
+    PackReply,
+    PackRequest,
+    PlanSettings,
+    PlanTask,
+    Prediction,
+    ReleaseReply,
+    ReleaseRequest,
+    RemoveRequest,
+    ReplayMirror,
+    RunId,
+    RunIndexAbandoned,
+    RunIndexCancelled,
+    RunIndexCollected,
+    RunIndexEnded,
+    RunIndexSubmitted,
+    RunIndexSubmitting,
+    RunningSummary,
+    ShutdownRequest,
+    SlurmJobId,
+    SubmittedRequest,
+    Task,
+    TaskId,
+    TaskPaths,
+    UpdateRequest,
+    WorkerName,
+    WorkerShape,
+    WorkerSpec,
+    WorkerTasks,
+    read_with_header,
+)
+from .settings import ParsedSettings
+from .slurm import Existence, ExistenceQuery, SlurmCli, is_terminal
+from .statefiles import (
+    ABANDONED,
+    BATCH,
+    MANIFEST,
+    FirstSeen,
+    Heartbeat,
+    HistoryWriter,
+    IndexWriteError,
+    RunIndex,
+    StateDir,
+    remove_known,
+    tombstone,
+    untombstone,
+    write_document,
+)
+from .taskbuild import JobRecord, build_args
+
+#: Backoff of sbatch retries and cycle errors (plan §1.1, §8).
+BACKOFF_MIN_S = 30.0
+BACKOFF_MAX_S = 300.0
+#: A pending reason that persists this long is logged once (plan §1.1).
+LONG_PENDING_S = 3600.0
+#: Worker overhead cap: 4 GiB + 3 % of the largest worker (plan §4.2).
+OVERHEAD_FIXED = 4 << 30
+OVERHEAD_FRACTION = 0.03
+TIME_FLOOR_S = 60.0
+MEM_FLOOR_BYTES = 1 << 28
+#: Snakemake's default mem_mb (R11).
+DEFAULT_MEM_BYTES = 1000 << 20
+#: Group jobs have no numeric Snakemake jobid; they get one from here.
+GROUP_JOBID_BASE = 1 << 40
+
+
+class Host(Protocol):
+    """What the engine needs from Snakemake (the executor)."""
+
+    def report_submission(self, job: Any, external_jobid: str) -> Any: ...
+
+    def report_success(self, info: Any) -> None: ...
+
+    def report_error(
+        self, job: Any, info: Any | None, message: str, aux_logs: list[str]
+    ) -> None: ...
+
+    def stopping_reason(self) -> str | None: ...
+
+    def info(self, message: str) -> None: ...
+
+    def warning(self, message: str) -> None: ...
+
+    def error(self, message: str) -> None: ...
+
+    def debug(self, message: str) -> None: ...
+
+
+EntryState = Literal["held", "submitting", "submitted"]
+WorkerState = Literal["submitting", "submitted", "ended"]
+
+
+@dataclass
+class Entry:
+    """One job the plugin accepted; lives until it is reported."""
+
+    rec: JobRecord
+    jobid: int
+    task_id: TaskId
+    features: Features
+    state: EntryState = "held"
+    worker: int | None = None
+    info: Any | None = None
+    blocked: bool = False
+    not_before: float | None = None
+    own_worker: bool = False
+    counters: outcomes.TaskCounters = field(default_factory=outcomes.TaskCounters)
+    prediction: Prediction | None = None
+    limits: outcomes.TaskLimits | None = None
+
+
+@dataclass
+class Worker:
+    seq: int
+    name: WorkerName
+    dir: Path
+    task_ids: list[TaskId]
+    reason: str
+    state: WorkerState = "submitting"
+    job_id: str | None = None
+    tombstoned: bool = False
+    needs_check: bool = False
+    fatal_reason: str | None = None
+    #: A fatal reason seen on consecutive polls, not yet confirmed (A1).
+    fatal_candidate: str | None = None
+    fatal_first_seen: float = 0.0
+    fatal_last_seen: float = 0.0
+    fatal_polls: int = 0
+    submitted_at: float = 0.0
+    slurm_state: str | None = None
+    reason_since: float | None = None
+    pending_reason: str | None = None
+    long_pending_logged: bool = False
+    script_files: list[Path] = field(default_factory=list)
+    tmp_dirs: list[Path] = field(default_factory=list)
+    host: str = "unknown"
+
+
+def max_worker_overhead(max_worker_mem_bytes: int) -> int:
+    raw = OVERHEAD_FIXED + int(OVERHEAD_FRACTION * max_worker_mem_bytes)
+    return raw // MIB * MIB
+
+
+def plan_settings(s: ParsedSettings) -> PlanSettings:
+    raw = s.raw
+    max_mem = raw.max_worker_mem_gib << 30
+    return PlanSettings(
+        hold_time_s=float(raw.hold_time),
+        target_worker_time_s=float(raw.target_worker_time),
+        slack=float(raw.slack),
+        walltime_extra_s=float(raw.walltime_extra),
+        shapes=[
+            WorkerShape(cores=raw.worker_cores, mem_bytes=raw.worker_mem_gib << 30)
+        ],
+        max_worker_cores=raw.max_worker_cores,
+        max_worker_mem_bytes=max_mem,
+        max_walltime_s=float(raw.max_walltime),
+        max_tasks_per_worker=raw.max_tasks_per_worker,
+        fallback_tasks_per_worker=raw.fallback_tasks_per_worker,
+        grace_s=float(raw.signal_grace),
+        term_lead_s=float(raw.term_lead),
+        worker_overhead_base_bytes=raw.worker_overhead_base_mib << 20,
+        max_worker_overhead_bytes=max_worker_overhead(max_mem),
+        io_buffer_bytes=raw.io_buffer_bytes,
+        time_quantile=float(raw.time_quantile),
+        mem_quantile=float(raw.mem_quantile),
+        time_floor_s=TIME_FLOOR_S,
+        mem_floor_bytes=MEM_FLOOR_BYTES,
+        calibration_runs=raw.calibration_runs,
+        calibration_max_wait_s=float(raw.calibration_max_wait),
+        plan_time_statistic=raw.plan_time_statistic,  # type: ignore[arg-type]
+        admission_memory=raw.admission_memory,  # type: ignore[arg-type]
+        cold_start_runtime_s=float(raw.cold_start_runtime),
+        default_mem_bytes=DEFAULT_MEM_BYTES,
+        max_limit_retries=raw.max_limit_retries,
+    )
+
+
+def caps_of(s: ParsedSettings) -> outcomes.Caps:
+    max_mem = s.raw.max_worker_mem_gib << 30
+    return outcomes.Caps(
+        time_cap_s=float(s.task_time_cap),
+        mem_cap_bytes=max_mem - max_worker_overhead(max_mem),
+        max_limit_retries=s.raw.max_limit_retries,
+    )
+
+
+def job_script(
+    *,
+    cores: int,
+    mem_bytes: int,
+    walltime_s: float,
+    constraint: str,
+    grace_s: int,
+    worker_dir: Path,
+    name: str,
+    binary: Path,
+) -> str:
+    """The sbatch script of a worker (plan §1.3). The worker ``exec``s, so
+    it is the batch shell and receives ``B:USR1``. No srun."""
+    minutes = max(1, -(-int(walltime_s) // 60))
+    mib = max(1, -(-mem_bytes // MIB))
+    lines = [
+        "#!/bin/bash",
+        f"#SBATCH --cpus-per-task={cores}",
+        f"#SBATCH --mem={mib}M",
+        f"#SBATCH --time={minutes}",
+    ]
+    if constraint:
+        lines.append(f"#SBATCH --constraint={constraint}")
+    lines += [
+        "#SBATCH --no-requeue",
+        f"#SBATCH --signal=B:USR1@{grace_s}",
+        f"#SBATCH --output={worker_dir}/slurm-%j.out",
+        f"#SBATCH --job-name={name}",
+        f"exec {_sh_quote(str(binary))} run {_sh_quote(str(worker_dir))}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _sh_quote(text: str) -> str:
+    if text and all(c.isalnum() or c in "/._-+=:@%," for c in text):
+        return text
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def _with_id(request: Any) -> Callable[[int], Any]:
+    """A request factory that sets the request id."""
+    return lambda i: dataclasses.replace(request, id=i)
+
+
+def _counts(counter: Counter[str]) -> str:
+    return ", ".join(f"{k} x{n}" for k, n in counter.items())
+
+
+def _env_float(name: str) -> float | None:
+    """Test hook: scaled-down kill delays of the worker (``SLS_TEST_*``)."""
+    value = os.environ.get(name)
+    return float(value) if value else None
+
+
+def _stamp(unix: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(unix))
+
+
+def _hms(seconds: float) -> str:
+    s = int(seconds)
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+class CycleError(Exception):
+    pass
+
+
+class Engine:
+    """All plugin state; every method except :meth:`snapshot_ids` and the
+    attributes ``inbox``/``stop``/``ack`` runs on the status thread."""
+
+    def __init__(  # noqa: PLR0915
+        self,
+        *,
+        settings: ParsedSettings,
+        host: Host,
+        state: StateDir,
+        binary: Path,
+        snakemake_version: str,
+        slurm: SlurmCli | None = None,
+        now: Callable[[], float] = time.time,
+        plan_env: dict[str, str] | None = None,
+        bash: str | None = None,
+    ) -> None:
+        self.settings = settings
+        self.raw = settings.raw
+        self.host = host
+        self.state = state
+        self.binary = binary
+        self.snakemake_version = snakemake_version
+        self.now = now
+        self.slurm = slurm or SlurmCli(float(self.raw.slurm_cmd_timeout))
+        self.plan_env = plan_env
+        self.bash = bash or shutil.which("bash") or "/bin/bash"
+        self.caps = caps_of(settings)
+        self.plan_settings = plan_settings(settings)
+
+        self.inbox: queue.SimpleQueue[JobRecord] = queue.SimpleQueue()
+        self.stop = threading.Event()
+        self.ack = threading.Event()
+        self.idle = threading.Event()
+        self.idle.set()
+        self._snapshot: tuple[str, ...] = ()
+
+        self.run_id = RunId.new()
+        self.index: RunIndex | None = None
+        self.heartbeat: Heartbeat | None = None
+        self.history: HistoryWriter | None = None
+        self.first_seen = FirstSeen(state, now)
+        self.started = False
+        self.cancelled = False
+
+        self.entries: dict[Any, Entry] = {}
+        self.by_task: dict[TaskId, Entry] = {}
+        self.tries: dict[int, int] = {}
+        self.group_ids: dict[str, int] = {}
+        self.workers: dict[int, Worker] = {}
+        self.next_seq = 1
+        self.conflicts = ConflictMap()
+        self.conflict_warned: set[tuple[str, str]] = set()
+        self.seen_dirs: list[tuple[Any, JobDirs]] = []
+        self.escalations: dict[tuple[str, tuple[str, ...]], outcomes.Escalation] = {}
+        self.mirror = ReplayMirror()
+        self.abandoned: dict[str, Worker] = {}
+        self.adopted_names: set[str] = set()
+
+        self.plan: PlanProcess | None = None
+        self.crashes = CrashCounter()
+        self.plan_restarts = 0
+
+        self.last_poll: float | None = None
+        self.poll_due = True
+        self.sbatch_fail_since: float | None = None
+        self.sbatch_backoff = 0.0
+        self.cycle_error_since: float | None = None
+        self.cycle_backoff_until = 0.0
+        self.cycle_backoff = 0.0
+        self.stopping: str | None = None
+        self.index_failed = False
+        self.hold_episode = False
+        self.kept_dirs = 0
+        self.calibrations_done: set[tuple[str, str, str | None]] = set()
+
+    # ------------------------------------------------------------------
+    # Start-up (first status cycle, R23).
+
+    def start(self) -> None:
+        """Creates the run index, then starts ``plan --serve``. Recovery
+        (§2) is part P7 and runs between the two."""
+        self.state.root.mkdir(parents=True, exist_ok=True)
+        self.index = RunIndex.create(
+            self.state,
+            self.run_id,
+            plugin_version=__version__,
+            snakemake_version=self.snakemake_version,
+            now=self.now,
+        )
+        self.history = HistoryWriter(self.state, self.run_id)
+        if self.index.liveness == "heartbeat":
+            index = self.index
+            from .formats import RunIndexAlive
+
+            self.heartbeat = Heartbeat(
+                lambda: index.append(RunIndexAlive(at=time.time()))
+            )
+            self.heartbeat.start()
+        self.host.info(
+            f"slurm-lustre: run {self.run_id} (state {self.state.root}, "
+            f"liveness {self.index.liveness})."
+        )
+        self.recover()
+        self._ensure_plan()
+        self.started = True
+
+    def recover(self) -> None:
+        """Start-up recovery of dead runs: part P7."""
+
+    # ------------------------------------------------------------------
+    # The cycle.
+
+    def snapshot_ids(self) -> tuple[str, ...]:
+        """Slurm ids of uncollected workers (read by ``cancel_jobs`` on
+        another thread; replaced atomically)."""
+        return self._snapshot
+
+    def cycle(self) -> None:
+        """One status cycle; never raises."""
+        self.idle.clear()
+        try:
+            if self.stop.is_set():
+                if not self.cancelled:
+                    self._cancel_work()
+                self.ack.set()
+                return
+            now = self.now()
+            if now < self.cycle_backoff_until:
+                return
+            try:
+                self._run_cycle()
+            except Exception as e:
+                self._cycle_failed(e)
+            else:
+                self.cycle_error_since = None
+                self.cycle_backoff = 0.0
+        except Exception as e:  # pragma: no cover - last resort
+            with contextlib.suppress(Exception):
+                self.host.error(
+                    f"slurm-lustre: internal error in a status cycle: {e!r}"
+                )
+        finally:
+            self._snapshot = tuple(
+                w.job_id for w in self.workers.values() if w.job_id is not None
+            )
+            self.idle.set()
+
+    def _cycle_failed(self, e: Exception) -> None:
+        now = self.now()
+        if self.cycle_error_since is None:
+            self.cycle_error_since = now
+        self.cycle_backoff = min(
+            max(self.cycle_backoff * 2, float(self.raw.status_interval)), BACKOFF_MAX_S
+        )
+        self.cycle_backoff_until = now + self.cycle_backoff
+        self.host.warning(
+            f"slurm-lustre: status cycle failed ({type(e).__name__}: {e}); "
+            f"retrying in {self.cycle_backoff:.0f} s."
+        )
+        if now - self.cycle_error_since >= self.raw.max_cycle_error_time:
+            self._fail_held(
+                "the plugin's status cycles failed for "
+                f"{now - self.cycle_error_since:.0f} s (max_cycle_error_time); "
+                f"last error: {e}"
+            )
+
+    def _run_cycle(self) -> None:
+        self._ensure_plan()
+        self._check_stopping()
+        drained = self._drain_inbox()
+        ended: list[Worker] = []
+        if self.poll_due or self._poll_interval_passed():
+            ended = self._poll()
+        ended += self._recheck_tombstones()
+        if ended:
+            self._collect(ended)
+        if self.stopping is None and not self.index_failed and not self.cancelled:
+            self._pack_and_submit(inbox_quiet=drained == 0)
+        self._update_hold_episode()
+        if self.plan is not None:
+            self.plan.drain_stderr()
+
+    def _poll_interval_passed(self) -> bool:
+        return (
+            self.last_poll is None
+            or self.now() - self.last_poll >= self.raw.slurm_poll_interval
+        )
+
+    # ------------------------------------------------------------------
+    # The co-process.
+
+    def _plan_log(self, line: str) -> None:
+        self.host.info(f"slurm-lustre: {line}")
+
+    def _ensure_plan(self) -> None:
+        if self.plan is not None and self.plan.alive():
+            return
+        replay = self.plan is not None or self.plan_restarts > 0
+        if self.plan is not None:
+            self.plan.kill()
+            self.plan = None
+            self.crashes.record()
+        no_history = self.crashes.no_history
+        if replay:
+            self.host.warning(
+                "slurm-lustre: restarting plan --serve"
+                + (
+                    " without history (it crashed 3 times in 10 min)"
+                    if no_history
+                    else ""
+                )
+                + "; replaying its state."
+            )
+        plan = PlanProcess(
+            self.binary, no_history=no_history, log=self._plan_log, env=self.plan_env
+        )
+        try:
+            plan.hello(
+                __version__, self.state.root.resolve(), self.run_id, self.plan_settings
+            )
+        except Exception:
+            plan.kill()
+            self.crashes.record()
+            self.plan_restarts += 1
+            raise
+        self.plan = plan
+        if replay:
+            self._replay()
+        self.plan_restarts += 1
+
+    def _replay(self) -> None:
+        tasks = [
+            self._plan_task(
+                e, state="submitting" if e.state == "submitting" else "held"
+            )
+            for e in self.entries.values()
+            if e.state in ("held", "submitting")
+        ]
+        if tasks:
+            reply = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
+            self._store_predictions(reply)
+        groups = self.mirror.calibration_request(0).groups
+        if groups:
+            from .formats import CalibrationRequest
+
+            self._ack(lambda i: CalibrationRequest(id=i, groups=groups))
+
+    def _call(self, make: Callable[[int], Any], expect: type[Any]) -> Any:
+        assert self.plan is not None
+        try:
+            return self.plan.request(make, expect)
+        except PlanCrash:
+            self.plan.kill()
+            raise
+
+    def _ack(self, make: Callable[[int], Any]) -> None:
+        from .formats import AckReply
+
+        self._call(make, AckReply)
+
+    def _plan_task(
+        self, e: Entry, state: Literal["held", "submitting"] = "held"
+    ) -> PlanTask:
+        escalation = self.escalations.get(e.rec.outputs_key())
+        return PlanTask(
+            task_id=e.task_id,
+            state=state,
+            features=e.features,
+            flags=e.rec.flags(e.blocked, e.own_worker),
+            not_before=e.not_before,
+            packable_since=self.mirror.packable_since.get(e.task_id),
+            escalated=escalation.limits if escalation and escalation.retries else None,
+        )
+
+    def _store_predictions(self, reply: AddReply) -> None:
+        for p in reply.predictions:
+            entry = self.by_task.get(p.task_id)
+            if entry is not None:
+                entry.prediction = p.prediction
+
+    # ------------------------------------------------------------------
+    # Stopping (D22) and failing held jobs.
+
+    def _check_stopping(self) -> None:
+        if self.stopping is not None:
+            return
+        reason = self.host.stopping_reason()
+        if reason is None:
+            return
+        self.stopping = reason
+        self.host.warning(
+            f"slurm-lustre: {reason}: no more workers are submitted; held jobs "
+            "are reported as errors, submitted workers run to completion."
+        )
+        self._fail_held(reason)
+
+    def _fail_held(self, reason: str) -> None:
+        held = [e for e in self.entries.values() if e.state == "held"]
+        if not held:
+            return
+        ids = [e.task_id for e in held]
+        for e in held:
+            self._report_error(e, f"Not run: {reason}.", [])
+        with contextlib.suppress(Exception):
+            if self.plan is not None and self.plan.alive():
+                self._ack(lambda i: RemoveRequest(id=i, task_ids=ids))
+
+    # ------------------------------------------------------------------
+    # 1. Drain the inbox.
+
+    def _numeric_jobid(self, rec: JobRecord) -> int:
+        raw = getattr(rec.job, "jobid", None)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        key = str(raw)
+        if key not in self.group_ids:
+            self.group_ids[key] = GROUP_JOBID_BASE + len(self.group_ids)
+        return self.group_ids[key]
+
+    def _next_task_id(self, jobid: int) -> TaskId:
+        n = self.tries.get(jobid, 0) + 1
+        self.tries[jobid] = n
+        return TaskId.make(jobid, n)
+
+    def _drain_inbox(self) -> int:
+        drained = 0
+        new: list[Entry] = []
+        while True:
+            try:
+                rec = self.inbox.get_nowait()
+            except queue.Empty:
+                break
+            drained += 1
+            if rec.error is not None:
+                self.host.report_error(
+                    rec.job,
+                    None,
+                    f"slurm-lustre could not prepare the job: "
+                    f"{type(rec.error).__name__}: {rec.error}",
+                    [],
+                )
+                continue
+            if rec.refused is not None:
+                self.host.report_error(
+                    rec.job, None, f"slurm-lustre refuses the job: {rec.refused}.", []
+                )
+                continue
+            if self.stopping is not None or self.index_failed or self.cancelled:
+                self.host.report_error(
+                    rec.job,
+                    None,
+                    f"Not run: {self.stopping or 'the plugin stopped submitting'}.",
+                    [],
+                )
+                continue
+            if rec.job in self.entries:
+                self.host.warning(
+                    f"slurm-lustre: job {rec.jobid} arrived twice; ignored."
+                )
+                continue
+            assert rec.features is not None
+            features = dataclasses.replace(
+                rec.features,
+                version_first_seen=self.first_seen.get(
+                    rec.rule, rec.features.version_hash
+                ),
+            )
+            jobid = self._numeric_jobid(rec)
+            entry = Entry(rec, jobid, self._next_task_id(jobid), features)
+            conflicts = self.conflicts.add(rec.job, rec.dirs)
+            self.seen_dirs.append((rec.job, rec.dirs))
+            entry.blocked = bool(conflicts)
+            for c in conflicts:
+                key = (c.dir, c.kind)
+                if key not in self.conflict_warned:
+                    self.conflict_warned.add(key)
+                    self.host.warning(
+                        f"slurm-lustre: {c.kind} conflict in {c.dir} (rule "
+                        f"{rec.rule}): such jobs run one after another. "
+                        + FORBIDDEN_LAYOUT_HINT
+                    )
+            self.entries[rec.job] = entry
+            self.by_task[entry.task_id] = entry
+            new.append(entry)
+        if new:
+            tasks = [self._plan_task(e) for e in new]
+            reply = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
+            self._store_predictions(reply)
+        return drained
+
+    # ------------------------------------------------------------------
+    # 2. Poll Slurm.
+
+    def _poll(self) -> list[Worker]:
+        self.poll_due = False
+        self.last_poll = self.now()
+        rows, result = self.slurm.squeue_me()
+        if rows is None:
+            raise CycleError(f"squeue failed: {result.describe()}")
+        prefix = WorkerName.prefix(self.run_id)
+        listed: dict[str, list[Any]] = {}
+        for row in rows:
+            if (
+                row.name.startswith(prefix)
+                or row.name in self.adopted_names
+                or row.name in self.abandoned
+            ):
+                listed.setdefault(row.name, []).append(row)
+        # Abandoned names that show up are cancelled at once (T1).
+        late = [r.job_id for name in self.abandoned for r in listed.get(name, [])]
+        if late:
+            self.host.warning(
+                f"slurm-lustre: cancelling late-created jobs of abandoned workers: "
+                f"{', '.join(late)}."
+            )
+            self.slurm.scancel_ids(late)
+        ended = []
+        now = self.now()
+        for w in list(self.workers.values()):
+            if w.state != "submitted":
+                continue
+            live = [r for r in listed.get(w.name, []) if not is_terminal(r.state)]
+            if not live:
+                ended.append(w)
+                continue
+            row = live[0]
+            if w.job_id is None:
+                w.job_id = row.job_id
+            w.slurm_state = row.state
+            if row.state == "PENDING":
+                self._pending(w, row.reason, now)
+            else:
+                w.pending_reason = None
+                w.fatal_candidate = None
+        return ended
+
+    def _pending(self, w: Worker, reason: str, now: float) -> None:
+        if w.fatal_reason is not None:
+            return
+        if reason and self.settings.is_fatal_pending_reason(reason):
+            if w.fatal_candidate != reason:
+                w.fatal_candidate = reason
+                w.fatal_first_seen = now
+                w.fatal_polls = 0
+            w.fatal_polls += 1
+            w.fatal_last_seen = now
+            # A1: only after 2 consecutive polls spanning fatal_pending_min_s.
+            if (
+                w.fatal_polls >= 2
+                and now - w.fatal_first_seen >= self.raw.fatal_pending_min_s
+            ):
+                self._cancel_fatal(w, reason, now)
+                return
+        else:
+            w.fatal_candidate = None
+        if reason != w.pending_reason:
+            w.pending_reason = reason
+            w.reason_since = now
+        elif (
+            w.reason_since is not None
+            and now - w.reason_since > LONG_PENDING_S
+            and not w.long_pending_logged
+        ):
+            w.long_pending_logged = True
+            self.host.warning(
+                f"slurm-lustre: worker {w.name} (Slurm job {w.job_id}) has been "
+                f"pending for {reason} for more than an hour."
+            )
+
+    def _cancel_fatal(self, w: Worker, reason: str, now: float) -> None:
+        """Cancels a worker whose pending reason can never resolve (A1),
+        logging everything needed to trace a wrong cancel."""
+        w.fatal_reason = reason
+        sacct = None
+        if w.job_id is not None:
+            rows, _ = self.slurm.sacct_ids([w.job_id])
+            if rows:
+                sacct = f"{rows[0].state} (exit code {rows[0].exit_code})"
+        jobs = [
+            e.rec.describe()
+            for t in w.task_ids
+            if (e := self.by_task.get(t)) is not None and e.worker == w.seq
+        ]
+        from .formats import FatalPending
+
+        details = FatalPending(
+            seq=w.seq,
+            worker=w.name,
+            slurm_job_id=SlurmJobId(w.job_id) if w.job_id else None,
+            reason=reason,
+            sacct=sacct,
+            submitted_at=w.submitted_at,
+            first_seen_at=w.fatal_first_seen,
+            last_seen_at=w.fatal_last_seen,
+            jobs=jobs,
+        )
+        self.host.error(
+            f"slurm-lustre: cancelling worker {w.name} (Slurm job "
+            f"{w.job_id or 'unknown'}): squeue reports the pending reason "
+            f"{reason!r} (setting fatal_pending_reasons), which is taken to "
+            f"never resolve. sacct: {sacct or 'not available'}. Submitted at "
+            f"{_stamp(w.submitted_at)}; the reason was seen from "
+            f"{_stamp(w.fatal_first_seen)} to {_stamp(w.fatal_last_seen)} "
+            f"({w.fatal_polls} polls, pending for {now - w.submitted_at:.0f} s). "
+            f"Affected jobs ({len(jobs)}): " + "; ".join(jobs) + ". They are "
+            "reported as errors once the worker has left the queue."
+        )
+        with contextlib.suppress(IndexWriteError):
+            self._index(RunIndexCancelled(at=now, fatal_pending=details))
+        with contextlib.suppress(OSError):
+            tombstone(w.dir)
+            w.tombstoned = True
+        if w.job_id is not None:
+            self.slurm.scancel_ids([w.job_id])
+        else:
+            self.slurm.scancel_name(w.name)
+
+    # ------------------------------------------------------------------
+    # 3. Collect (§3.4).
+
+    def _collect(self, ended: list[Worker]) -> None:
+        ids = [w.job_id for w in ended if w.job_id is not None]
+        acct: dict[str, str] = {}
+        if ids:
+            rows, _ = self.slurm.sacct_ids(ids)
+            for row in rows or []:
+                acct[row.job_id] = f"{row.state} (exit code {row.exit_code})"
+        for w in ended:
+            if w.seq in self.workers:
+                self._collect_worker(w, acct.get(w.job_id or ""))
+
+    def _read_manifest(self, w: Worker) -> tuple[ManifestSummary | None, str]:
+        """Reads the manifest of an ended worker (go-dark: only after it
+        left squeue). Last line per task wins; torn lines are skipped."""
+        path = w.dir / MANIFEST
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return None, "the worker wrote no manifest"
+        except OSError as e:
+            return None, f"cannot read the manifest: {e}"
+        try:
+            read = read_with_header(ManifestHeader, ManifestLine, data)
+        except FormatError as e:
+            return None, f"invalid manifest: {e}"
+        if read.header is None:
+            return None, "the manifest has no valid header"
+        w.host = read.header.host
+        return ManifestSummary.from_lines(read.lines), ""
+
+    def _collect_worker(  # noqa: PLR0912, PLR0915
+        self, w: Worker, acct: str | None
+    ) -> None:
+        summary, problem = self._read_manifest(w)
+        where = f"worker {w.name}" + (f", Slurm job {w.job_id}" if w.job_id else "")
+        if acct:
+            where += f", {acct}"
+        if problem:
+            self.host.debug(f"slurm-lustre: {where}: {problem}")
+        assert self.history is not None
+        any_failed = False
+        rehold: list[Entry] = []
+        collected_ids: list[TaskId] = []
+        released: list[Any] = []
+        records: list[HistoryRecord] = []
+        for task_id in w.task_ids:
+            entry = self.by_task.get(task_id)
+            if entry is None or entry.worker != w.seq:
+                continue
+            collected_ids.append(task_id)
+            line = summary.tasks.get(task_id) if summary is not None else None
+            if w.fatal_reason is not None and line is None:
+                any_failed = True
+                released += self._finish_error(
+                    entry,
+                    f"Slurm could never start its worker ({where}): it was "
+                    f"cancelled for the pending reason {w.fatal_reason!r} "
+                    f"(setting fatal_pending_reasons), seen from "
+                    f"{_stamp(w.fatal_first_seen)} to {_stamp(w.fatal_last_seen)}.",
+                    [],
+                )
+                continue
+            assert entry.limits is not None
+            escalation = self.escalations.setdefault(
+                entry.rec.outputs_key(), outcomes.Escalation()
+            )
+            decision = outcomes.decide(
+                line,
+                entry.limits,
+                entry.counters,
+                escalation,
+                self.caps,
+                self.raw.max_interruptions,
+            )
+            record = self._history(entry, w, decision)
+            if record is not None:
+                records.append(record)
+            aux = self._aux_logs(w, task_id, decision)
+            if decision.action is outcomes.Action.SUCCESS:
+                released += self._finish_success(entry)
+            elif decision.action is outcomes.Action.ERROR or (
+                decision.limit_hit is not None and entry.rec.renders_resources
+            ):
+                any_failed = True
+                message = decision.message or "The run failed."
+                if decision.action is outcomes.Action.REHOLD:
+                    message = (
+                        f"The run {decision.message}; its rule renders "
+                        "{resources} or {attempt} into the command, so Snakemake "
+                        "decides about the retry (the larger limit is kept)."
+                    )
+                released += self._finish_error(entry, f"{message} ({where})", aux)
+            else:
+                if decision.failed_output:
+                    any_failed = True
+                self._log_rehold(entry, decision, where)
+                entry.own_worker = entry.own_worker or decision.own_worker
+                rehold.append(entry)
+        self.history.flush()
+        if records:
+            from .formats import ObserveRequest
+
+            self._ack(lambda i: ObserveRequest(id=i, records=records))
+        assert self.index is not None
+        try:
+            self.index.append(RunIndexCollected(at=self.now(), seq=w.seq))
+        except IndexWriteError as e:
+            self._index_failure(e)
+        else:
+            self._retention(w, summary, any_failed)
+        del self.workers[w.seq]
+        request = self.mirror.collected(collected_ids)
+        if request is not None:
+            ids = request.task_ids
+            self._ack(lambda i: CollectedRequest(id=i, task_ids=ids))
+        new_tasks = []
+        for entry in rehold:
+            self.by_task.pop(entry.task_id, None)
+            entry.task_id = self._next_task_id(entry.jobid)
+            self.by_task[entry.task_id] = entry
+            entry.state = "held"
+            entry.worker = None
+            entry.info = None
+            entry.limits = None
+            entry.not_before = None
+            new_tasks.append(self._plan_task(entry))
+        if new_tasks:
+            if self.stopping is not None or self.index_failed:
+                for entry in rehold:
+                    self._report_error(
+                        entry,
+                        f"Not retried: {self.stopping or 'submission stopped'}.",
+                        [],
+                    )
+            else:
+                reply = self._call(
+                    lambda i: AddRequest(id=i, tasks=new_tasks), AddReply
+                )
+                self._store_predictions(reply)
+        self._unblock(released)
+
+    def _log_rehold(self, entry: Entry, d: outcomes.Decision, where: str) -> None:
+        if d.limit_hit is not None and d.escalated is not None:
+            limits = d.escalated
+            new = (
+                f"time limit {limits.time_limit_s:.0f} s"
+                if d.limit_hit == "time" and limits.time_limit_s is not None
+                else f"memory limit {(limits.mem_limit_bytes or 0) // MIB} MiB"
+            )
+            self.host.info(
+                f"slurm-lustre: job {entry.rec.jobid} (rule {entry.rec.rule}) "
+                f"{d.message} ({where}); retrying with {new}."
+            )
+        else:
+            self.host.debug(
+                f"slurm-lustre: job {entry.rec.jobid} (rule {entry.rec.rule}) "
+                f"{d.message} ({where}); held again."
+            )
+
+    def _aux_logs(self, w: Worker, task_id: TaskId, d: outcomes.Decision) -> list[str]:
+        """The task's own output files (Q8): ``tasks/<id>.out|.err``."""
+        if not d.failed_output:
+            return []
+        return [str(p) for p in self._task_files(w, task_id) if p.exists()]
+
+    @staticmethod
+    def _task_files(w: Worker, task_id: TaskId) -> list[Path]:
+        return [w.dir / "tasks" / f"{task_id}.out", w.dir / "tasks" / f"{task_id}.err"]
+
+    def _history(
+        self, entry: Entry, w: Worker, d: outcomes.Decision
+    ) -> HistoryRecord | None:
+        """Appends the history record of a collected task (N2 contract:
+        ``mem_limit_bytes`` is the limit the run had, ``at`` its end)."""
+        if d.history is None or d.measured is None or entry.limits is None:
+            return None
+        m = d.measured
+        assert self.history is not None
+        f = entry.features
+        record = HistoryRecord(
+            at=m.at,
+            run_id=self.run_id,
+            worker=w.name,
+            task_id=entry.task_id,
+            rule=f.rule,
+            version_hash=f.version_hash,
+            version_first_seen=f.version_first_seen,
+            factor_group=f.factor_group,
+            wildcards=list(f.wildcards),
+            params=list(f.params),
+            threads=f.threads,
+            input_key=f.input_key,
+            attempt=max(1, entry.rec.attempt),
+            outcome=d.history,
+            wall_s=m.wall_s,
+            overhead_s=m.overhead_s,
+            peak_rss_bytes=m.peak_rss_bytes,
+            time_limit_s=entry.limits.time_limit_s,
+            mem_limit_bytes=entry.limits.mem_limit_bytes,
+            slurm_job_id=SlurmJobId(w.job_id) if w.job_id else None,
+            host=w.host,
+        )
+        self.history.append(record)
+        return record
+
+    def _finish_success(self, entry: Entry) -> list[Any]:
+        info = entry.info or self.host.report_submission(entry.rec.job, "")
+        self._forget(entry)
+        self.host.report_success(info)
+        return self.conflicts.remove(entry.rec.job)
+
+    def _finish_error(self, entry: Entry, message: str, aux: list[str]) -> list[Any]:
+        self._forget(entry)
+        self.host.report_error(entry.rec.job, entry.info, message, aux)
+        return self.conflicts.remove(entry.rec.job)
+
+    def _report_error(self, entry: Entry, message: str, aux: list[str]) -> None:
+        """Reports a job as an error and unblocks the jobs waiting for it."""
+        self._unblock(self._finish_error(entry, message, aux))
+
+    def _forget(self, entry: Entry) -> None:
+        self.entries.pop(entry.rec.job, None)
+        self.by_task.pop(entry.task_id, None)
+        self.mirror.forget([entry.task_id])
+
+    def _unblock(self, keys: Iterable[Any]) -> None:
+        for key in keys:
+            entry = self.entries.get(key)
+            if entry is None or not entry.blocked:
+                continue
+            entry.blocked = False
+            if entry.state == "held":
+                flags = entry.rec.flags(False, entry.own_worker)
+                escalation = self.escalations.get(entry.rec.outputs_key())
+                esc = escalation.limits if escalation and escalation.retries else None
+                request = UpdateRequest(
+                    id=0,
+                    task_id=entry.task_id,
+                    flags=flags,
+                    not_before=entry.not_before,
+                    escalated=esc,
+                )
+                self._ack(_with_id(request))
+
+    def _retention(
+        self, w: Worker, summary: ManifestSummary | None, failed: bool
+    ) -> None:
+        policy = self.raw.keep_worker_dirs
+        if policy == "always" or (policy == "failed" and failed):
+            return
+        files = [
+            w.dir / BATCH,
+            w.dir / ABANDONED,
+            w.dir / MANIFEST,
+            w.dir / "output.out",
+            w.dir / "output.err",
+            *w.script_files,
+            self.state.tasks_json(self.run_id, w.seq),
+        ]
+        if w.job_id is not None:
+            files.append(w.dir / f"slurm-{w.job_id}.out")
+        for task_id in w.task_ids:
+            files += self._task_files(w, task_id)
+        dirs = [w.dir / "tasks", w.dir / "tmp", *w.tmp_dirs, w.dir]
+        result = remove_known(files, dirs)
+        self.kept_dirs += len(result.kept_dirs)
+        del summary
+
+    # ------------------------------------------------------------------
+    # The existence check (V1) for workers whose sbatch failed.
+
+    def _recheck_tombstones(self) -> list[Worker]:
+        pending = [w for w in self.workers.values() if w.needs_check]
+        if not pending:
+            return []
+        return self._existence_check(pending)
+
+    def _existence_check(self, workers: list[Worker]) -> list[Worker]:
+        for w in workers:
+            if not w.tombstoned:
+                tombstone(w.dir)
+                w.tombstoned = True
+        assert self.index is not None
+        query = ExistenceQuery(
+            names=[w.name for w in workers],
+            start=self.index.header.started_at,
+            manifest_exists={w.name: (w.dir / MANIFEST).exists() for w in workers},
+        )
+        verdicts = query.run(self.slurm)
+        ended = []
+        now = self.now()
+        for w in workers:
+            v = verdicts[w.name]
+            if v.kind is Existence.INCONCLUSIVE:
+                self.host.warning(
+                    f"slurm-lustre: cannot tell whether worker {w.name} exists "
+                    "(squeue or sacct failed); checking again next cycle."
+                )
+                continue
+            w.needs_check = False
+            if v.kind in (Existence.RUNNING, Existence.ENDED):
+                w.job_id = v.job_id or w.job_id
+                if w.job_id is not None:
+                    self._index(
+                        RunIndexSubmitted(
+                            at=now, seq=w.seq, slurm_job_id=SlurmJobId(w.job_id)
+                        )
+                    )
+                self._mark_submitted(w)
+                if v.kind is Existence.RUNNING:
+                    with contextlib.suppress(FileNotFoundError):
+                        untombstone(w.dir)
+                    w.tombstoned = False
+                    self.host.info(
+                        f"slurm-lustre: worker {w.name} exists although sbatch "
+                        f"failed (Slurm job {w.job_id or '?'}, {v.detail})."
+                    )
+                else:
+                    ended.append(w)
+                continue
+            # Not found: no task can have run.
+            self.slurm.scancel_name(w.name)
+            self._index(RunIndexAbandoned(at=now, seq=w.seq))
+            self.abandoned[w.name] = w
+            del self.workers[w.seq]
+            budget_over = (
+                self.sbatch_fail_since is not None
+                and now - self.sbatch_fail_since >= self.raw.sbatch_failure_budget
+            )
+            entries = [
+                e
+                for t in w.task_ids
+                if (e := self.by_task.get(t)) is not None and e.worker == w.seq
+            ]
+            if budget_over:
+                for e in entries:
+                    self._report_error(
+                        e,
+                        "sbatch failed for "
+                        f"{now - (self.sbatch_fail_since or now):.0f} s "
+                        "(sbatch_failure_budget).",
+                        [],
+                    )
+            else:
+                self._release(entries)
+        return ended
+
+    def _release(self, entries: list[Entry]) -> None:
+        if not entries:
+            return
+        not_before = self.now() + self.sbatch_backoff
+        for e in entries:
+            e.state = "held"
+            e.worker = None
+            e.info = None
+            e.limits = None
+            e.not_before = not_before
+        ids = [e.task_id for e in entries]
+        reply = self._call(
+            lambda i: ReleaseRequest(id=i, task_ids=ids, not_before=not_before),
+            ReleaseReply,
+        )
+        unknown = set(reply.unknown)
+        if unknown:
+            tasks = [self._plan_task(e) for e in entries if e.task_id in unknown]
+            add = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
+            self._store_predictions(add)
+
+    def _mark_submitted(self, w: Worker) -> None:
+        w.state = "submitted"
+        self.poll_due = True
+        ids = list(w.task_ids)
+        self._ack(lambda i: SubmittedRequest(id=i, task_ids=ids))
+        self.mirror.forget(ids)
+
+    def _index(self, line: Any) -> None:
+        assert self.index is not None
+        try:
+            self.index.append(line)
+        except IndexWriteError as e:
+            self._index_failure(e)
+            raise
+
+    def _index_failure(self, e: OSError) -> None:
+        if self.index_failed:
+            return
+        self.index_failed = True
+        self.host.error(
+            f"slurm-lustre: {e}. No more workers are submitted (T12); held jobs "
+            "are reported as errors."
+        )
+        self._fail_held("the run index cannot be written")
+
+    # ------------------------------------------------------------------
+    # 4./5. Pack and submit.
+
+    def _running_summary(self) -> RunningSummary:
+        pending = running = 0
+        for w in self.workers.values():
+            if w.state == "submitting" or w.slurm_state in (None, "PENDING"):
+                pending += 1
+            else:
+                running += 1
+        return RunningSummary(pending=pending, running=running)
+
+    def _pack_and_submit(self, inbox_quiet: bool) -> None:  # noqa: PLR0912
+        if not any(e.state == "held" for e in self.entries.values()):
+            return
+        now = self.now()
+        running = self._running_summary()
+        reply = self._call(
+            lambda i: PackRequest(
+                id=i, now=now, running=running, inbox_quiet=inbox_quiet
+            ),
+            PackReply,
+        )
+        self.mirror.apply(reply.state_changes)
+        for change in reply.state_changes:
+            if isinstance(change, CalibrationDone):
+                key = (change.rule, change.version_hash, change.factor_group)
+                if key not in self.calibrations_done:
+                    self.calibrations_done.add(key)
+                    self.host.info(
+                        f"slurm-lustre: rule {change.rule}: the new code version "
+                        f"{change.version_hash} is calibrated; its jobs are packed "
+                        "normally now."
+                    )
+            elif isinstance(change, CalibrationSampled):
+                self.host.info(
+                    f"slurm-lustre: rule {change.rule}: new code version "
+                    f"{change.version_hash}; running a calibration sample of "
+                    f"{len(change.sample)} jobs first."
+                )
+        for p in reply.changed_predictions:
+            entry = self.by_task.get(p.task_id)
+            if entry is not None:
+                entry.prediction = p.prediction
+        failed: list[Worker] = []
+        unsubmitted: list[Entry] = []
+        for packed in reply.workers:
+            entries = [
+                self.by_task[t.task_id]
+                for t in packed.tasks
+                if t.task_id in self.by_task
+            ]
+            if failed or self.stop.is_set():
+                unsubmitted += entries
+                continue
+            worker = self._submit(packed)
+            if worker is not None and worker.needs_check:
+                failed.append(worker)
+        if unsubmitted:
+            self._release(unsubmitted)
+        if failed:
+            self.sbatch_backoff = min(
+                max(self.sbatch_backoff * 2, BACKOFF_MIN_S), BACKOFF_MAX_S
+            )
+            ended = self._existence_check(failed)
+            if ended:
+                self._collect(ended)
+
+    def _submit(self, packed: PackedWorker) -> Worker | None:
+        seq = self.next_seq
+        self.next_seq += 1
+        name = WorkerName.make(self.run_id, seq)
+        wdir = self.state.worker_dir(self.run_id, seq)
+        entries = [self.by_task[t.task_id] for t in packed.tasks]
+        worker = Worker(
+            seq, name, wdir, [t.task_id for t in packed.tasks], packed.reason
+        )
+        # 1. dirs: the worker dir and the output/log parents (Q1).
+        wdir.mkdir(parents=True, exist_ok=False)
+        self.state.run_tasks_dir(self.run_id).mkdir(parents=True, exist_ok=True)
+        parents = set()
+        for e in entries:
+            for o in e.rec.outputs:
+                parents.add(os.path.dirname(o.path))
+            for log in e.rec.logs:
+                parents.add(os.path.dirname(log))
+        for parent in sorted(parents):
+            os.makedirs(parent, exist_ok=True)
+        # 2. batch.json, 3. .tasks.json.
+        tasks = []
+        for t in packed.tasks:
+            e = self.by_task[t.task_id]
+            e.limits = outcomes.TaskLimits(t.time_limit_s, t.mem_limit_bytes)
+            tasks.append(self._task(e, t, worker))
+        spec = WorkerSpec(
+            name=name,
+            seq=seq,
+            run_id=self.run_id,
+            cores=packed.cores,
+            mem_bytes=packed.mem_bytes,
+            admission_cores=packed.admission_cores,
+            admission_mem_bytes=packed.admission_mem_bytes,
+            walltime_s=packed.walltime_s,
+            grace_s=float(self.raw.signal_grace),
+            term_lead_s=float(self.raw.term_lead),
+            plugin_version=__version__,
+            watchdog_interval_s=float(self.raw.mem_watchdog_interval),
+            fsync_interval_s=float(self.raw.fsync_interval),
+            per_task_tmpdir=bool(self.raw.per_task_tmpdir),
+            io_buffer_bytes=self.raw.io_buffer_bytes,
+            kill_delay_s=_env_float("SLS_TEST_KILL_DELAY_S"),
+            term_lead_kill_delay_s=_env_float("SLS_TEST_TERM_LEAD_KILL_DELAY_S"),
+            sigterm_wait_s=_env_float("SLS_TEST_SIGTERM_WAIT_S"),
+        )
+        write_document(wdir / BATCH, Batch(worker=spec, tasks=tasks))
+        write_document(
+            self.state.tasks_json(self.run_id, seq),
+            WorkerTasks(
+                run_id=self.run_id,
+                seq=seq,
+                worker=name,
+                tasks=[self._task_paths(e) for e in entries],
+            ),
+        )
+        # 4. submitting, fsynced.
+        self._index(RunIndexSubmitting(at=self.now(), seq=seq))
+        worker.submitted_at = self.now()
+        self.workers[seq] = worker
+        # 5. report the submission per task (D2).
+        for e in entries:
+            e.state = "submitted"
+            e.worker = seq
+            e.not_before = None
+            e.info = self.host.report_submission(e.rec.job, name)
+        if self.stop.is_set():
+            # Cancelled before sbatch: the cancel work tombstones it.
+            return worker
+        # 6. sbatch.
+        script = job_script(
+            cores=packed.cores,
+            mem_bytes=packed.mem_bytes,
+            walltime_s=packed.walltime_s,
+            constraint=self.raw.constraint,
+            grace_s=self.raw.signal_grace,
+            worker_dir=wdir,
+            name=name,
+            binary=self.binary,
+        )
+        job_id, result = self.slurm.sbatch(script)
+        if job_id is None:
+            now = self.now()
+            if self.sbatch_fail_since is None:
+                self.sbatch_fail_since = now
+            self.host.warning(
+                f"slurm-lustre: sbatch of worker {name} failed "
+                f"({result.describe()}); checking whether the job exists."
+            )
+            worker.needs_check = True
+            return worker
+        self.sbatch_fail_since = None
+        self.sbatch_backoff = 0.0
+        worker.job_id = job_id
+        # 7. submitted, fsynced; 8. tell plan.
+        self._index(
+            RunIndexSubmitted(at=self.now(), seq=seq, slurm_job_id=SlurmJobId(job_id))
+        )
+        self._mark_submitted(worker)
+        rules = Counter(e.rec.rule for e in entries)
+        self.host.info(
+            f"slurm-lustre: submitted worker {name} (Slurm job {job_id}): "
+            f"{len(entries)} runs ({_counts(rules)}), "
+            f"{packed.cores} cores, {packed.mem_bytes // MIB} MiB, time limit "
+            f"{_hms(packed.walltime_s)}, triggered by {packed.reason}."
+        )
+        if self.stop.is_set():
+            # T8: an id that arrives after the stop flag was set.
+            self.slurm.scancel_ids([job_id])
+        return worker
+
+    def _tmpdir(self, worker: Worker, task_id: TaskId) -> Path:
+        tmp = worker.dir / "tmp"
+        if self.raw.per_task_tmpdir:
+            sub = tmp / str(task_id)
+            worker.tmp_dirs.append(sub)
+            return sub
+        return tmp
+
+    def _task(self, e: Entry, t: Any, worker: Worker) -> Task:
+        rec = e.rec
+        tmpdir = self._tmpdir(worker, e.task_id)
+        env_set: dict[str, str] = {}
+        env_unset: list[str] = []
+        env_prepend: dict[str, str] = {}
+        if rec.kind == "shell":
+            assert rec.shell is not None
+            command = rec.shell.command
+            if rec.tmpdir_sentinel:
+                command = command.replace(rec.tmpdir_sentinel, str(tmpdir))
+            executable = rec.shell.executable
+            argv0 = "/bin/sh"
+            env_set = dict(rec.shell.env_set)
+            env_unset = list(rec.shell.env_unset)
+            env_prepend = dict(rec.shell.env_prepend)
+        else:
+            assert rec.fallback_exec is not None
+            command = rec.fallback_exec
+            executable = self.bash
+            argv0 = "bash"
+        args, needs_script = build_args(command)
+        script_file = None
+        if needs_script:
+            path = worker.dir / f"script-{e.task_id}.sh"
+            path.write_text(command + "\n")
+            worker.script_files.append(path)
+            script_file = str(path)
+        return Task(
+            task_id=e.task_id,
+            rule=rec.rule,
+            kind=rec.kind,
+            workdir=rec.workdir,
+            executable=executable,
+            argv0=argv0,
+            args=args,
+            script_file=script_file,
+            env_set=env_set,
+            env_unset=env_unset,
+            env_prepend=env_prepend or None,
+            outputs=list(rec.outputs),
+            logs=list(rec.logs),
+            threads=rec.threads,
+            mem_limit_bytes=t.mem_limit_bytes,
+            admission_mem_bytes=t.admission_mem_bytes,
+            time_limit_s=t.time_limit_s,
+            planned_time_s=t.planned_time_s,
+            order=t.order,
+        )
+
+    def _task_paths(self, e: Entry) -> TaskPaths:
+        rec, f = e.rec, e.features
+        return TaskPaths(
+            task_id=e.task_id,
+            rule=rec.rule,
+            kind=rec.kind,
+            outputs=list(rec.outputs),
+            logs=list(rec.logs),
+            inputs=list(rec.inputs),
+            shellcmd_sha256=rec.shellcmd_sha256 if rec.kind == "shell" else None,  # type: ignore[arg-type]
+            version_hash=f.version_hash,
+            version_first_seen=f.version_first_seen,
+            factor_group=f.factor_group,
+            wildcards=list(f.wildcards),
+            params=list(f.params),
+            input_key=f.input_key,
+            attempt=max(1, rec.attempt),
+            threads=rec.threads,
+        )
+
+    def _update_hold_episode(self) -> None:
+        held = [e for e in self.entries.values() if e.state == "held"]
+        if held and not self.hold_episode:
+            self.hold_episode = True
+            self.host.info(
+                f"slurm-lustre: holding {len(held)} jobs to pack them into workers "
+                f"(up to {self.raw.hold_time} s)."
+            )
+        elif not held:
+            self.hold_episode = False
+
+    # ------------------------------------------------------------------
+    # Cancel (R2, U4) and shutdown.
+
+    def _cancel_work(self) -> None:
+        self.cancelled = True
+        for w in self.workers.values():
+            if w.job_id is None and not w.tombstoned:
+                with contextlib.suppress(OSError):
+                    tombstone(w.dir)
+                    w.tombstoned = True
+        ids = [w.job_id for w in self.workers.values() if w.job_id is not None]
+        with contextlib.suppress(Exception):
+            if ids:
+                self.slurm.scancel_ids(ids)
+        for w in self.workers.values():
+            if w.job_id is None:
+                with contextlib.suppress(Exception):
+                    self.slurm.scancel_name(w.name)
+        for name in self.adopted_names:
+            with contextlib.suppress(Exception):
+                self.slurm.scancel_name(name)
+        if self.index is not None:
+            with contextlib.suppress(OSError):
+                self.index.append(RunIndexCancelled(at=self.now()))
+        if self.workers:
+            self.host.info(
+                f"slurm-lustre: cancelled {len(self.workers)} workers "
+                f"({', '.join(sorted(ids, key=int)) or 'not yet submitted'})."
+            )
+
+    def best_effort_cancel(self) -> None:
+        """``cancel_jobs`` without an acknowledgement (another thread)."""
+        with contextlib.suppress(Exception):
+            ids = list(self.snapshot_ids())
+            if ids:
+                self.slurm.scancel_ids(ids)
+
+    def shutdown(
+        self, local_jobs: Iterable[tuple[str, JobDirs, frozenset[Any]]] = ()
+    ) -> None:
+        """After the status thread was joined (plan §1.1 ``shutdown()``)."""
+        self._conflict_summary(local_jobs)
+        if self.kept_dirs:
+            self.host.warning(
+                f"slurm-lustre: {self.kept_dirs} worker directories could not be "
+                "removed (not empty)."
+            )
+        if self.plan is not None:
+            with contextlib.suppress(Exception):
+                if self.plan.alive():
+                    self.plan.ack(lambda i: ShutdownRequest(id=i))
+            self.plan.close()
+            self.plan = None
+        if self.heartbeat is not None:
+            self.heartbeat.stop()
+        if self.history is not None:
+            self.history.close()
+        if self.index is None:
+            return
+        with contextlib.suppress(OSError):
+            self.index.append(RunIndexEnded(at=self.now()))
+        clean = not self.workers and not self.adopted_names and not self.cancelled
+        if clean:
+            self._end_run()
+        self.index.close()
+
+    def _end_run(self) -> None:
+        from .formats import ActiveLine
+        from .statefiles import append_and_sync
+
+        for w in self.abandoned.values():
+            remove_known(
+                [
+                    w.dir / BATCH,
+                    w.dir / ABANDONED,
+                    w.dir / MANIFEST,
+                    *w.script_files,
+                    self.state.tasks_json(self.run_id, w.seq),
+                ],
+                [w.dir / "tmp", w.dir],
+            )
+        remove_known(
+            [],
+            [
+                self.state.run_tasks_dir(self.run_id),
+                self.state.run_workers_dir(self.run_id),
+            ],
+        )
+        with contextlib.suppress(OSError):
+            append_and_sync(
+                self.state.active,
+                ActiveLine(event="end", run_id=self.run_id, at=self.now()),
+            )
+
+    def _conflict_summary(
+        self, local_jobs: Iterable[tuple[str, JobDirs, frozenset[Any]]]
+    ) -> None:
+        by_dir: Counter[str] = Counter()
+        for c, n in self.conflicts.pairs.items():
+            by_dir[c.dir] += n
+        if by_dir:
+            lines = [f"  {d}: {n} pairs" for d, n in by_dir.most_common(20)]
+            self.host.warning(
+                "slurm-lustre: jobs that were serialized because of directory "
+                "conflicts:\n" + "\n".join(lines) + "\n" + FORBIDDEN_LAYOUT_HINT
+            )
+        local = local_conflicts(local_jobs, self.seen_dirs)
+        if local:
+            lines = [
+                f"  {d} (local rule {r}): {n}" for (d, r), n in local.most_common(20)
+            ]
+            self.host.warning(
+                "slurm-lustre: possible conflicts with local jobs (not "
+                "preventable):\n" + "\n".join(lines)
+            )

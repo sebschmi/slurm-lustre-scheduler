@@ -104,6 +104,10 @@ SCHEDULER_ATTRIBUTES: tuple[str, ...] = (
     "_executor_error",
 )
 
+# Attributes of workflow.dag_settings read in the first status cycle (I2:
+# warn when --rerun-incomplete is not set).
+DAG_SETTINGS_ATTRIBUTES: tuple[str, ...] = ("force_incomplete",)
+
 _MISSING = object()
 
 
@@ -261,7 +265,17 @@ def run_scheduler_selftest(workflow: Any) -> bool:
     scheduler = getattr(workflow, "scheduler", None)
     if scheduler is None:
         return False
-    raise_if_missing(check_scheduler(scheduler))
+    missing = check_scheduler(scheduler)
+    dag_settings = getattr(workflow, "dag_settings", _MISSING)
+    if dag_settings is _MISSING:
+        missing.append("workflow.dag_settings")
+    else:
+        missing.extend(
+            missing_attributes(
+                dag_settings, DAG_SETTINGS_ATTRIBUTES, "workflow.dag_settings"
+            )
+        )
+    raise_if_missing(missing)
     return True
 
 

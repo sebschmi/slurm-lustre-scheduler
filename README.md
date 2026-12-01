@@ -28,6 +28,7 @@ Per-rule settings are **one string** in the form `rule:name,name;rule2:name`, an
 
 ```yaml
 executor: slurm-lustre
+rerun-incomplete: true
 slurm-lustre-input-wildcards: "tsalign:pair_a,pair_b;fpa_scan:pair_a,pair_b"
 slurm-lustre-version-factor-by: "tsalign:alignment_method"
 slurm-lustre-version-inputs: none
@@ -36,6 +37,12 @@ slurm-lustre-version-inputs: none
 Snakemake's profile loader silently drops a YAML mapping or an empty (null) value given for a plugin setting, and turns an empty string into the profile directory's path. As a best-effort check, the plugin re-reads the profiles Snakemake used (`--profile`, `$SNAKEMAKE_PROFILE`, the workflow profile) and stops with an error if it finds such a value, unless the same setting is also given on the command line or in a later profile. The check may miss unusual setups (for example Snakemake called through its Python API), so always use the string form.
 
 **Directory layout on Lustre.** Two jobs that write into the same directory (or one writes where the other reads) never run at the same time: the plugin serializes them, with no per-rule opt-out. So layouts such as `logs/{rule}/{sample}.log` or a flat `results/{sample}.x` must not be used: give every job its own directory, e.g. `results/{sample}/x` and `logs/{sample}/{rule}.log`.
+
+**`--rerun-incomplete` is needed for restarts.** After a crash or kill of the Snakemake process, the outputs of its running workers carry Snakemake's incomplete markers, and without `--rerun-incomplete` Snakemake stops before the plugin can recover those workers. Keep `rerun-incomplete: true` in the profile; the plugin warns at start-up when it is not set.
+
+**Worker temporary files.** Each worker has one TMPDIR, `tmp/` in its worker directory, shared by its tasks (`TMPDIR`, `TMP`, `TEMP`, `TEMPDIR` and `{resources.tmpdir}` point there). Only the worker's node writes there (a single Lustre client, so no directory-lock contention): the plugin never creates, reads or deletes anything in it while the worker is in the queue, and removes it only after collecting the worker.
+
+**Fallback jobs.** Jobs without a shell command (`run:`, `script:`, ...) run an inner Snakemake in their worker, each in its own worker by default (`fallback-tasks-per-worker`). In the TSE pipeline, `compare_ts` should become a local rule or a `shell:` rule.
 
 Rule names in per-rule settings must exist in the workflow; they may be any rule name without whitespace, `:`, `,` or `;`. Wildcard and input names must be identifiers.
 

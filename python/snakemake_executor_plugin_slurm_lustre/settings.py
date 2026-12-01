@@ -607,5 +607,5 @@ common_settings = CommonSettings(
     # decision runs in the status cycle, so this is short. check_active_jobs
     # may run before Executor.__post_init__ finishes (the status thread starts
     # first) and must tolerate that.
-    init_seconds_before_status_checks=5,
+    init_seconds_before_status_checks=1,
 )

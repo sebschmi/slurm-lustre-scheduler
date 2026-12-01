@@ -81,6 +81,7 @@ class FakeWorkflow:
         self.deployment_settings = deployment_settings or SimpleNamespace(
             conda_not_block_search_path_envvars=False
         )
+        self.dag_settings = SimpleNamespace(force_incomplete=True)
 
     @property
     def rules(self) -> list[Any]:
@@ -222,6 +223,11 @@ def test_scheduler_selftest_waits_for_the_scheduler() -> None:
     assert run_scheduler_selftest(workflow) is False
     workflow._scheduler = FakeScheduler()
     assert run_scheduler_selftest(workflow) is True
+    workflow.dag_settings = SimpleNamespace()
+    with pytest.raises(
+        WorkflowError, match=r"workflow\.dag_settings\.force_incomplete"
+    ):
+        run_scheduler_selftest(workflow)
     workflow._scheduler = object()
     with pytest.raises(WorkflowError, match=r"workflow\.scheduler\._user_kill"):
         run_scheduler_selftest(workflow)

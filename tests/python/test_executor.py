@@ -18,7 +18,12 @@ def test_status_cycles_change_nothing_before_start_up_finished() -> None:
     executor = Executor.__new__(Executor)
     executor._ready = threading.Event()
     calls = []
-    executor._first_cycle = lambda: calls.append("first")  # type: ignore[method-assign]
+
+    def first() -> bool:
+        calls.append("first")
+        return False
+
+    executor._first_cycle = first  # type: ignore[method-assign]
     active = [object(), object()]
 
     assert asyncio.run(collect(executor, active)) == active

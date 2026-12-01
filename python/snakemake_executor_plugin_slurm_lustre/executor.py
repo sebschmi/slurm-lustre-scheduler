@@ -1,13 +1,22 @@
-"""The ``slurm-lustre`` executor (skeleton).
+"""The ``slurm-lustre`` executor: Snakemake's side of the plugin (plan §1.1).
 
-Part P0 only wires up start-up: settings validation, refusal of unsupported
-Snakemake modes, the self-test of Snakemake internals (the scheduler part in
-the first status cycle) and locating the binary. Submitting and collecting
-workers is implemented in part P6 (see docs/plan.md §1.1).
+- ``run_jobs`` (Snakemake's scheduler thread) prints each job, evaluates it
+  (:mod:`.taskbuild`) and puts the record into the engine's inbox. No lock,
+  no Slurm call; held jobs are not reported as submitted (D2).
+- ``check_active_jobs`` (the status thread) runs the engine's cycle
+  (:mod:`.core`): the status thread is the only owner of the plugin state.
+  It yields exactly the infos that were in flight before the cycle and
+  still are; the engine's registry is authoritative.
+- ``cancel_jobs`` sets the engine's stop flag and waits for the status
+  thread to acknowledge (R2, U4); ``shutdown`` finishes the run.
 """
 
+from __future__ import annotations
+
+import os
 import sys
 import threading
+import time
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
@@ -19,6 +28,8 @@ from snakemake_interface_executor_plugins.jobs import JobExecutorInterface
 from snakemake_interface_executor_plugins.settings import SharedFSUsage
 
 from .binary import locate_binary
+from .conflicts import JobDirs, normalize
+from .core import Engine
 from .profile_check import check_profiles
 from .selftest import run_scheduler_selftest, run_selftest
 from .settings import (
@@ -27,11 +38,17 @@ from .settings import (
     ParsedSettings,
     parse_settings,
 )
+from .statefiles import StateDir
+from .taskbuild import Deployment, Evaluator
 
-NOT_IMPLEMENTED = (
-    "The slurm-lustre executor cannot run jobs yet: it is under development "
-    "(see https://github.com/sebschmi/slurm-lustre-scheduler/issues/2)."
-)
+#: Seconds between two wake-ups of the status thread. A full cycle runs
+#: every status interval; the short tick lets a cancel be acknowledged
+#: quickly [plan choice].
+TICK_S = 1
+
+#: Settings of the stock Slurm plugin that this plugin ignores (plan §1.3).
+IGNORED_SLURM_RESOURCES = ("slurm_extra", "constraint", "clusters", "slurm_partition")
+IGNORED_SLURM_OPTIONS = ("--slurm-requeue", "slurm-requeue")
 
 
 def effective_status_interval(
@@ -84,18 +101,46 @@ def check_refusals(remote_execution_settings: Any, storage_settings: Any) -> Non
         )
 
 
+def ignored_slurm_settings(workflow: Any, argv: list[str]) -> list[str]:
+    """The stock Slurm plugin's settings found in this run (X1)."""
+    found: set[str] = set()
+    wanted = set(IGNORED_SLURM_RESOURCES)
+    try:
+        defaults = workflow.resource_settings.default_resources
+        if defaults is not None and hasattr(defaults, "keys"):
+            found |= set(defaults.keys()) & wanted
+    except Exception:
+        pass
+    for rule in getattr(workflow, "rules", []):
+        try:
+            found |= set(rule.resources.keys()) & wanted
+        except Exception:
+            continue
+    for arg in argv:
+        if any(arg.startswith(o) for o in IGNORED_SLURM_OPTIONS):
+            found.add("slurm-requeue")
+    return sorted(found)
+
+
 class Executor(RemoteExecutor):  # type: ignore[misc]
     """Batches many Snakemake jobs into few Slurm jobs (workers)."""
 
     settings: ParsedSettings
     binary: Path
+    engine: Engine
+    evaluator: Evaluator
+    status_interval: int
+    workdir: str
     _scheduler_checked: bool = False
+    _start_failed: bool = False
 
     def __init__(self, workflow: Any, logger: Any) -> None:
         # RemoteExecutor.__init__ starts the status thread before it calls
         # __post_init__, so check_active_jobs can run before start-up has
         # finished. Status cycles do nothing until _ready is set.
         self._ready = threading.Event()
+        self._cores_override: int | None = None
+        self._last_cycle = 0.0
         super().__init__(workflow, logger)
 
     def __post_init__(self) -> None:
@@ -121,41 +166,225 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
         )
         run_selftest(self.workflow)
         self.binary = locate_binary(settings.binary)
-        self.next_seconds_between_status_checks = effective_status_interval(
+        self.status_interval = effective_status_interval(
             self.workflow.remote_execution_settings.seconds_between_status_checks,
             settings,
         )
+        self.next_seconds_between_status_checks = min(TICK_S, self.status_interval)
+        ignored = ignored_slurm_settings(self.workflow, sys.argv[1:])
+        if ignored:
+            self.logger.warning(
+                "slurm-lustre ignores these settings of the stock Slurm plugin: "
+                + ", ".join(ignored)
+                + " (workers get --constraint from the slurm-lustre constraint "
+                "setting, and are never requeued)."
+            )
+        workdir = os.path.abspath(os.getcwd())
+        self.workdir = workdir
+        self.evaluator = Evaluator(
+            self.settings,
+            workdir,
+            Deployment.of(self.workflow),
+            self._format_fallback,
+            info=self.logger.info,
+            warning=self.logger.warning,
+        )
+        from snakemake import __version__ as snakemake_version
+
+        self.engine = Engine(
+            settings=self.settings,
+            host=_Host(self),
+            state=StateDir(Path(workdir) / settings.state_dir),
+            binary=self.binary,
+            snakemake_version=str(snakemake_version),
+        )
+
+    # --- fallback commands ------------------------------------------------
+
+    @property
+    def cores(self) -> Any:
+        if self._cores_override is not None:
+            return self._cores_override
+        return super().cores
+
+    def _format_fallback(self, job: Any) -> str:
+        """``format_job_exec`` with ``--cores <threads>`` (one Snakemake
+        level, the local executor inside the worker)."""
+        self._cores_override = max(1, int(job.threads))
+        try:
+            return str(self.format_job_exec(job))
+        finally:
+            self._cores_override = None
+
+    # --- scheduler thread --------------------------------------------------
 
     def run_jobs(self, jobs: list[JobExecutorInterface]) -> None:
-        raise WorkflowError(NOT_IMPLEMENTED)
+        for job in jobs:
+            self.run_job_pre(job)
+            self.engine.inbox.put(self.evaluator.evaluate(job))
 
     def run_job(self, job: JobExecutorInterface) -> None:
-        raise WorkflowError(NOT_IMPLEMENTED)
+        self.run_jobs([job])
+
+    # --- status thread -------------------------------------------------------
 
     async def check_active_jobs(
         self, active_jobs: list[SubmittedJobInfo]
     ) -> AsyncGenerator[SubmittedJobInfo, None]:
-        if not self._ready.is_set():
+        if not self._ready.is_set() or self._start_failed or not self._first_cycle():
             # Start-up has not finished: change nothing.
             for job_info in active_jobs:
                 yield job_info
             return
-        self._first_cycle()
-        # Nothing is ever submitted yet, so nothing can finish.
+        engine = self.engine
+        now = time.monotonic()
+        if engine.stop.is_set() or now - self._last_cycle >= self.status_interval:
+            self._last_cycle = now
+            engine.cycle()
+        in_flight = {
+            id(e.info)
+            for e in engine.entries.values()
+            if e.info is not None and e.state == "submitted"
+        }
         for job_info in active_jobs:
-            yield job_info
+            if id(job_info) in in_flight:
+                yield job_info
 
-    def _first_cycle(self) -> None:
-        """Start-up work of the first status cycle (plan §1.1): the scheduler
-        part of the self-test. Repeated until the scheduler exists.
+    def _first_cycle(self) -> bool:
+        """Start-up work of the first status cycle (plan §1.1, R23): the
+        scheduler self-test, then recovery and ``plan --serve``. Returns
+        whether the engine runs."""
+        if self.engine.started:
+            return True
+        try:
+            if not self._scheduler_checked:
+                self._scheduler_checked = run_scheduler_selftest(self.workflow)
+                if not self._scheduler_checked:
+                    return False
+                self._warn_rerun_incomplete()
+            self.engine.start()
+        except Exception as e:
+            self._start_failed = True
+            error = (
+                e
+                if isinstance(e, WorkflowError)
+                else WorkflowError(
+                    f"slurm-lustre could not start: {type(e).__name__}: {e}"
+                )
+            )
+            scheduler = self.workflow.scheduler
+            if scheduler is not None:
+                scheduler.executor_error_callback(error)
+            return False
+        return True
 
-        A failure raises WorkflowError; RemoteExecutor's status thread passes it
-        to the scheduler's executor_error_callback, which stops Snakemake.
-        P6 moves this into the cycle's error handling.
-        """
-        if not self._scheduler_checked:
-            self._scheduler_checked = run_scheduler_selftest(self.workflow)
+    def _warn_rerun_incomplete(self) -> None:
+        """I2: a restart after a crash or kill needs --rerun-incomplete."""
+        if not getattr(self.workflow.dag_settings, "force_incomplete", False):
+            self.logger.warning(
+                "slurm-lustre: --rerun-incomplete is not set. After a crash or "
+                "kill of this Snakemake process, restart with --rerun-incomplete "
+                "(or 'rerun-incomplete: true' in the profile): otherwise "
+                "Snakemake stops on the incomplete markers of the outputs of "
+                "running workers before the plugin can recover them."
+            )
+
+    # --- cancel and shutdown -------------------------------------------------
 
     def cancel_jobs(self, active_jobs: list[SubmittedJobInfo]) -> None:
-        # Nothing is ever submitted yet, so there is nothing to cancel.
-        pass
+        if not hasattr(self, "engine"):
+            return
+        engine = self.engine
+        engine.stop.set()
+        if not engine.started:
+            return
+        timeout = 4 * self.settings.raw.slurm_cmd_timeout + 30
+        if not engine.ack.wait(timeout):
+            self.logger.warning(
+                "slurm-lustre: the status thread did not acknowledge the cancel "
+                f"within {timeout} s; cancelling the known Slurm jobs directly."
+            )
+            engine.best_effort_cancel()
+
+    def shutdown(self) -> None:
+        super().shutdown()
+        if hasattr(self, "engine") and self.engine.started:
+            self.engine.shutdown(self._local_jobs())
+
+    def _local_jobs(self) -> list[tuple[str, JobDirs, frozenset[Any]]]:
+        """The DAG's local jobs that ran (D6, R20), each with the jobs it is
+        ordered with (ancestors and descendants)."""
+        result: list[tuple[str, JobDirs, frozenset[Any]]] = []
+        try:
+            dag = self.workflow.dag
+            for job in dag.jobs:
+                if not job.is_local or not dag.finished(job):
+                    continue
+                dirs = JobDirs.of(
+                    ((normalize(str(f), self.workdir), False) for f in job.output),
+                    (normalize(str(f), self.workdir) for f in job.log),
+                    ((normalize(str(f), self.workdir), False) for f in job.input),
+                )
+                related = _closure(job, dag.dependencies) | _closure(job, dag.depending)
+                result.append((str(job.name), dirs, frozenset(related)))
+        except Exception as e:
+            self.logger.debug(f"slurm-lustre: cannot list the local jobs: {e}")
+        return result
+
+
+def _closure(job: Any, edges: Any) -> set[Any]:
+    """Every job reachable from ``job`` through ``edges`` (job -> jobs)."""
+    seen: set[Any] = set()
+    stack = [job]
+    while stack:
+        for other in edges.get(stack.pop(), ()):
+            if other not in seen:
+                seen.add(other)
+                stack.append(other)
+    return seen
+
+
+class _Host:
+    """The engine's view of Snakemake (see :class:`.core.Host`)."""
+
+    def __init__(self, executor: Executor) -> None:
+        self.x = executor
+
+    def report_submission(self, job: Any, external_jobid: str) -> Any:
+        info = SubmittedJobInfo(job=job, external_jobid=external_jobid or None)
+        self.x.report_job_submission(info)
+        return info
+
+    def report_success(self, info: Any) -> None:
+        self.x.report_job_success(info)
+
+    def report_error(
+        self, job: Any, info: Any | None, message: str, aux_logs: list[str]
+    ) -> None:
+        if info is None:
+            info = SubmittedJobInfo(job=job)
+        self.x.report_job_error(info, msg=message + "\n", aux_logs=aux_logs)
+
+    def stopping_reason(self) -> str | None:
+        scheduler = self.x.workflow.scheduler
+        if scheduler is None:
+            return None
+        if getattr(scheduler, "_user_kill", None):
+            return "Snakemake is terminating (graceful stop requested)"
+        if getattr(scheduler, "_errors", False) and not getattr(
+            scheduler, "keepgoing", False
+        ):
+            return "a job failed and --keep-going is not set"
+        return None
+
+    def info(self, message: str) -> None:
+        self.x.logger.info(message)
+
+    def warning(self, message: str) -> None:
+        self.x.logger.warning(message)
+
+    def error(self, message: str) -> None:
+        self.x.logger.error(message)
+
+    def debug(self, message: str) -> None:
+        self.x.logger.debug(message)

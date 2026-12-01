@@ -104,6 +104,16 @@ class JobRecord:
     features: Features | None = None
     dirs: JobDirs = field(default_factory=JobDirs)
 
+    def describe(self) -> str:
+        """Rule, job id and wildcards, for log messages."""
+        wildcards = ""
+        if self.features is not None:
+            pairs = [*self.features.wildcards]
+            if self.features.input_key:
+                pairs.append(("input", self.features.input_key))
+            wildcards = ", wildcards " + ",".join(f"{k}={v}" for k, v in pairs)
+        return f"rule {self.rule}, jobid {self.jobid}{wildcards}"
+
     @property
     def failed(self) -> bool:
         return self.error is not None or self.refused is not None
@@ -253,7 +263,9 @@ class Evaluator:
         arrival = self.now()
         rule = str(getattr(job, "name", "?"))
         try:
-            jobid = int(job.jobid)
+            raw = job.jobid
+            # Group jobs have a uuid; the engine numbers them.
+            jobid = raw if isinstance(raw, int) and not isinstance(raw, bool) else -1
             attempt = int(getattr(job, "attempt", 1) or 1)
         except Exception as e:
             return JobRecord(job, arrival, rule, 0, 1, error=e)

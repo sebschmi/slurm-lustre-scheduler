@@ -60,12 +60,12 @@ Ids are unique within a file. A design requirement is listed in the part that im
 - **test:** the covering test. Written tests are in `code`, with their file. Planned tests are in *italics*; their part turns them into real tests.
 - **Q:** the design question the row depends on (Q1–Q10 and A1 are answered, see below). While a question is open, the recommended option is the provisional default (a setting where possible), and the part's PR lists it.
   - Q1–Q9: design review round 1 (#3); Q10: plan review round 2 (#5).
-  - `I1`–`I3`: interpretations of design sentences (#4), valid unless Sebastian objects.
+  - `I1`–`I3`: interpretations of design sentences (#4); I2 and I3 are confirmed (#4), I1 stands unless Sebastian objects.
   - `A1`: plan review round 3 (#6) asked for owner acknowledgement of a change to D19 (fatal pending reasons); answered (see below).
 
 ## Answered questions (Sebastian, #3, 2026-12-01)
 
-Q1–Q10 and A1 are answered; the interpretations I1–I3 stand unless Sebastian objects.
+Q1–Q10 and A1 are answered. I2 (`--rerun-incomplete` is required; the plugin warns at start-up without it) and I3 (one TMPDIR per worker; the plugin never touches a worker's `tmp/` while the worker is queued or running) are confirmed (#4); I1 stands unless Sebastian objects.
 
 | Q | decision | setting(s) | parts |
 |---|---|---|---|
