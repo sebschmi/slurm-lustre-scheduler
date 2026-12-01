@@ -171,11 +171,6 @@ pub struct HistoryCompacted {
     pub rule: String,
     /// File names in `history/<rule>/` (no directories).
     pub files: Vec<String>,
-    /// Compacted files replaced by this pointer. Readers ignore them; the
-    /// next compaction deletes them, so that a reader holding the previous
-    /// pointer still finds its files (plan §5.3).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retired: Option<Vec<String>>,
     pub written_at: f64,
     pub written_by: RunId,
 }
@@ -187,7 +182,7 @@ impl Enveloped for HistoryCompacted {
 impl Validate for HistoryCompacted {
     fn validate(&self) -> Result<(), String> {
         check_nonempty("rule", &self.rule)?;
-        for file in self.files.iter().chain(self.retired.iter().flatten()) {
+        for file in &self.files {
             if file.is_empty()
                 || file.contains('/')
                 || file.contains('\0')
@@ -198,7 +193,6 @@ impl Validate for HistoryCompacted {
             }
         }
         check_unique("file", &self.files)?;
-        check_unique("retired file", self.retired.iter().flatten())?;
         check_seconds("written_at", self.written_at)
     }
 }

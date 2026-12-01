@@ -886,18 +886,15 @@ class HistoryCompacted(_Record):
     FORMAT = "sls-history-compacted"
     rule: str
     files: list[str]
-    #: Compacted files replaced by this pointer; deleted at the next compaction.
-    retired: list[str] | None = None
     written_at: float
     written_by: RunId
 
     def validate(self) -> None:
         _nonempty("rule", self.rule)
-        for name in [*self.files, *(self.retired or [])]:
+        for name in self.files:
             if not name or "/" in name or "\0" in name or name in (".", ".."):
                 raise ValueError(f"invalid file name {name!r}")
         _unique("file", self.files)
-        _unique("retired file", self.retired or [])
         _seconds("written_at", self.written_at)
 
 
