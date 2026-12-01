@@ -21,6 +21,16 @@
       "const": "sls-history-compacted",
       "type": "string"
     },
+    "retired": {
+      "description": "Compacted files replaced by this pointer. Readers ignore them; the\nnext compaction deletes them, so that a reader holding the previous\npointer still finds its files (plan §5.3).",
+      "items": {
+        "type": "string"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
     "rule": {
       "type": "string"
     },
