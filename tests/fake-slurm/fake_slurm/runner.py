@@ -91,7 +91,7 @@ class Runner:
         assert job is not None
         self.key = job.key
         self.clock = Clock(job.time_factor)
-        self.rng = random.Random(f"{self.cfg.seed}:{job_id}")
+        self.jitter = usr1_jitter(self.cfg.seed, job_id, self.cfg.signal_jitter_max)
         self.batch_pid: int | None = None
         self.batch_status: int | None = None
         self.stop_signal: int | None = None
@@ -224,7 +224,7 @@ class Runner:
                 _, _, offset, _ = job.signal
                 jitter = job.rule.usr1_jitter
                 if jitter is None:
-                    jitter = self.rng.uniform(0.0, self.cfg.signal_jitter_max)
+                    jitter = self.jitter
                 job.usr1_jitter = jitter
                 job.usr1_at = end_env - self.clock.real(offset + jitter)
             job.term_at = end_env + self.clock.real(self.cfg.over_time_limit)
@@ -401,6 +401,12 @@ class Runner:
                 break
             time.sleep(self.cfg.tick)
         self.kill_all_sync()
+
+
+def usr1_jitter(seed: int, job_id: int, jitter_max: float) -> float:
+    """How early (Slurm seconds, in [0, jitter_max]) the --signal of a job
+    is sent; deterministic for a seed and job id."""
+    return random.Random(f"{seed}:{job_id}").uniform(0.0, jitter_max)
 
 
 def exit_code(status: int) -> str:
