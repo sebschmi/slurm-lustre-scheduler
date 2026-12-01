@@ -91,6 +91,8 @@ class PlanProcess:
         self._next_id = 1
         self._out_buf = b""
         self._err_buf = b""
+        #: Recent stderr lines (for refusal reasons).
+        self.recent: deque[str] = deque(maxlen=1000)
         argv = [str(binary), "plan", "--serve"] + (
             ["--no-history"] if no_history else []
         )
@@ -219,7 +221,18 @@ class PlanProcess:
         for line in lines:
             text = line.decode("utf-8", errors="replace").strip()
             if text:
+                self.recent.append(text)
                 self.log(text)
+
+    def refusal(self, task_id: str) -> str | None:
+        """The reason of an ``add`` refusal, from the stderr line
+        ``... task <id> refused: <reason>``."""
+        needle = f"task {task_id} refused: "
+        for text in reversed(self.recent):
+            i = text.find(needle)
+            if i >= 0:
+                return text[i + len(needle) :]
+        return None
 
     def alive(self) -> bool:
         return self.proc.poll() is None

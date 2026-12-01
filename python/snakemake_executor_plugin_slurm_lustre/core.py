@@ -285,6 +285,35 @@ def _sh_quote(text: str) -> str:
     return "'" + text.replace("'", "'\\''") + "'"
 
 
+def rebuild_task_file(
+    path: Path, stream: Path, extents: Iterable[tuple[int, int]]
+) -> bool:
+    """Writes a task's per-task file from its extents in the worker's
+    stream unless it already has exactly that size. Returns whether it was
+    rebuilt."""
+    spans = list(extents)
+    expected = sum(length for _, length in spans)
+    try:
+        if path.stat().st_size == expected:
+            return False
+    except FileNotFoundError:
+        pass
+    path.parent.mkdir(exist_ok=True)
+    tmp = path.with_name(path.name + ".rebuilt")
+    with open(stream, "rb") as src, open(tmp, "wb") as dst:
+        for offset, length in spans:
+            src.seek(offset)
+            left = length
+            while left > 0:
+                chunk = src.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                dst.write(chunk)
+                left -= len(chunk)
+    os.replace(tmp, path)
+    return True
+
+
 def _with_id(request: Any) -> Callable[[int], Any]:
     """A request factory that sets the request id."""
     return lambda i: dataclasses.replace(request, id=i)
@@ -558,7 +587,7 @@ class Engine:
         ]
         if tasks:
             reply = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
-            self._store_predictions(reply)
+            self._store_predictions(reply, tasks)
         groups = self.mirror.calibration_request(0).groups
         if groups:
             from .formats import CalibrationRequest
@@ -592,11 +621,37 @@ class Engine:
             escalated=escalation.limits if escalation and escalation.retries else None,
         )
 
-    def _store_predictions(self, reply: AddReply) -> None:
+    def _store_predictions(self, reply: AddReply, sent: list[PlanTask]) -> None:
+        """Stores the predictions of an ``add``. A task missing from them
+        was refused by ``plan --serve``, which names it on stderr (P5); a
+        held one is reported as an error."""
+        predicted = set()
         for p in reply.predictions:
+            predicted.add(p.task_id)
             entry = self.by_task.get(p.task_id)
             if entry is not None:
                 entry.prediction = p.prediction
+        refused = [t.task_id for t in sent if t.task_id not in predicted]
+        if not refused:
+            return
+        assert self.plan is not None
+        self.plan.drain_stderr()
+        released = []
+        for task_id in refused:
+            entry = self.by_task.get(task_id)
+            if entry is None:
+                continue
+            reason = self.plan.refusal(task_id) or "no reason given"
+            if entry.state != "held":
+                self.host.warning(
+                    f"slurm-lustre: plan --serve refused task {task_id} on replay "
+                    f"({reason}); its worker is still checked."
+                )
+                continue
+            released += self._finish_error(
+                entry, f"plan --serve refused the job: {reason}.", []
+            )
+        self._unblock(released)
 
     # ------------------------------------------------------------------
     # Stopping (D22) and failing held jobs.
@@ -705,7 +760,7 @@ class Engine:
         if new:
             tasks = [self._plan_task(e) for e in new]
             reply = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
-            self._store_predictions(reply)
+            self._store_predictions(reply, tasks)
         return drained
 
     # ------------------------------------------------------------------
@@ -922,7 +977,12 @@ class Engine:
             record = self._history(entry, w, decision)
             if record is not None:
                 records.append(record)
-            aux = self._aux_logs(w, task_id, decision)
+            aux = (
+                self._aux_logs(w, task_id, line)
+                if decision.action is outcomes.Action.ERROR
+                or (decision.limit_hit is not None and entry.rec.renders_resources)
+                else []
+            )
             if decision.action is outcomes.Action.SUCCESS:
                 released += self._finish_success(entry)
             elif decision.action is outcomes.Action.ERROR or (
@@ -938,8 +998,6 @@ class Engine:
                     )
                 released += self._finish_error(entry, f"{message} ({where})", aux)
             else:
-                if decision.failed_output:
-                    any_failed = True
                 self._log_rehold(entry, decision, where)
                 entry.own_worker = entry.own_worker or decision.own_worker
                 rehold.append(entry)
@@ -983,7 +1041,7 @@ class Engine:
                 reply = self._call(
                     lambda i: AddRequest(id=i, tasks=new_tasks), AddReply
                 )
-                self._store_predictions(reply)
+                self._store_predictions(reply, new_tasks)
         self._unblock(released)
 
     def _log_rehold(self, entry: Entry, d: outcomes.Decision, where: str) -> None:
@@ -1004,11 +1062,32 @@ class Engine:
                 f"{d.message} ({where}); held again."
             )
 
-    def _aux_logs(self, w: Worker, task_id: TaskId, d: outcomes.Decision) -> list[str]:
-        """The task's own output files (Q8): ``tasks/<id>.out|.err``."""
-        if not d.failed_output:
-            return []
-        return [str(p) for p in self._task_files(w, task_id) if p.exists()]
+    def _aux_logs(self, w: Worker, task_id: TaskId, line: Any) -> list[str]:
+        """The failed task's own output files (Q8): ``tasks/<id>.out|.err``.
+
+        The worker writes them for failed tasks; after a SIGKILL of the
+        worker they may be missing or partial. Then they are rebuilt here
+        from the task's extents in ``output.out``/``output.err`` (the source
+        of truth). Called only after the worker has left squeue."""
+        files = self._task_files(w, task_id)
+        extents = (
+            (
+                getattr(line, "stdout_extents", None),
+                getattr(line, "stderr_extents", None),
+            )
+            if line is not None
+            else (None, None)
+        )
+        result = []
+        for path, stream, spans in zip(
+            files, (w.dir / "output.out", w.dir / "output.err"), extents, strict=True
+        ):
+            if spans is not None:
+                with contextlib.suppress(OSError):
+                    rebuild_task_file(path, stream, spans)
+            if path.exists():
+                result.append(str(path))
+        return result
 
     @staticmethod
     def _task_files(w: Worker, task_id: TaskId) -> list[Path]:
@@ -1072,7 +1151,9 @@ class Engine:
     def _forget(self, entry: Entry) -> None:
         self.entries.pop(entry.rec.job, None)
         self.by_task.pop(entry.task_id, None)
-        self.mirror.forget([entry.task_id])
+        # A removed or failed calibration sample task is no longer
+        # outstanding (as in plan --serve).
+        self.mirror.removed([entry.task_id])
 
     def _unblock(self, keys: Iterable[Any]) -> None:
         for key in keys:
@@ -1216,7 +1297,7 @@ class Engine:
         if unknown:
             tasks = [self._plan_task(e) for e in entries if e.task_id in unknown]
             add = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
-            self._store_predictions(add)
+            self._store_predictions(add, tasks)
 
     def _mark_submitted(self, w: Worker) -> None:
         w.state = "submitted"
@@ -1357,6 +1438,7 @@ class Engine:
             fsync_interval_s=float(self.raw.fsync_interval),
             per_task_tmpdir=bool(self.raw.per_task_tmpdir),
             io_buffer_bytes=self.raw.io_buffer_bytes,
+            task_output_files=self.raw.task_output_files,  # type: ignore[arg-type]
             kill_delay_s=_env_float("SLS_TEST_KILL_DELAY_S"),
             term_lead_kill_delay_s=_env_float("SLS_TEST_TERM_LEAD_KILL_DELAY_S"),
             sigterm_wait_s=_env_float("SLS_TEST_SIGTERM_WAIT_S"),

@@ -323,3 +323,41 @@ rule f:
         for i in range(2)
     )
     assert spans[1][0] >= spans[0][1]  # one after another
+
+
+INTERLEAVED = """
+rule all:
+    input: expand("q/{i}/done.txt", i=range(3))
+
+rule q:
+    output: "q/{i}/done.txt"
+    shell: "for n in 1 2 3; do echo {wildcards.i} out $n; echo {wildcards.i} err $n >&2; sleep 0.3; done; [ {wildcards.i} != 1 ] || exit 3; touch {output}"
+"""
+
+
+def test_e2e_failed_task_output_files(wf: Workflow) -> None:
+    """Q8: the tasks share output.out/err; a failed task's aux logs hold
+    exactly its own output although the others' output interleaves."""
+    wf.write(INTERLEAVED)
+    result = wf.run("--keep-going")
+    assert result.returncode != 0
+    (run_id,) = run_ids(wf)
+    (worker,) = (wf.state / "workers" / run_id).iterdir()
+    stream = (worker / "output.out").read_text().splitlines()
+    first, last = stream.index("1 out 1"), stream.index("1 out 3")
+    assert any(not line.startswith("1 ") for line in stream[first:last])
+    outs = list((worker / "tasks").glob("*.out"))
+    assert len(outs) == 1  # task_output_files = failed
+    assert outs[0].read_text() == "1 out 1\n1 out 2\n1 out 3\n"
+    assert outs[0].with_suffix(".err").read_text() == "1 err 1\n1 err 2\n1 err 3\n"
+    assert str(outs[0]) in result.output  # an aux log of the error
+
+
+def test_e2e_task_output_files_all(wf: Workflow) -> None:
+    wf.write(INTERLEAVED.replace("[ {wildcards.i} != 1 ] || exit 3; ", ""))
+    result = wf.run(settings={"task-output-files": "all", "keep-worker-dirs": "always"})
+    assert result.returncode == 0, result
+    (run_id,) = run_ids(wf)
+    (worker,) = (wf.state / "workers" / run_id).iterdir()
+    texts = sorted(p.read_text() for p in (worker / "tasks").glob("*.out"))
+    assert texts == [f"{i} out 1\n{i} out 2\n{i} out 3\n" for i in range(3)]

@@ -39,6 +39,9 @@ def finished(outcome: str, **kw: object) -> ManifestFinished:
         "cpu_s": 1.0,
         "peak_rss_bytes": 100 * MIB,
         "overhead_s": 0.01,
+        "stdout_extents": [],
+        "stderr_extents": [],
+        "output_complete": True,
     }
     if outcome == "ok":
         fields["exit_code"] = 0
@@ -159,6 +162,9 @@ def test_interruptions_own_worker_then_error() -> None:
         cpu_s=0.5,
         peak_rss_bytes=1,
         overhead_s=0.0,
+        stdout_extents=[],
+        stderr_extents=[],
+        output_complete=False,
     )
     d = run(line, counters)
     assert d.action is Action.REHOLD

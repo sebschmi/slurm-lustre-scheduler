@@ -3,6 +3,7 @@ scripted Slurm and the real plan --serve."""
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import threading
 from collections.abc import Callable, Sequence
@@ -40,6 +41,7 @@ class Host:
         self.logs: list[tuple[str, str]] = []
         self.stop_reason: str | None = None
         self.stops_on_error = False
+        self.aux: list[list[str]] = []
 
     def report_submission(self, job: Any, external_jobid: str) -> Any:
         info = {"job": job, "name": external_jobid}
@@ -53,6 +55,7 @@ class Host:
         self, job: Any, info: Any | None, message: str, aux_logs: list[str]
     ) -> None:
         self.events.append(("error", (job.jobid, message)))
+        self.aux.append(aux_logs)
 
     def stopping_reason(self) -> str | None:
         return self.stop_reason
@@ -185,6 +188,22 @@ class Rig:
                 )
             )
         ]
+        # The tasks' stdout interleaves in output.out, two chunks each.
+        out = bytearray()
+        extents: dict[str, list[tuple[int, int]]] = {
+            t["task_id"]: [] for t in batch["tasks"]
+        }
+        for round_ in range(2):
+            for task in batch["tasks"]:
+                chunk = f"{task['task_id']} line {round_}\n".encode()
+                spans = extents[task["task_id"]]
+                if spans and spans[-1][0] + spans[-1][1] == len(out):
+                    spans[-1] = (spans[-1][0], spans[-1][1] + len(chunk))
+                else:
+                    spans.append((len(out), len(chunk)))
+                out += chunk
+        (worker / "output.out").write_bytes(bytes(out))
+        (worker / "output.err").write_bytes(b"")
         for task in batch["tasks"]:
             outcome = outcomes.get(task["task_id"], "ok")
             lines.append(
@@ -199,6 +218,9 @@ class Rig:
                         cpu_s=1.0,
                         peak_rss_bytes=1 << 20,
                         overhead_s=0.0,
+                        stdout_extents=extents[task["task_id"]],
+                        stderr_extents=[],
+                        output_complete=True,
                     )
                 )
             )
@@ -363,6 +385,15 @@ def test_error_reported_with_retention_kept(rig: Rig) -> None:
     assert jobid == 2
     assert "exit code 1" in message
     assert worker.exists()  # keep_worker_dirs = failed
+    # Q8: the worker wrote no per-task files (e.g. it was SIGKILLed): the
+    # plugin rebuilt the failed task's from its extents, exactly its output.
+    assert (worker / "tasks" / "2-1.out").read_text() == "2-1 line 0\n2-1 line 1\n"
+    assert (worker / "tasks" / "2-1.err").read_text() == ""
+    assert not (worker / "tasks" / "1-1.out").exists()
+    assert rig.host.aux[-1] == [
+        str(worker / "tasks/2-1.out"),
+        str(worker / "tasks/2-1.err"),
+    ]
 
 
 def test_cycle_exceptions_are_caught(rig: Rig) -> None:
@@ -588,3 +619,40 @@ def test_squeue_filtered_by_name_prefix(rig: Rig) -> None:
     rig.cycle()
     assert rig.host.kinds("success") == []
     assert len(rig.engine.workers) == 1
+
+
+def test_partial_task_file_is_rebuilt(tmp_path: Path) -> None:
+    from snakemake_executor_plugin_slurm_lustre.core import rebuild_task_file
+
+    stream = tmp_path / "output.out"
+    stream.write_bytes(b"aaXXbbYYcc")
+    target = tmp_path / "tasks" / "1-1.out"
+    assert rebuild_task_file(target, stream, [(0, 2), (4, 2), (8, 2)])
+    assert target.read_bytes() == b"aabbcc"
+    # The right size already: kept as the worker wrote it.
+    assert not rebuild_task_file(target, stream, [(0, 2), (4, 2), (8, 2)])
+    target.write_bytes(b"aab")  # partial
+    assert rebuild_task_file(target, stream, [(0, 2), (4, 2), (8, 2)])
+    assert target.read_bytes() == b"aabbcc"
+
+
+def test_refused_add_is_a_job_error(rig: Rig) -> None:
+    """P5 contract: a task missing from the add reply was refused; the
+    plugin reports the job as an error with the reason from stderr."""
+    rig.engine.plan_settings = core.plan_settings(rig.engine.settings)
+    big = Job(jobid=9, threads=4, output=[IOFile("big/out")])
+    rig.submit(big)
+    # Make the co-process refuse: more threads than its max_worker_cores.
+    assert rig.engine.plan is not None
+    rig.engine.plan.close()
+    rig.engine.plan = None
+    rig.engine.plan_settings = dataclasses.replace(
+        rig.engine.plan_settings,
+        max_worker_cores=2,
+        shapes=[dataclasses.replace(rig.engine.plan_settings.shapes[0], cores=2)],
+    )
+    rig.cycle()
+    ((jobid, message),) = rig.host.kinds("error")
+    assert jobid == 9
+    assert "plan --serve refused the job" in message
+    assert "max_worker_cores" in message
