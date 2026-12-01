@@ -207,7 +207,8 @@ class WorkerName(_CheckedStr):
 
 
 class TaskId(_CheckedStr):
-    """``<snakemake jobid>-<try>``, try >= 1."""
+    """``<snakemake jobid>-<try>``: the try starts at 1 and is incremented
+    each time the plugin packs the job into a new worker."""
 
     PATTERN = f"^{_DECIMAL}-[1-9][0-9]*$"
     WHAT = "task id (<snakemake jobid>-<try>, try >= 1)"
@@ -470,6 +471,7 @@ class Task(_Record):
                 f"threads {self.threads} must be in 1..=admission_cores "
                 f"({worker.admission_cores})"
             )
+        _whole_mib("mem_limit_bytes", self.mem_limit_bytes)
         _whole_mib("admission_mem_bytes", self.admission_mem_bytes)
         if self.admission_mem_bytes > self.mem_limit_bytes:
             raise ValueError(
@@ -554,9 +556,11 @@ class ManifestHeader(_Record):
 
 
 def _started_at(started_at: float, at: float) -> None:
+    """``started_at`` is ``at - wall_s`` with ``wall_s`` from a monotonic
+    clock, so it is not compared with ``at`` (a clock step may reorder
+    them)."""
+    del at
     _seconds("started_at", started_at)
-    if started_at > at:
-        raise ValueError(f"started_at {started_at} is after at {at}")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1063,6 +1067,8 @@ class Limits(_Record):
     def validate(self) -> None:
         if self.time_limit_s is not None:
             _positive_seconds("time_limit_s", self.time_limit_s)
+        if self.mem_limit_bytes is not None:
+            _whole_mib("mem_limit_bytes", self.mem_limit_bytes)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1163,12 +1169,18 @@ class CalibrationGroup(_Record):
     factor_group: str | None = None
     state: CalibrationState
     sample: list[TaskId]
+    #: The sampled tasks not collected yet (see the ``collected`` request).
+    outstanding: list[TaskId]
     started_at: float
 
     def validate(self) -> None:
         _nonempty("rule", self.rule)
         _nonempty("version_hash", self.version_hash)
         _unique("sample task_id", self.sample)
+        _unique("outstanding task_id", self.outstanding)
+        for task in self.outstanding:
+            if task not in self.sample:
+                raise ValueError(f"outstanding task {task} is not in the sample")
         _seconds("started_at", self.started_at)
 
 
@@ -1207,6 +1219,7 @@ class Prediction(_Record):
     def validate(self) -> None:
         _positive_seconds("time_limit_s", self.time_limit_s)
         _seconds("planned_time_s", self.planned_time_s)
+        _whole_mib("mem_limit_bytes", self.mem_limit_bytes)
         if self.admission_mem_bytes > self.mem_limit_bytes:
             raise ValueError("admission_mem_bytes exceeds mem_limit_bytes")
         self.time.validate()
@@ -1259,6 +1272,7 @@ class PackedWorker(_Record):
         for task in self.tasks:
             _positive_seconds("time_limit_s", task.time_limit_s)
             _seconds("planned_time_s", task.planned_time_s)
+            _whole_mib("mem_limit_bytes", task.mem_limit_bytes)
             _whole_mib("admission_mem_bytes", task.admission_mem_bytes)
             if (
                 task.admission_mem_bytes > task.mem_limit_bytes
@@ -1352,6 +1366,7 @@ class ReplayMirror:
                     factor_group=change.factor_group,
                     state="sampling",
                     sample=list(change.sample),
+                    outstanding=list(change.sample),
                     started_at=change.started_at,
                 )
             elif isinstance(change, CalibrationDone):
@@ -1366,6 +1381,7 @@ class ReplayMirror:
                         factor_group=change.factor_group,
                         state="done",
                         sample=[],
+                        outstanding=[],
                         started_at=change.at,
                     )
                 )
@@ -1373,6 +1389,22 @@ class ReplayMirror:
                 self.packable_since.pop(change.task_id, None)
             else:
                 self.packable_since[change.task_id] = change.packable_since
+
+    def collected(self, task_ids: Iterable[TaskId]) -> CollectedRequest | None:
+        """Records collected tasks (whatever their outcome) and returns the
+        ``collected`` request to send (with id 0; set the real one), or
+        None if there is nothing to send."""
+        ids = list(task_ids)
+        if not ids:
+            return None
+        done = set(ids)
+        for key, group in self.groups.items():
+            if any(t in done for t in group.outstanding):
+                self.groups[key] = dataclasses.replace(
+                    group, outstanding=[t for t in group.outstanding if t not in done]
+                )
+        self.forget(ids)
+        return CollectedRequest(id=0, task_ids=ids)
 
     def forget(self, task_ids: Iterable[TaskId]) -> None:
         """Tasks that left the held set (submitted or removed)."""
@@ -1485,6 +1517,17 @@ class SubmittedRequest(_Request):
 
 
 @dataclass(frozen=True, kw_only=True)
+class CollectedRequest(_Request):
+    """Tasks that were collected, whatever their outcome (rule 5)."""
+
+    TAG = "collected"
+    task_ids: list[TaskId]
+
+    def validate(self) -> None:
+        _unique("task_id", self.task_ids)
+
+
+@dataclass(frozen=True, kw_only=True)
 class ReleaseRequest(_Request):
     TAG = "release"
     task_ids: list[TaskId]
@@ -1513,7 +1556,6 @@ class ShutdownRequest(_Request):
 
 
 PlanRequest = Union[  # noqa: UP007
-    HelloRequest,
     AddRequest,
     UpdateRequest,
     RemoveRequest,
@@ -1521,6 +1563,7 @@ PlanRequest = Union[  # noqa: UP007
     CalibrationRequest,
     PackRequest,
     SubmittedRequest,
+    CollectedRequest,
     ReleaseRequest,
     PredictRequest,
     ShutdownRequest,
@@ -1607,7 +1650,6 @@ class ErrorReply(_Record):
 
 
 PlanReply = Union[  # noqa: UP007
-    HelloReply,
     AddReply,
     PackReply,
     ReleaseReply,
@@ -2031,13 +2073,25 @@ def _validated(record: R) -> R:
 
 def _parse_enveloped_value(hint: Any, value: Any, fmt: str) -> Any:
     check_envelope(value, fmt)
+    if (
+        isinstance(hint, type)
+        and issubclass(hint, _Record)
+        and hint.TAG is not None
+        and value.get(hint.TAG_FIELD) != hint.TAG
+    ):
+        # The header of a plan stream (as Rust's check_header).
+        raise FormatError("format", "the first line of a plan stream must be hello")
     return _validated(_decode(hint, value, "$"))
 
 
 def _envelope_format(hint: Any) -> str:
     variants = get_args(hint) if _is_union(hint) else (hint,)
     formats = {v.FORMAT for v in variants if v.FORMAT is not None}
-    assert len(formats) == 1, hint
+    if len(formats) != 1:
+        raise TypeError(
+            f"{hint!r} is not an enveloped type (for plan streams, the header "
+            "type is HelloRequest or HelloReply)"
+        )
     return str(formats.pop())
 
 
@@ -2198,8 +2252,8 @@ def append_line(fd: int, value: _Record) -> None:
 _HEADED: dict[str, tuple[Any, Any]] = {
     "sls-manifest": (ManifestHeader, ManifestLine),
     "sls-run-index": (RunIndexHeader, RunIndexLine),
-    "sls-plan-request": (PlanRequest, PlanRequest),
-    "sls-plan-reply": (PlanReply, PlanReply),
+    "sls-plan-request": (HelloRequest, PlanRequest),
+    "sls-plan-reply": (HelloReply, PlanReply),
 }
 _SINGLE: dict[str, type[_Record]] = {
     "sls-batch": Batch,
@@ -2259,8 +2313,6 @@ def check_bytes(data: bytes) -> CheckResult:
         return CheckResult(fmt, read, [to_canonical(r) for r in read.lines])
     header_hint, line_hint = _HEADED[fmt]
     read = read_with_header(header_hint, line_hint, data).strict()
-    if read.header is not None and read.header.TAG not in (None, "hello"):
-        raise FormatError("schema", "the first line is not hello", 1)
     records = ([read.header] if read.header is not None else []) + read.lines
     return CheckResult(fmt, read, [to_canonical(r) for r in records])
 
