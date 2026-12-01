@@ -796,8 +796,48 @@ class RunIndexCollected(_RunIndexEvent):
 
 
 @dataclass(frozen=True, kw_only=True)
+class FatalPending(_Record):
+    """Why a worker was cancelled for a fatal pending reason (A1)."""
+
+    seq: U32
+    worker: WorkerName
+    slurm_job_id: SlurmJobId | None = None
+    reason: str
+    sacct: str | None = None
+    submitted_at: float
+    first_seen_at: float
+    last_seen_at: float
+    jobs: list[str]
+
+    def validate(self) -> None:
+        _nonempty("reason", self.reason)
+        _seconds("submitted_at", self.submitted_at)
+        _seconds("first_seen_at", self.first_seen_at)
+        _seconds("last_seen_at", self.last_seen_at)
+        if self.last_seen_at < self.first_seen_at:
+            raise ValueError(
+                f"last_seen_at {self.last_seen_at} is before first_seen_at "
+                f"{self.first_seen_at}"
+            )
+        if self.worker.seq != self.seq:
+            raise ValueError(f"worker {self.worker} does not have seq {self.seq}")
+
+
+@dataclass(frozen=True, kw_only=True)
 class RunIndexCancelled(_RunIndexEvent):
+    """The run was cancelled; with ``fatal_pending``, one worker was
+    cancelled for a fatal pending reason (plan §1.1 step 2, A1)."""
+
     TAG = "cancelled"
+    fatal_pending: FatalPending | None = None
+
+    def validate(self) -> None:
+        super().validate()
+        if self.fatal_pending is not None:
+            try:
+                self.fatal_pending.validate()
+            except ValueError as e:
+                raise ValueError(f"fatal_pending: {e}") from None
 
 
 @dataclass(frozen=True, kw_only=True)

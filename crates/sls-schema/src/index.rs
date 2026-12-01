@@ -161,8 +161,14 @@ pub enum RunIndexLine {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run_id: Option<RunId>,
     },
-    /// The run was cancelled (Ctrl-C, `cancel_jobs`).
-    Cancelled { at: f64 },
+    /// The run was cancelled (Ctrl-C, `cancel_jobs`); or, with
+    /// `fatal_pending`, one worker was cancelled because of a fatal pending
+    /// reason (plan §1.1 step 2, A1).
+    Cancelled {
+        at: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fatal_pending: Option<FatalPending>,
+    },
     /// This run adopted a worker of a dead run.
     Adopted {
         at: f64,
@@ -179,6 +185,48 @@ pub enum RunIndexLine {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         recovered_by: Option<RunId>,
     },
+}
+
+/// Why a worker was cancelled for a fatal pending reason (A1): enough to
+/// trace a wrong cancel from the run index alone.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FatalPending {
+    pub seq: u32,
+    pub worker: WorkerName,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slurm_job_id: Option<SlurmJobId>,
+    /// The pending reason exactly as squeue reported it.
+    pub reason: String,
+    /// sacct's state and reason, if it was queried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sacct: Option<String>,
+    /// When the worker was submitted, and the first and last poll that
+    /// showed the reason (Unix seconds).
+    pub submitted_at: f64,
+    pub first_seen_at: f64,
+    pub last_seen_at: f64,
+    /// The affected Snakemake jobs (rule, wildcards, job id), one per entry.
+    pub jobs: Vec<String>,
+}
+
+impl Validate for FatalPending {
+    fn validate(&self) -> Result<(), String> {
+        check_nonempty("reason", &self.reason)?;
+        check_seconds("submitted_at", self.submitted_at)?;
+        check_seconds("first_seen_at", self.first_seen_at)?;
+        check_seconds("last_seen_at", self.last_seen_at)?;
+        if self.last_seen_at < self.first_seen_at {
+            return Err(format!(
+                "last_seen_at {} is before first_seen_at {}",
+                self.last_seen_at, self.first_seen_at
+            ));
+        }
+        if self.worker.seq() != self.seq {
+            return Err(format!("worker {} does not have seq {}", self.worker, self.seq));
+        }
+        Ok(())
+    }
 }
 
 impl Enveloped for RunIndexHeader {
@@ -206,7 +254,7 @@ impl RunIndexLine {
             | RunIndexLine::Submitted { at, .. }
             | RunIndexLine::Abandoned { at, .. }
             | RunIndexLine::Collected { at, .. }
-            | RunIndexLine::Cancelled { at }
+            | RunIndexLine::Cancelled { at, .. }
             | RunIndexLine::Adopted { at, .. }
             | RunIndexLine::Alive { at }
             | RunIndexLine::Ended { at, .. } => *at,
@@ -216,7 +264,15 @@ impl RunIndexLine {
 
 impl Validate for RunIndexLine {
     fn validate(&self) -> Result<(), String> {
-        check_seconds("at", self.at())
+        check_seconds("at", self.at())?;
+        if let RunIndexLine::Cancelled {
+            fatal_pending: Some(f),
+            ..
+        } = self
+        {
+            f.validate().map_err(|e| format!("fatal_pending: {e}"))?;
+        }
+        Ok(())
     }
 }
 

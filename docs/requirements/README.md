@@ -58,14 +58,14 @@ Ids are unique within a file. A design requirement is listed in the part that im
 - **source:** see above.
 - **also:** other parts that contribute.
 - **test:** the covering test. Written tests are in `code`, with their file. Planned tests are in *italics*; their part turns them into real tests.
-- **Q:** the design question the row depends on (Q1–Q8 are answered, see below). While a question is open, the recommended option is the provisional default (a setting where possible), and the part's PR lists it.
+- **Q:** the design question the row depends on (Q1–Q10 and A1 are answered, see below). While a question is open, the recommended option is the provisional default (a setting where possible), and the part's PR lists it.
   - Q1–Q9: design review round 1 (#3); Q10: plan review round 2 (#5).
   - `I1`–`I3`: interpretations of design sentences (#4), valid unless Sebastian objects.
-  - `ack A1`: plan review round 3 (#6) asks for owner acknowledgement of a change to D19 (fatal pending reasons).
+  - `A1`: plan review round 3 (#6) asked for owner acknowledgement of a change to D19 (fatal pending reasons); answered (see below).
 
 ## Answered questions (Sebastian, #3, 2026-12-01)
 
-Q1–Q8 are answered; Q9, Q10, A1 and I1–I3 stay provisional.
+Q1–Q10 and A1 are answered; the interpretations I1–I3 stand unless Sebastian objects.
 
 | Q | decision | setting(s) | parts |
 |---|---|---|---|
@@ -76,14 +76,15 @@ Q1–Q8 are answered; Q9, Q10, A1 and I1–I3 stay provisional.
 | Q5 | admit by kill limits; `--mem` sized to the kill limits of the tasks planned to run together | `admission_memory` (default limit) | P2, P5 |
 | Q6 | fallback jobs one per worker by default; optional sequential batching (one worker runs several fallback tasks one after another); in TSE, `compare_ts` should become a local or `shell:` rule | `fallback_tasks_per_worker` (default 1) | P5, P6 |
 | Q7 | cap at 11 h 30 min; a run that hits the cap is reported as an error with a clear message | `max_walltime` (default 41400 s) | P5, P6 |
+| Q9 | the worker never retries a task itself; retries stay in `plan` (revisit after the pilot) | none | P2, P5 |
+| Q10 | at most 2000 runs per worker | `max_tasks_per_worker` (default 2000) | P5 |
+| A1 | `BadConstraints`, `PartitionConfig`, `QOSMax*PerJob*` are fatal for now, after 2 consecutive polls spanning `fatal_pending_min_s` (300 s); the cancel is logged at error level and as a `cancelled` event with `fatal_pending` in the run index | `fatal_pending_reasons`, `fatal_pending_min_s` | P6 |
 | Q8 | option (ii): one stdout and one stderr stream per worker (`output.out`, `output.err`) with per-task extents in the manifest; per-task files `tasks/<id>.out\|.err` for failed tasks (or all) | `task_output_files` (default failed) | P2, P6 |
 
 ## Open questions and their provisional settings
 
 | Q | provisional default | setting(s) | parts |
 |---|---|---|---|
-| Q9 | the worker does not retry killed tasks itself | none (not implemented) | — |
-| Q10 | at most 2000 runs per worker | `max_tasks_per_worker` (default 2000) | P5 |
 
 ## Updating
 

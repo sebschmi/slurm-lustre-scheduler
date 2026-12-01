@@ -64,7 +64,7 @@ Every line: `format`, `version`, `event` (`start` | `end`), `run_id`, `at`, and 
 
 ### Run index `runs/<run-id>.jsonl` (`sls-run-index`)
 Header: `run_id`, `host`, optional `boot_id`, `pid`, `pid_start_ticks` (field 22 of `/proc/<pid>/stat`), `started_at`, `plugin_version`, `snakemake_version`, `liveness` (`flock` | `heartbeat`). Event lines (tag `event`), each with `at`:
-`submitting {seq}`, `submitted {seq, slurm_job_id, run_id?}`, `abandoned {seq, run_id?}`, `collected {seq, run_id?}` (`run_id` for an adopted worker of another run), `cancelled`, `adopted {run_id, seq, slurm_job_id?}`, `alive`, `ended {recovered_by?}`.
+`submitting {seq}`, `submitted {seq, slurm_job_id, run_id?}`, `abandoned {seq, run_id?}`, `collected {seq, run_id?}` (`run_id` for an adopted worker of another run), `cancelled {fatal_pending?}` (without `fatal_pending`: the run was cancelled; with it, one worker was cancelled for a fatal pending reason, A1: `{seq, worker, slurm_job_id?, reason` (exactly as squeue reported it)`, sacct?, submitted_at, first_seen_at, last_seen_at, jobs[]}` (rule, wildcards and job id per affected job), so that a wrong cancel can be traced), `adopted {run_id, seq, slurm_job_id?}`, `alive`, `ended {recovered_by?}`.
 
 ### `runs/<run-id>/<seq>.tasks.json` (`sls-tasks`)
 `run_id`, `seq`, `worker`, `tasks[]` (at least one): `task_id`, `rule`, `kind`, `outputs[] {path, is_directory}`, `logs[]`, `inputs[] {path, is_directory}` (all absolute; `directory()` inputs are conflict subtrees), `shellcmd_sha256` for `shell` tasks only, and the history identity of the run — `version_hash`, `version_first_seen`, `factor_group?`, `wildcards`, `params`, `input_key?`, `attempt`, `threads` — so recovery can write history records for orphans (plan §2 step 7).

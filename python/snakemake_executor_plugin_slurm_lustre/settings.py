@@ -176,7 +176,16 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "never resolve: a worker pending for one of them is cancelled and its "
         "jobs are reported as errors. Other pending reasons only mean waiting. "
         "none: no reason is fatal. QOSMax*PerJob* covers Slurm's QOSMax...PerJob "
-        "and QOSMax...PerJobLimit reasons. In a profile, quote the value.",
+        "and QOSMax...PerJobLimit reasons. In a profile, quote the value. "
+        "[A1, answered: fatal for now; a cancel is logged with the reason, the "
+        "Slurm job and the affected jobs.]",
+    )
+    fatal_pending_min_s: int = _setting(
+        300,
+        "A fatal pending reason must be seen on at least 2 consecutive Slurm "
+        "polls spanning at least this many seconds before the worker is "
+        "cancelled (Slurm may show such reasons only temporarily).",
+        minimum=0,
     )
     constraint: str = _setting(
         "ukko&c",
@@ -297,9 +306,8 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
     )
     max_tasks_per_worker: int = _setting(
         2000,
-        "Maximum number of runs in one worker.",
+        "Maximum number of runs in one worker. [Design question Q10, answered: 2000.]",
         minimum=1,
-        question="Q10",
     )
     slack: float = _setting(
         1.3,

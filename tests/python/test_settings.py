@@ -27,6 +27,7 @@ PLAN_DEFAULTS = {
     "sbatch_failure_budget": 900,
     "max_cycle_error_time": 1800,
     "fatal_pending_reasons": "BadConstraints,PartitionConfig,QOSMax*PerJob*",
+    "fatal_pending_min_s": 300,
     "constraint": "ukko&c",
     "signal_grace": 300,
     "term_lead": 45,
@@ -118,16 +119,14 @@ def test_provisional_settings_name_their_question() -> None:
         for thefield in fields(ExecutorSettings)
         if "sls_question" in thefield.metadata
     }
-    assert questions == {
-        "max_tasks_per_worker": "Q10",
-    }
+    assert questions == {}
     for thefield in fields(ExecutorSettings):
         if thefield.name in questions:
             assert questions[thefield.name] in thefield.metadata["help"]
 
 
 def test_answered_questions_state_their_decision() -> None:
-    """Q1-Q8 were answered (#3): no provisional marker, the decision is
+    """Q1-Q10 were answered (#3): no provisional marker, the decision is
     stated, and the settings the answers removed are gone."""
     help_of = {f.name: f.metadata["help"] for f in fields(ExecutorSettings)}
     assert "worker_creates_dirs" not in help_of
@@ -140,6 +139,7 @@ def test_answered_questions_state_their_decision() -> None:
         ("fallback_tasks_per_worker", "Q6"),
         ("max_walltime", "Q7"),
         ("task_output_files", "Q8"),
+        ("max_tasks_per_worker", "Q10"),
     ):
         assert f"Design question {question}, answered" in help_of[name]
         assert "Provisional" not in help_of[name]
