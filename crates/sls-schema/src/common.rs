@@ -209,6 +209,13 @@ pub trait Validate {
 /// document, a JSONL header line, or a self-describing JSONL line.
 pub trait Enveloped: Serialize + DeserializeOwned + JsonSchema + Validate {
     const FORMAT: Format;
+
+    /// A check of the parsed value after the envelope, giving a better
+    /// error than the structural one (the plan streams use it to say "the
+    /// first line must be hello").
+    fn check_header(_value: &serde_json::Value) -> Result<(), Error> {
+        Ok(())
+    }
 }
 
 /// An event line of a JSONL file with a header (no `format`/`version`).
@@ -295,7 +302,10 @@ pub(crate) fn parse_enveloped_text<T: Enveloped>(text: &str) -> Parsed<T> {
         Err(e) => {
             let envelope = serde_json::from_str::<serde_json::Value>(text)
                 .map_err(|e| Error::new(ErrorKind::Json, e.to_string()))
-                .and_then(|value| check_envelope(&value, T::FORMAT));
+                .and_then(|value| {
+                    check_envelope(&value, T::FORMAT)?;
+                    T::check_header(&value)
+                });
             Parsed::Invalid(envelope.err().unwrap_or_else(|| schema_error(e)))
         }
     }
@@ -574,8 +584,9 @@ checked_string!(
 );
 
 checked_string!(
-    /// The id of a task: `<snakemake jobid>-<try>`, where try ≥ 1 counts the
-    /// workers the plugin has put this Snakemake job into during the run.
+    /// The id of a task: `<snakemake jobid>-<try>`. The try starts at 1 and
+    /// is incremented each time the plugin packs the job into a new worker,
+    /// so a task id names one placement of a job in one worker.
     TaskId,
     "^(0|[1-9][0-9]*)-[1-9][0-9]*$",
     is_task_id,

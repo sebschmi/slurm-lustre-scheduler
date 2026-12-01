@@ -96,7 +96,7 @@
           "type": "array"
         },
         "mem_limit_bytes": {
-          "description": "The kill limit for the task's memory (RssAnon + RssShmem + VmSwap).",
+          "description": "The kill limit for the task's memory (RssAnon + RssShmem + VmSwap);\na whole number of MiB (producers round up).",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,

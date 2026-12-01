@@ -106,7 +106,8 @@ pub enum ManifestLine {
     Finished {
         task_id: TaskId,
         at: f64,
-        /// When the task was spawned (Unix seconds).
+        /// When the task was spawned (Unix seconds), derived as
+        /// `at − wall_s` (`wall_s` from a monotonic clock).
         started_at: f64,
         outcome: Outcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,12 +225,11 @@ impl Validate for ManifestLine {
     }
 }
 
-fn check_started_at(started_at: f64, at: f64) -> Result<(), String> {
-    check_seconds("started_at", started_at)?;
-    if started_at > at {
-        return Err(format!("started_at {started_at} is after at {at}"));
-    }
-    Ok(())
+/// `started_at` is derived by the worker as `at − wall_s`, with `wall_s`
+/// measured on a monotonic clock, so a wall-clock step may put it anywhere;
+/// it is not compared with `at`.
+fn check_started_at(started_at: f64, _at: f64) -> Result<(), String> {
+    check_seconds("started_at", started_at)
 }
 
 impl ManifestLine {
