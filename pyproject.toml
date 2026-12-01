@@ -68,7 +68,9 @@ ignore = [
 [tool.mypy]
 strict = true
 python_version = "3.11"
-files = ["python/snakemake_executor_plugin_slurm_lustre"]
+# The tests are checked too (they import conftest and each other).
+files = ["python/snakemake_executor_plugin_slurm_lustre", "tests/python"]
+mypy_path = "python:tests/python"
 
 [[tool.mypy.overrides]]
 # These packages ship no type information.
@@ -77,6 +79,7 @@ module = [
     "snakemake.*",
     "snakemake_interface_executor_plugins",
     "snakemake_interface_executor_plugins.*",
+    "yte",
 ]
 ignore_missing_imports = true
 

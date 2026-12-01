@@ -1,7 +1,10 @@
 name: CI
 
 on:
+  # Pull requests cover every branch (stacked PRs target agent/* branches);
+  # pushes are built only on main.
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -9,7 +12,8 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseded PR runs are cancelled; every run on main completes.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -27,6 +31,16 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  msrv:
+    name: Rust MSRV (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+      - uses: Swatinem/rust-cache@v2
+      # `+1.85` overrides rust-toolchain.toml (stable) for this check.
+      - run: cargo +1.85 check --workspace --all-targets --locked
 
   python:
     name: Python ${{ matrix.python }} (ruff, mypy, pytest)
@@ -63,6 +77,8 @@ jobs:
           maturin-version: "1.16.0"
           manylinux: "2_34"
           args: --release --locked --out dist
+          # Compiler cache (the build runs inside the manylinux container).
+          sccache: "true"
       - name: Check the wheel tag
         run: ls dist/*-manylinux_2_34_x86_64.whl
       - uses: actions/upload-artifact@v4
@@ -99,3 +115,31 @@ jobs:
           snakemake --executor slurm-lustre --help | grep -- --slurm-lustre-hold-time
           # Against the installed wheel (not the source tree), with its binary.
           SLS_REQUIRE_WHEEL=1 pytest
+
+  wheel-el9:
+    name: Wheel smoke test on EL9 (rockylinux:9)
+    needs: wheel-build
+    runs-on: ubuntu-latest
+    # turso runs EL9 (glibc 2.34); install the wheel there, not only on Ubuntu.
+    container: rockylinux:9
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
+      - name: Install Python 3.11, the wheel and Snakemake
+        run: |
+          dnf install -y python3.11 python3.11-pip
+          python3.11 -m venv /opt/sls-venv
+          /opt/sls-venv/bin/pip install dist/*.whl snakemake==9.27.1
+      - name: Smoke test
+        run: |
+          export PATH="/opt/sls-venv/bin:$PATH"
+          slurm-lustre-scheduler --version
+          snakemake --executor slurm-lustre --help | grep -- --slurm-lustre-hold-time
+          # The executor starts (self-test, binary check) and refuses to run jobs.
+          mkdir -p "$RUNNER_TEMP/wf" && cd "$RUNNER_TEMP/wf"
+          printf 'rule a:\n    output: "a.txt"\n    shell: "touch {output}"\n' > Snakefile
+          snakemake --executor slurm-lustre --jobs 1 > out.log 2>&1 || true
+          cat out.log
+          grep -q "cannot run jobs yet" out.log
