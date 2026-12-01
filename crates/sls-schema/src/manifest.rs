@@ -1,0 +1,241 @@
+//! `workers/<run-id>/<seq>/manifest.jsonl`: the worker's append-only result
+//! log (plan §3.3 step 8). A header line, then one line per event; the last
+//! line per task wins and a torn last line is ignored.
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::common::{
+    check_nonempty, check_seconds, format_tag, Enveloped, Format, Line, RunId, SlurmJobId, TaskId,
+    Validate, WorkerName, V1,
+};
+
+format_tag!(
+    /// `"sls-manifest"`
+    ManifestFormat,
+    Format::Manifest
+);
+
+/// The first line, written and fsynced before the first task starts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(title = "sls-manifest: header line of manifest.jsonl")]
+pub struct ManifestHeader {
+    pub format: ManifestFormat,
+    pub version: V1,
+    pub worker: WorkerName,
+    pub run_id: RunId,
+    pub seq: u32,
+    /// `SLURM_JOB_ID`, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slurm_job_id: Option<SlurmJobId>,
+    pub host: String,
+    pub pid: u32,
+    /// When the worker started (Unix seconds).
+    pub started_at: f64,
+}
+
+/// How a task ended (plan §3.3 step 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// Exit status 0.
+    Ok,
+    /// The worker killed the task at its time limit.
+    TimeLimit,
+    /// The worker killed the task at its memory limit.
+    MemLimit,
+    /// The kernel's OOM killer killed it (memory.events oom_kill rose).
+    OomKilled,
+    /// The worker was terminating, or a non-zero exit was followed by a
+    /// SIGTERM to the worker within 2 s.
+    Interrupted,
+    /// Any other failure.
+    Error,
+    /// Killed by a SIGKILL the worker did not send, without an OOM kill.
+    ErrorSigkill,
+}
+
+impl Outcome {
+    /// Whether a run with this outcome is a censored observation.
+    pub fn is_censored(self) -> bool {
+        matches!(
+            self,
+            Outcome::TimeLimit | Outcome::MemLimit | Outcome::OomKilled | Outcome::Interrupted
+        )
+    }
+}
+
+/// Why a task was not started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NotStartedReason {
+    /// It can never fit the worker's cores or memory.
+    DoesNotFit,
+    /// Not enough walltime left for its planned time.
+    Walltime,
+    /// The worker stopped admitting (USR1, term lead or SIGTERM).
+    Stopping,
+}
+
+/// Why the worker stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerDoneReason {
+    /// Every task finished or was not started.
+    Completed,
+    /// It reached walltime − term_lead and interrupted its tasks.
+    TermLead,
+    /// It received SIGTERM.
+    Sigterm,
+}
+
+/// An event line after the header.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "event", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(title = "sls-manifest: event line of manifest.jsonl")]
+pub enum ManifestLine {
+    /// The task was spawned.
+    Started { task_id: TaskId, at: f64, pid: u32 },
+    /// The task ended. `exit_code` for a normal exit, `signal` for a death
+    /// by signal, neither if it never ran (e.g. its preparation failed).
+    Finished {
+        task_id: TaskId,
+        at: f64,
+        outcome: Outcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal: Option<i32>,
+        wall_s: f64,
+        cpu_s: f64,
+        peak_rss_bytes: u64,
+        /// Preparation time (deleting old outputs, creating dirs), not part
+        /// of `wall_s`.
+        overhead_s: f64,
+    },
+    /// The task was never started.
+    NotStarted {
+        task_id: TaskId,
+        at: f64,
+        reason: NotStartedReason,
+    },
+    /// The task was running when the worker began to terminate; the
+    /// measurements so far.
+    Interrupted {
+        task_id: TaskId,
+        at: f64,
+        wall_s: f64,
+        cpu_s: f64,
+        peak_rss_bytes: u64,
+        overhead_s: f64,
+    },
+    /// The worker is done (the last line of a complete manifest).
+    WorkerDone { at: f64, reason: WorkerDoneReason },
+}
+
+impl Enveloped for ManifestHeader {
+    const FORMAT: Format = Format::Manifest;
+}
+
+impl Line for ManifestLine {}
+
+impl Validate for ManifestHeader {
+    fn validate(&self) -> Result<(), String> {
+        let expected = WorkerName::new(&self.run_id, self.seq);
+        if self.worker != expected {
+            return Err(format!(
+                "worker {} does not match run_id and seq ({expected})",
+                self.worker
+            ));
+        }
+        check_nonempty("host", &self.host)?;
+        check_seconds("started_at", self.started_at)
+    }
+}
+
+impl Validate for ManifestLine {
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            ManifestLine::Started { at, .. }
+            | ManifestLine::NotStarted { at, .. }
+            | ManifestLine::WorkerDone { at, .. } => check_seconds("at", *at),
+            ManifestLine::Finished {
+                at,
+                outcome,
+                exit_code,
+                signal,
+                wall_s,
+                cpu_s,
+                overhead_s,
+                ..
+            } => {
+                check_seconds("at", *at)?;
+                check_seconds("wall_s", *wall_s)?;
+                check_seconds("cpu_s", *cpu_s)?;
+                check_seconds("overhead_s", *overhead_s)?;
+                if exit_code.is_some() && signal.is_some() {
+                    return Err("at most one of exit_code and signal".into());
+                }
+                if *outcome == Outcome::Ok && *exit_code != Some(0) {
+                    return Err("outcome ok requires exit_code 0".into());
+                }
+                if *outcome != Outcome::Ok && *exit_code == Some(0) {
+                    return Err(format!("exit_code 0 with outcome {outcome:?}"));
+                }
+                Ok(())
+            }
+            ManifestLine::Interrupted {
+                at,
+                wall_s,
+                cpu_s,
+                overhead_s,
+                ..
+            } => {
+                check_seconds("at", *at)?;
+                check_seconds("wall_s", *wall_s)?;
+                check_seconds("cpu_s", *cpu_s)?;
+                check_seconds("overhead_s", *overhead_s)
+            }
+        }
+    }
+}
+
+impl ManifestLine {
+    /// The task the line is about (`None` for `worker_done`).
+    pub fn task_id(&self) -> Option<&TaskId> {
+        match self {
+            ManifestLine::Started { task_id, .. }
+            | ManifestLine::Finished { task_id, .. }
+            | ManifestLine::NotStarted { task_id, .. }
+            | ManifestLine::Interrupted { task_id, .. } => Some(task_id),
+            ManifestLine::WorkerDone { .. } => None,
+        }
+    }
+}
+
+/// The state of a worker as its manifest records it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ManifestSummary {
+    /// The last line per task (last line wins).
+    pub tasks: BTreeMap<TaskId, ManifestLine>,
+    /// The last `worker_done` line.
+    pub worker_done: Option<ManifestLine>,
+}
+
+impl ManifestSummary {
+    pub fn from_lines<'a>(lines: impl IntoIterator<Item = &'a ManifestLine>) -> Self {
+        let mut summary = ManifestSummary::default();
+        for line in lines {
+            match line.task_id() {
+                Some(task_id) => {
+                    summary.tasks.insert(task_id.clone(), line.clone());
+                }
+                None => summary.worker_done = Some(line.clone()),
+            }
+        }
+        summary
+    }
+}
