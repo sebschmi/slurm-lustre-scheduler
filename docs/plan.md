@@ -1,6 +1,6 @@
 # Implementation plan: slurm-lustre-scheduler
 
-Status: **v9** = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
+Status: **v10** = v9 + Sebastian's answers to Q1–Q4 (#3, 2026-12-01). v9 = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
 
 The plan does not change any agreed decision:
 - Where the design is silent, the plan makes a choice, marked **[plan choice]**.
@@ -93,7 +93,7 @@ Only then is the inbox drained.
    - Re-check the jobs blocked by an adopted orphan against the orphan match map (R4).
 4. **Holding decision:** `pack` (§3.5, §4).
 5. **Submit** each planned worker:
-   1. `mkdir` the worker dir and the output/log parent dirs [Q1 provisional];
+   1. `mkdir` the worker dir and the output/log parent dirs, in the main process [Q1 answered 2026-12-01: option (i)];
    2. write `batch.json`;
    3. write `runs/<run-id>/<seq>.tasks.json` (output, log and input paths and `sha256(shellcmd)` per task; kept out of the index, R18);
    4. append `submitting <seq>` to the index and fsync;
@@ -243,7 +243,6 @@ Every JSON document, and the first line of every JSONL file, carries `"format"` 
 - watchdog_interval_s;
 - `memory_events_path` (override for tests);
 - `fsync_interval_s`;
-- `worker_creates_dirs` (Q1, R21);
 - `io_buffer_bytes`.
 
 **`tasks[]`:**
@@ -294,7 +293,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
 2. **Prepare.**
    - `cd workdir`.
    - Delete the old outputs (`rm -rf` for directory outputs) and logs.
-   - Parent dirs exist already [Q1 provisional]. With `worker_creates_dirs`, the worker runs `mkdir -p`.
+   - Parent dirs exist already: the plugin created them [Q1 answered]. The worker only deletes old outputs inside them and never creates directories outside its own worker dir.
    - The time this takes is measured as the task's **overhead**, separately from the task's wall time (R19).
 3. **Spawn.**
    - The worker is a `PR_SET_CHILD_SUBREAPER`.
@@ -378,11 +377,11 @@ Records are deduplicated on read by (run_id, worker, task_id).
 | 2 | Hold time | the oldest packable age ≥ `hold_time` (30 s) |
 | 3 | Nothing more can arrive (D12) | no worker of ours is queued or running, and `inbox_quiet` |
 | 4 | Long run | planned × slack + 360 s > `target_worker_time` → its own worker; it bypasses calibration |
-| 5 | Calibration [Q3 provisional] | see below |
+| 5 | Calibration [Q3 answered 2026-12-01: adopted] | see below |
 
 **Rule 5 in detail.** Setting `calibration_runs`, default 20; 0 disables the rule.
 - When a (rule, factor group) of the current version has fewer than `calibration_runs` observations, the plugin draws one sample of `calibration_runs` packable jobs of the group, once per run, after its first `hold_time`.
-- The sample goes into short workers.
+- The sample goes into **one** short worker (Q3 answer), split only if it cannot fit into one worker's capacity.
 - The rest of the group waits until the sample is collected (censored, failed or interrupted results count as collected) or until `calibration_max_wait` (20 min) has passed.
 - When calibration completes, the plugin logs one info message.
 
@@ -395,10 +394,10 @@ Records are deduplicated on read by (run_id, worker, task_id).
 - otherwise only the messages the design lists.
 
 ### 4.2 Packing (sls-pack)
-- **Planned time:** the predicted mean exp(mu + sd²/2) [Q4 provisional] plus the rule's mean overhead (§5.1).
+- **Planned time** (packing and walltime): the predicted mean exp(mu + sd²/2) [Q4 answered 2026-12-01; default `plan_time_statistic = mean`] plus the rule's mean overhead (§5.1).
 - **Admission memory:** the kill limit [Q5 provisional].
 - **Fill.**
-  - Tasks are taken in planned core-seconds, largest first.
+  - Tasks are taken in median core-seconds, largest first (the median is used only for ordering, Q4); sizes and walltimes use the mean.
   - The worker's admission is simulated with the shared `admission` function (R5, S3). Its capacity:
     - cores = max(the shape's cores, the largest threads in the worker);
     - memory = C, as defined under memory accounting below (W5).
@@ -434,7 +433,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
   - Read dirs: the parents of inputs, plus `directory()` inputs as subtrees.
   - Paths are made absolute and normalized lexically, never with `realpath`.
 - **Index:** sorted sets of dirs and of subtree roots, with range queries.
-- **What conflicts:** write–write and read–write. A job never conflicts with itself. Rules listed in `shared_dirs_ok` are exempt [Q2 provisional].
+- **What conflicts:** write–write and read–write. A job never conflicts with itself. There is no per-rule opt-out [Q2 answered 2026-12-01: keep the rule strictly]. The docs state that layouts such as `logs/{rule}/{sample}.log` or a flat `results/{sample}.x` must not be used on Lustre: the conflict rule serializes them.
 - **Bookkeeping.**
   - A job enters the map when it is drained and leaves when it is collected, or when it is reported as an error.
   - Adopted orphans enter the map first.
