@@ -158,7 +158,15 @@ def test_parse_rule_map() -> None:
 
 @pytest.mark.parametrize(
     "value",
-    ["tsalign", "tsalign:a;tsalign:b", "tsalign:a,a", "ts-align:a", "tsalign:a b"],
+    [
+        "tsalign",
+        "tsalign:a;tsalign:b",
+        "tsalign:a,a",
+        "tsalign:a b",
+        "tsalign:a-b",
+        "ts align:a",
+        ":a",
+    ],
 )
 def test_parse_rule_map_rejects(value: str) -> None:
     with pytest.raises(WorkflowError, match="input_wildcards"):
@@ -169,7 +177,20 @@ def test_parse_rule_list() -> None:
     assert parse_rule_list(None, "x") == frozenset()
     assert parse_rule_list("a, b,,c", "x") == frozenset({"a", "b", "c"})
     with pytest.raises(WorkflowError, match="shared_dirs_ok"):
-        parse_rule_list("a,b-c", "shared_dirs_ok")
+        parse_rule_list("a,b c", "shared_dirs_ok")
+
+
+def test_rule_names_need_not_be_identifiers() -> None:
+    # Snakemake names unnamed rules 1, 2, ...; `name:` accepts any string.
+    assert parse_rule_map("1:a;ts-align:b;rule.x:c", "x") == {
+        "1": ("a",),
+        "ts-align": ("b",),
+        "rule.x": ("c",),
+    }
+    assert parse_rule_list("1,ts-align", "x") == frozenset({"1", "ts-align"})
+    # Wildcard and input names stay identifiers.
+    with pytest.raises(WorkflowError, match="expected a Python identifier"):
+        parse_rule_map("1:a-b", "x")
 
 
 def test_parse_settings_parses_rule_maps() -> None:
@@ -344,8 +365,9 @@ def test_none_sentinel_for_fatal_pending_reasons() -> None:
 
 def test_profile_directory_path_gives_a_hint() -> None:
     # Snakemake turns "" in a profile into the profile directory's path.
+    parsed = parse_settings(ExecutorSettings(shared_dirs_ok="/home/user/profile"))
     with pytest.raises(WorkflowError, match="write the value as a quoted string"):
-        parse_settings(ExecutorSettings(shared_dirs_ok="/home/user/profile"))
+        parsed.check_rule_names(["a"])
     with pytest.raises(WorkflowError, match="an empty value as none"):
         parse_settings(ExecutorSettings(input_wildcards="/home/user/profile"))
 

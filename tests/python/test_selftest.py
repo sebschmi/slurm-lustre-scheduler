@@ -135,6 +135,9 @@ def test_iofile_flag_names() -> None:
         "service",
         "protected",
         "update",
+        "touch",
+        "temp",
+        "ensure",
     }
     assert check_iofile_flags(FAKE_FLAG_FUNCTIONS) == []
     renamed = [("snakemake.io.pipe", flag_function("piped"), "pipe")]

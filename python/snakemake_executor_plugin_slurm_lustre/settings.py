@@ -60,6 +60,9 @@ _PROFILE_HINT = (
 )
 
 _NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# Rule names can be anything Snakemake accepts (unnamed rules are "1", "2",
+# ...; `name:` takes any string), except the separators of the formats.
+_RULE_NAME_RE = re.compile(r"^[^\s:,;]+$")
 _PATTERN_RE = re.compile(r"^[A-Za-z0-9_*?\[\]-]+$")
 
 # Slurm may deliver the --signal warning up to 60 s early (plan §1.3, R6).
@@ -422,7 +425,7 @@ class ParsedSettings:
         if problems:
             raise WorkflowError(
                 "Settings of the slurm-lustre executor name rules that are not "
-                "in the workflow (" + "; ".join(problems) + ")."
+                "in the workflow (" + "; ".join(problems) + ")." + _PROFILE_HINT
             )
 
     def is_fatal_pending_reason(self, reason: str) -> bool:
@@ -442,6 +445,16 @@ def _check_name(name: str, setting: str, what: str) -> str:
     return name
 
 
+def _check_rule_name(name: str, setting: str) -> str:
+    if not _RULE_NAME_RE.match(name):
+        raise WorkflowError(
+            f"Invalid rule name {name!r} in setting slurm-lustre {setting}: "
+            "it must not be empty or contain whitespace, ':', ',' or ';'."
+            + _PROFILE_HINT
+        )
+    return name
+
+
 def _is_none(value: Optional[str]) -> bool:
     return value is None or value.strip() == NONE_SENTINEL
 
@@ -451,7 +464,7 @@ def parse_rule_list(value: Optional[str], setting: str) -> frozenset[str]:
     if value is None or _is_none(value):
         return frozenset()
     names = [part.strip() for part in value.split(",")]
-    return frozenset(_check_name(name, setting, "rule name") for name in names if name)
+    return frozenset(_check_rule_name(name, setting) for name in names if name)
 
 
 def parse_pattern_list(value: str, setting: str) -> tuple[str, ...]:
@@ -483,7 +496,7 @@ def parse_rule_map(value: Optional[str], setting: str) -> dict[str, tuple[str, .
                 f"Invalid entry {entry!r} in setting slurm-lustre {setting}: "
                 "expected '<rule>:<name>,<name>,...'." + _PROFILE_HINT
             )
-        rule = _check_name(rule.strip(), setting, "rule name")
+        rule = _check_rule_name(rule.strip(), setting)
         if rule in result:
             raise WorkflowError(
                 f"Rule {rule!r} appears twice in setting slurm-lustre {setting}."

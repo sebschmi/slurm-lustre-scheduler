@@ -29,7 +29,7 @@ Every row has one source:
 - **plan review round 5**, #8: findings `U1`–`U9`;
 - **plan review round 6**, #9: findings `V1`–`V5`;
 - **plan review round 7**, #10: findings `W1`–`W8` (verdict: OK to implement; plan v8 is the accepted plan);
-- **part reviews**: e.g. P0 review round 1 (#11): findings `C1`–`C12`, written `#11 C1`;
+- **part reviews**: e.g. P0 review rounds 1 and 2 (#11): findings `C1`–`C12` and `E1`–`E7`, written `#11 C1`;
 - **the plan** itself (`docs/plan.md`, §n), where a requirement comes from a plan choice.
 
 ## Row ids

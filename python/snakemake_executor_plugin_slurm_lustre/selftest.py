@@ -64,6 +64,9 @@ IOFILE_FLAG_FUNCTIONS: tuple[tuple[str, str, str], ...] = (
     ("snakemake.io", "pipe", "pipe"),
     ("snakemake.io", "service", "service"),
     ("snakemake.io", "protected", "protected"),
+    ("snakemake.io", "touch", "touch"),
+    ("snakemake.io", "temp", "temp"),
+    ("snakemake.io", "ensure", "ensure"),
     ("snakemake.ioflags", "update", "update"),
 )
 
