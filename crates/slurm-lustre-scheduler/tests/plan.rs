@@ -311,6 +311,8 @@ fn failed_hello_exits_non_zero() {
     let dir = tempfile::tempdir().unwrap();
     let mut wrong_version = hello(dir.path());
     wrong_version["version"] = json!(2);
+    let mut too_long_target = hello(dir.path());
+    too_long_target["settings"]["target_worker_time_s"] = json!(41_400.0);
     let mut relative = hello(dir.path());
     relative["state_dir"] = json!("relative/dir");
     for first in [
@@ -319,6 +321,7 @@ fn failed_hello_exits_non_zero() {
         Some(json!({"op": "pack", "id": 1, "now": 1.0, "running": {"pending": 0, "running": 0}, "inbox_quiet": true}).to_string()),
         Some(wrong_version.to_string()),
         Some(relative.to_string()),
+        Some(too_long_target.to_string()),
     ] {
         let mut p = Plan::spawn(&[], &[]);
         if let Some(line) = &first {
@@ -353,15 +356,30 @@ fn bad_request_lines_get_error_replies() {
     p.write(&hello(dir.path()).to_string());
     let reply: PlanReply = sls_schema::parse_line(p.read_line().trim_end()).unwrap();
     assert!(matches!(reply, PlanReply::Error { id: Some(0), .. }));
-    // Threads beyond max_worker_cores: the add is refused as a whole.
+    // Bad UTF-8: an error without id.
+    {
+        let stdin = p.stdin.as_mut().unwrap();
+        stdin
+            .write_all(b"{\"op\":\"remove\",\"id\":5,\"task_ids\":[\"\xff\"]}\n")
+            .unwrap();
+        stdin.flush().unwrap();
+    }
+    let reply: PlanReply = sls_schema::parse_line(p.read_line().trim_end()).unwrap();
+    assert!(
+        matches!(reply, PlanReply::Error { id: None, ref message } if message.contains("UTF-8"))
+    );
+    // Threads beyond max_worker_cores: only that task is refused (missing
+    // from the predictions, named on stderr).
     let mut big = task(2, "a", json!({}));
     big["features"]["threads"] = json!(129);
     let reply = p.request(json!({"op": "add", "tasks": [task(1, "a", json!({})), big]}));
-    assert!(matches!(reply, PlanReply::Error { .. }));
+    assert_eq!(predictions(&reply), [("1-1".into(), true)]);
     // Still serving.
-    let reply = p.request(json!({"op": "add", "tasks": [task(1, "a", json!({}))]}));
+    let reply = p.request(json!({"op": "add", "tasks": [task(3, "a", json!({}))]}));
     assert_eq!(predictions(&reply).len(), 1);
-    assert_eq!(p.close().0, Some(0));
+    let (code, stderr) = p.close();
+    assert_eq!(code, Some(0));
+    assert!(stderr.contains("task 2-1 refused"), "{stderr}");
 }
 
 #[test]
@@ -513,4 +531,51 @@ fn replay_after_restart_over_pipes() {
     assert_eq!(workers.len(), 1);
     assert_eq!(workers[0].tasks[0].task_id, TaskId::new(2, 1));
     assert_eq!(p.close().0, Some(0));
+}
+
+/// P5-1/P5-10: a panicking or stuck loader and a panicking fit never block
+/// the holding decision: the rule gets empty history (or, stuck, the
+/// group's need is assumed after the hold time) and serving goes on.
+#[test]
+fn loader_and_fitter_failures_do_not_block() {
+    let dir = tempfile::tempdir().unwrap();
+    write_history(dir.path(), "a", 100);
+    for fault in ["loader-panic", "loader-stall", "fit-panic"] {
+        let mut p = Plan::start(dir.path(), &[], &[("SLS_PLAN_FAULT", fault)]);
+        let tasks: Vec<Value> = (1..=25).map(|n| task(n, "a", json!({}))).collect();
+        p.request(json!({"op": "add", "tasks": tasks}));
+        // Packable from 1.8e9; after the hold time a rule (calibration
+        // sample or hold time) packs something, whatever the loader did.
+        let start = Instant::now();
+        loop {
+            p.request(pack(1.8e9, false));
+            let reply = p.request(pack(1.8e9 + 31.0, false));
+            let PlanReply::Pack { workers, .. } = &reply else {
+                panic!()
+            };
+            if !workers.is_empty() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{fault}: nothing packed"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if fault == "fit-panic" {
+            // The fit starts once the history is read; serving goes on.
+            std::thread::sleep(Duration::from_secs(2));
+            p.request(pack(1.8e9 + 32.0, false));
+        }
+        let start = Instant::now();
+        let (code, stderr) = p.close();
+        assert_eq!(code, Some(0), "{fault}: {stderr}");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{fault}: slow exit"
+        );
+        if fault != "loader-stall" {
+            assert!(stderr.contains("panic"), "{fault}: {stderr}");
+        }
+    }
 }

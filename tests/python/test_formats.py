@@ -1029,3 +1029,26 @@ def test_replay_mirror_tracks_outstanding_sample_tasks() -> None:
     )
     # The rebuilt request is a valid line.
     assert f.parse_line(f.PlanRequest, f.to_canonical(replay)) == replay
+
+
+def test_replay_mirror_removed_sample_tasks_are_not_outstanding() -> None:
+    mirror = f.ReplayMirror()
+    mirror.apply(
+        [
+            f.CalibrationSampled(
+                rule="align",
+                version_hash="v1",
+                sample=[f.TaskId("1-1"), f.TaskId("2-1")],
+                started_at=10.0,
+            ),
+            f.PackableSince(task_id=f.TaskId("2-1"), packable_since=11.0),
+        ]
+    )
+    mirror.removed([f.TaskId("2-1")])
+    group = mirror.calibration_request(1).groups[0]
+    assert group.outstanding == ["1-1"]
+    assert group.sample == ["1-1", "2-1"]
+    assert mirror.packable_since == {}
+    # forget (submitted) keeps it outstanding.
+    mirror.forget([f.TaskId("1-1")])
+    assert mirror.calibration_request(2).groups[0].outstanding == ["1-1"]

@@ -1438,6 +1438,18 @@ class ReplayMirror:
         for task_id in task_ids:
             self.packable_since.pop(task_id, None)
 
+    def removed(self, task_ids: Iterable[TaskId]) -> None:
+        """Tasks sent with ``remove``: forgotten, and, like ``plan --serve``
+        does, no longer outstanding in a calibration sample (a removed
+        sample task will never be collected)."""
+        ids = set(task_ids)
+        for key, group in self.groups.items():
+            if any(t in ids for t in group.outstanding):
+                self.groups[key] = dataclasses.replace(
+                    group, outstanding=[t for t in group.outstanding if t not in ids]
+                )
+        self.forget(ids)
+
     def calibration_request(self, request_id: int) -> CalibrationRequest:
         return CalibrationRequest(id=request_id, groups=list(self.groups.values()))
 
