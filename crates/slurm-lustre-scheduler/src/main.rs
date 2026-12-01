@@ -7,8 +7,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-/// Exit code of subcommands that are not implemented yet.
-const EXIT_NOT_IMPLEMENTED: u8 = 2;
+/// Exit code of subcommands that are not implemented yet: `EX_UNAVAILABLE`
+/// from sysexits.h (clap uses 2 for usage errors).
+const EXIT_NOT_IMPLEMENTED: u8 = 69;
 
 #[derive(Debug, Parser)]
 #[command(name = "slurm-lustre-scheduler", version, about)]
@@ -24,6 +25,10 @@ enum Command {
         /// Serve the JSON-lines protocol on stdin/stdout.
         #[arg(long)]
         serve: bool,
+        /// Do not read the history: cold-start predictions only (used after
+        /// repeated crashes).
+        #[arg(long)]
+        no_history: bool,
     },
     /// Run the batch in a worker directory (inside a Slurm job).
     Run {
@@ -35,6 +40,13 @@ enum Command {
         /// The file to validate.
         file: PathBuf,
     },
+    /// Import existing runtime and memory measurements into the history, so
+    /// a pipeline can start with warm predictions.
+    ImportHistory {
+        /// Arguments of the import (defined in part P4).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 impl Command {
@@ -43,6 +55,7 @@ impl Command {
             Command::Plan { .. } => "plan",
             Command::Run { .. } => "run",
             Command::Check { .. } => "check",
+            Command::ImportHistory { .. } => "import-history",
         }
     }
 }
@@ -69,7 +82,25 @@ mod tests {
     #[test]
     fn subcommands_parse() {
         let cli = Cli::try_parse_from(["slurm-lustre-scheduler", "plan", "--serve"]).unwrap();
-        assert!(matches!(cli.command, Command::Plan { serve: true }));
+        assert!(matches!(
+            cli.command,
+            Command::Plan {
+                serve: true,
+                no_history: false
+            }
+        ));
+        let cli =
+            Cli::try_parse_from(["slurm-lustre-scheduler", "plan", "--serve", "--no-history"])
+                .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Plan {
+                serve: true,
+                no_history: true
+            }
+        ));
+        let cli = Cli::try_parse_from(["slurm-lustre-scheduler", "import-history"]).unwrap();
+        assert_eq!(cli.command.name(), "import-history");
         let cli = Cli::try_parse_from(["slurm-lustre-scheduler", "run", "some/dir"]).unwrap();
         assert_eq!(cli.command.name(), "run");
         let cli = Cli::try_parse_from(["slurm-lustre-scheduler", "check", "batch.json"]).unwrap();
