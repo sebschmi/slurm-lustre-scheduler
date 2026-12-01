@@ -1,10 +1,10 @@
 # Implementation plan: slurm-lustre-scheduler
 
-Status: **v12** = v9 + Sebastian's answers to Q1–Q10 and A1 (Q9: the worker does not retry tasks itself; retries stay in `plan`, revisit after the pilot) (#3, 2026-12-01). v9 = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
+Status: **v12** = v9 + Sebastian's answers to Q1–Q10, A1 and I1–I3 (Q9: the worker does not retry tasks itself; retries stay in `plan`, revisit after the pilot) (#3, 2026-12-01). v9 = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
 
 The plan does not change any agreed decision:
 - Where the design is silent, the plan makes a choice, marked **[plan choice]**.
-- Where a design question to Sebastian is pending (all answered by 2026-12-01 except the interpretations I1–I3), the plan uses the recommended option as a provisional default, implemented as a setting, marked **[Qn provisional]**. Parts whose behaviour depends on an open question are implemented and reviewed, but their PR says which defaults are provisional. Sebastian's answer may change a default, not the structure.
+- Where a design question to Sebastian is pending (all answered by 2026-12-01), the plan uses the recommended option as a provisional default, implemented as a setting, marked **[Qn provisional]**. Parts whose behaviour depends on an open question are implemented and reviewed, but their PR says which defaults are provisional. Sebastian's answer may change a default, not the structure.
 - Interpretations of ambiguous design sentences are marked **[interpretation]** and listed in #4/#5.
 
 ## 0. Names and repo layout
@@ -181,7 +181,7 @@ Only then is the inbox drained.
   - event lines: `submitting`, `submitted`, `abandoned`, `collected`, `cancelled`, `adopted <run>/<seq>`, `alive` (heartbeat fallback only), `ended`;
   - each event is one `write()` plus `fsync`.
 - **`runs/<run-id>/<seq>.tasks.json`**: per-task paths and command hash, written before `sbatch`.
-- **`workers/<run-id>/<seq>/`**: `batch.json`, `manifest.jsonl`, `slurm-<id>.out`, `output.out` and `output.err` (one append-only stdout and one stderr stream per worker, shared by all its tasks), `tasks/<task_id>.out|.err` only for failed tasks (or for all tasks with `task_output_files = all`), and `tmp/` [Q8 answered 2026-12-01: option (ii)]. Jobs that need their stdout/stderr redirect them into explicit output files in their shell command; the streams are for debugging. No file is ever deleted because it is empty.
+- **`workers/<run-id>/<seq>/`**: `batch.json`, `manifest.jsonl`, `slurm-<id>.out`, `output.out` and `output.err` (one append-only stdout and one stderr stream per worker, shared by all its tasks), `tasks/<task_id>.out|.err` only for failed tasks (or for all tasks with `task_output_files = all`), and `tmp/` [Q8 answered 2026-12-01: option (ii)]. `tmp/` is the worker's TMPDIR [I3 answered 2026-12-01: one per worker]. While the worker runs, only processes on the worker's node write into it (one Lustre client, so its directory lock never moves between nodes). The main process creates the worker dir before `sbatch`, but never creates, reads or deletes anything in `tmp/` while the worker is in squeue; it removes `tmp/` only after collection (retention). Jobs that need their stdout/stderr redirect them into explicit output files in their shell command; the streams are for debugging. No file is ever deleted because it is empty.
   - `tmp/` is one TMPDIR per worker [I3]; the setting `per_task_tmpdir` switches to one per task. The worker empties `tmp/` at exit.
 - **`history/<rule>/<run-id>.jsonl`** and **`history/<rule>/compacted.json`**. The latter is a pointer file naming the current compacted file(s).
 
@@ -221,7 +221,7 @@ Only then is the inbox drained.
    2. `ended recovered_by=<run-id>` in the dead run's index (we hold its claim, so we are its only writer);
    3. `end <dead-id>` in `active.jsonl`.
 7. **History:** observations from orphans collected during recovery are queued and sent to `plan` once it has started (T10). The escalation state of orphan tasks that did not succeed is not recovered; their jobs start from fresh predictions.
-8. **`--rerun-incomplete` is required** [I2]. Orphaned outputs carry incomplete markers, and without the flag Snakemake stops before the plugin starts. The docs say so.
+8. **`--rerun-incomplete` is required** [I2 answered 2026-12-01: avoid it only if cheap; it is not, see #4]. Snakemake checks its incomplete markers in `dag.init()` before any executor exists, and its `incomplete_external_jobid` API is unused, so the plugin cannot act first without editing Snakemake's internal marker files during CLI parsing. The docs and the TSE profile set `rerun-incomplete: true`; at start-up the plugin logs a warning when `dag_settings.force_incomplete` is false, explaining that a restart after a crash needs it.
 
 **Retention.**
 - After collection, and only once the `collected` line is fsynced (T6), the main process unlinks the known files (batch, manifest, slurm out, the two output streams, and the per-task files recorded in the manifest), then rmdirs the known dirs, unless a task failed. If an rmdir fails (for example `tmp/` is not empty because the worker was killed during clean-up), the dir is left in place. Such dirs are counted, and their number is reported at shutdown (S22).
@@ -386,7 +386,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
 - The rest of the group waits until the sample is collected (censored, failed or interrupted results count as collected) or until `calibration_max_wait` (20 min) has passed.
 - When calibration completes, the plugin logs one info message.
 
-**What is packed** [I1]: rules 1–3 pack all packable jobs; rule 4 submits the long run only; rule 5 submits the sample only. Rule 1 is judged per pool (shell tasks and fallback tasks separately) [plan choice, #16].
+**What is packed** [I1 confirmed 2026-12-01]: rules 1–3 pack all packable jobs; rule 4 submits the long run only; rule 5 submits the sample only. Rule 1 is judged per pool (shell tasks and fallback tasks separately) [plan choice, #16].
 
 **Logging:**
 - one info message per worker (Slurm id, runs, cores, memory, time limit, triggering rule);
