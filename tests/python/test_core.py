@@ -1,0 +1,564 @@
+"""The engine (plan §1.1) driven cycle by cycle, with a fake host, a
+scripted Slurm and the real plan --serve."""
+
+from __future__ import annotations
+
+import os
+import threading
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from snakemake_executor_plugin_slurm_lustre import core
+from snakemake_executor_plugin_slurm_lustre.core import Engine, job_script
+from snakemake_executor_plugin_slurm_lustre.formats import (
+    ActiveLine,
+    ManifestFinished,
+    ManifestHeader,
+    RunIndexHeader,
+    RunIndexLine,
+    read_self_describing,
+    read_with_header,
+    to_line,
+)
+from snakemake_executor_plugin_slurm_lustre.settings import (
+    ExecutorSettings,
+    parse_settings,
+)
+from snakemake_executor_plugin_slurm_lustre.slurm import CmdResult, SlurmCli
+from snakemake_executor_plugin_slurm_lustre.statefiles import StateDir
+from snakemake_executor_plugin_slurm_lustre.taskbuild import Deployment, Evaluator
+from test_coprocess import find_binary
+from test_taskbuild import SHELL, IOFile, Job
+
+
+class Host:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, Any]] = []
+        self.logs: list[tuple[str, str]] = []
+        self.stop_reason: str | None = None
+        self.stops_on_error = False
+
+    def report_submission(self, job: Any, external_jobid: str) -> Any:
+        info = {"job": job, "name": external_jobid}
+        self.events.append(("submission", job.jobid))
+        return info
+
+    def report_success(self, info: Any) -> None:
+        self.events.append(("success", info["job"].jobid))
+
+    def report_error(
+        self, job: Any, info: Any | None, message: str, aux_logs: list[str]
+    ) -> None:
+        self.events.append(("error", (job.jobid, message)))
+
+    def stopping_reason(self) -> str | None:
+        return self.stop_reason
+
+    def error_stops(self, job: Any) -> bool:
+        return self.stops_on_error
+
+    def info(self, message: str) -> None:
+        self.logs.append(("info", message))
+
+    def warning(self, message: str) -> None:
+        self.logs.append(("warning", message))
+
+    def error(self, message: str) -> None:
+        self.logs.append(("error", message))
+
+    def debug(self, message: str) -> None:
+        self.logs.append(("debug", message))
+
+    def kinds(self, kind: str) -> list[Any]:
+        return [v for k, v in self.events if k == kind]
+
+    def messages(self, level: str | None = None) -> str:
+        return "\n".join(m for lvl, m in self.logs if level in (None, lvl))
+
+
+class Cluster:
+    """A scripted Slurm: sbatch assigns ids, squeue lists the jobs not
+    finished by the test."""
+
+    def __init__(self) -> None:
+        self.next_id = 100
+        self.jobs: dict[str, dict[str, str]] = {}
+        self.scripts: list[str] = []
+        self.calls: list[tuple[str, ...]] = []
+        self.sbatch_hook: Callable[[], None] | None = None
+        self.fail: set[str] = set()
+
+    def __call__(
+        self, argv: Sequence[str], stdin: str | None, timeout: float
+    ) -> CmdResult:
+        argv = tuple(argv)
+        self.calls.append(argv)
+        cmd = argv[0]
+        if cmd in self.fail:
+            return CmdResult(argv, 1, "", f"{cmd}: error")
+        if cmd == "sbatch":
+            assert stdin is not None
+            self.scripts.append(stdin)
+            name = next(
+                line.split("=", 1)[1]
+                for line in stdin.splitlines()
+                if line.startswith("#SBATCH --job-name=")
+            )
+            job_id = str(self.next_id)
+            self.next_id += 1
+            self.jobs[job_id] = {"name": name, "state": "PENDING", "reason": "Priority"}
+            if self.sbatch_hook is not None:
+                self.sbatch_hook()
+            return CmdResult(argv, 0, f"{job_id}\n", "")
+        if cmd == "squeue":
+            rows = [
+                f"{i}|{j['name']}|{j['state']}|{j['reason']}"
+                for i, j in self.jobs.items()
+                if j["state"] != "DONE"
+            ]
+            return CmdResult(argv, 0, "\n".join(rows) + "\n", "")
+        return CmdResult(argv, 0, "", "")
+
+    def by_name(self, name: str) -> str:
+        return next(i for i, j in self.jobs.items() if j["name"] == name)
+
+
+class Rig:
+    def __init__(self, tmp_path: Path, **settings: Any) -> None:
+        self.tmp = tmp_path
+        values: dict[str, Any] = {"calibration_runs": 0, "hold_time": 0}
+        values.update(settings)
+        self.settings = parse_settings(ExecutorSettings(**values))
+        self.host = Host()
+        self.cluster = Cluster()
+        self.now = 1_800_000_000.0
+        self.engine = Engine(
+            settings=self.settings,
+            host=self.host,
+            state=StateDir(tmp_path / "state"),
+            binary=find_binary(),
+            snakemake_version="9.27.1",
+            slurm=SlurmCli(5, self.cluster),
+            now=lambda: self.now,
+        )
+        self.evaluator = Evaluator(
+            self.settings,
+            str(tmp_path / "wf"),
+            Deployment(),
+            lambda job: "python -m snakemake",
+            info=self.host.info,
+            warning=self.host.warning,
+            shell_info=lambda: SHELL,
+        )
+
+    def submit(self, *jobs: Job) -> None:
+        for job in jobs:
+            self.engine.inbox.put(self.evaluator.evaluate(job))
+
+    def cycle(self, advance: float = 61.0) -> None:
+        self.now += advance
+        self.engine.cycle()
+
+    def worker_dirs(self) -> list[Path]:
+        root = self.engine.state.run_workers_dir(self.engine.run_id)
+        return sorted(p for p in root.iterdir()) if root.exists() else []
+
+    def finish(self, worker: Path, outcomes: dict[str, str]) -> None:
+        """Writes a manifest as the worker would and ends the job."""
+        import json
+
+        batch = json.loads((worker / "batch.json").read_text())
+        spec = batch["worker"]
+        lines = [
+            to_line(
+                ManifestHeader(
+                    worker=spec["name"],
+                    run_id=spec["run_id"],
+                    seq=spec["seq"],
+                    host="node1",
+                    pid=1,
+                    started_at=self.now,
+                    plugin_version="0.1.0",
+                )
+            )
+        ]
+        for task in batch["tasks"]:
+            outcome = outcomes.get(task["task_id"], "ok")
+            lines.append(
+                to_line(
+                    ManifestFinished(
+                        task_id=task["task_id"],
+                        at=self.now,
+                        started_at=self.now - 1,
+                        outcome=outcome,  # type: ignore[arg-type]
+                        exit_code=0 if outcome == "ok" else 1,
+                        wall_s=1.0,
+                        cpu_s=1.0,
+                        peak_rss_bytes=1 << 20,
+                        overhead_s=0.0,
+                    )
+                )
+            )
+        (worker / "manifest.jsonl").write_bytes(b"".join(lines))
+        self.cluster.jobs[self.cluster.by_name(spec["name"])]["state"] = "DONE"
+
+    def index(self) -> list[str]:
+        path = self.engine.state.run_index(self.engine.run_id)
+        read = read_with_header(RunIndexHeader, RunIndexLine, path.read_bytes())
+        return [type(x).__name__.removeprefix("RunIndex") for x in read.strict().lines]
+
+    def close(self) -> None:
+        self.engine.shutdown()
+
+
+@pytest.fixture
+def rig(tmp_path: Path) -> Any:
+    r = Rig(tmp_path)
+    r.engine.start()
+    yield r
+    if r.engine.plan is not None:
+        r.engine.plan.kill()
+
+
+def jobs(n: int, prefix: str = "res") -> list[Job]:
+    return [
+        Job(
+            jobid=i + 1,
+            output=[IOFile(f"{prefix}/{i}/out.txt")],
+            wildcards={"i": str(i)},
+        )
+        for i in range(n)
+    ]
+
+
+def test_startup_order(tmp_path: Path) -> None:
+    r = Rig(tmp_path)
+    r.engine.start()
+    try:
+        # The index and the start line exist before plan --serve answers.
+        active = read_self_describing(
+            ActiveLine, r.engine.state.active.read_bytes()
+        ).strict()
+        assert [line.event for line in active.lines] == ["start"]
+        assert r.engine.plan is not None
+        assert r.engine.plan.alive()
+    finally:
+        r.close()
+
+
+def test_run_jobs_only_enqueues(rig: Rig) -> None:
+    rig.submit(*jobs(2))
+    assert rig.host.events == []
+    assert rig.cluster.calls == []
+
+
+def test_submit_sequence(rig: Rig) -> None:
+    rig.submit(*jobs(3))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    assert (worker / "batch.json").exists()
+    assert rig.engine.state.tasks_json(rig.engine.run_id, 1).exists()
+    assert rig.index() == ["Submitting", "Submitted"]
+    # Every job was reported as submitted before sbatch ran.
+    assert sorted(rig.host.kinds("submission")) == [1, 2, 3]
+    assert [c[0] for c in rig.cluster.calls].count("sbatch") == 1
+    # The output parent dirs exist (Q1), the worker's tmp/ does not (I3).
+    assert (rig.tmp / "wf/res/0").is_dir()
+    assert not (worker / "tmp").exists()
+    assert "submitted worker" in rig.host.messages("info")
+
+
+def test_held_jobs_reported_only_when_packed(tmp_path: Path) -> None:
+    r = Rig(tmp_path, hold_time=1000)
+    r.engine.start()
+    try:
+        r.submit(*jobs(2))
+        r.cycle(advance=1)
+        assert r.host.events == []
+        msgs = r.host.messages("info")
+        assert msgs.count("holding 2 jobs") == 1
+        r.cycle(advance=1)
+        assert r.host.messages("info").count("holding") == 1  # once per episode
+    finally:
+        r.close()
+
+
+def test_one_squeue_per_poll_and_collection(rig: Rig) -> None:
+    rig.submit(*jobs(2))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    squeues = [c for c in rig.cluster.calls if c[0] == "squeue"]
+    assert all(
+        c == ("squeue", "--me", "--noheader", "-o", "%i|%j|%T|%r") for c in squeues
+    )
+    rig.finish(worker, {})
+    rig.cycle()
+    assert sorted(rig.host.kinds("success")) == [1, 2]
+    # One batched sacct for diagnostics.
+    sacct = next(c for c in rig.cluster.calls if c[0] == "sacct")
+    assert sacct[1].startswith("--jobs=")
+    assert rig.index()[-1] == "Collected"
+    # Retention: the worker dir and the .tasks.json are gone.
+    assert not worker.exists()
+    assert not rig.engine.state.tasks_json(rig.engine.run_id, 1).exists()
+
+
+def test_worker_dir_not_read_before_gone_from_squeue(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    reads: list[str] = []
+    original = Path.read_bytes
+
+    def tracking(self: Path) -> bytes:
+        reads.append(str(self))
+        return original(self)
+
+    monkeypatch.setattr(Path, "read_bytes", tracking)
+    next(iter(rig.cluster.jobs.values()))["state"] = "RUNNING"
+    rig.cycle()
+    rig.cycle()
+    assert not [r for r in reads if str(worker) in r]
+    monkeypatch.setattr(Path, "read_bytes", original)
+    rig.finish(worker, {})
+    rig.cycle()
+    assert rig.host.kinds("success") == [1]
+
+
+def test_no_directory_listing(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("directory listing")
+
+    rig.submit(*jobs(2))
+    rig.cycle()
+    monkeypatch.setattr(os, "listdir", forbidden)
+    monkeypatch.setattr(os, "scandir", forbidden)
+    rig.cycle()
+    monkeypatch.undo()
+    (worker,) = rig.worker_dirs()
+    monkeypatch.setattr(os, "listdir", forbidden)
+    monkeypatch.setattr(os, "scandir", forbidden)
+    rig.finish(worker, {})
+    rig.cycle()
+    assert sorted(rig.host.kinds("success")) == [1, 2]
+
+
+def test_error_reported_with_retention_kept(rig: Rig) -> None:
+    rig.submit(*jobs(2))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    rig.finish(worker, {"2-1": "error"})
+    rig.cycle()
+    assert rig.host.kinds("success") == [1]
+    ((jobid, message),) = rig.host.kinds("error")
+    assert jobid == 2
+    assert "exit code 1" in message
+    assert worker.exists()  # keep_worker_dirs = failed
+
+
+def test_cycle_exceptions_are_caught(rig: Rig) -> None:
+    rig.submit(*jobs(1))
+    rig.cluster.fail.add("squeue")
+    rig.cycle()
+    assert "status cycle failed" in rig.host.messages("warning")
+    rig.cluster.fail.clear()
+    rig.cycle(advance=400)
+    assert rig.host.kinds("submission") == [1]
+
+
+def test_cycle_error_budget(tmp_path: Path) -> None:
+    r = Rig(tmp_path, max_cycle_error_time=100)
+    r.engine.start()
+    try:
+        r.submit(*jobs(2))
+        r.cluster.fail.add("squeue")
+        r.cycle(advance=1)
+        r.cycle(advance=50)
+        assert r.host.kinds("error") == []
+        r.cycle(advance=400)
+        assert sorted(j for j, _ in r.host.kinds("error")) == [1, 2]
+    finally:
+        r.close()
+
+
+def test_sbatch_id_after_stop_is_cancelled(rig: Rig) -> None:
+    rig.submit(*jobs(1))
+    rig.cluster.sbatch_hook = rig.engine.stop.set
+    rig.cycle()
+    scancels = [c for c in rig.cluster.calls if c[0] == "scancel"]
+    assert ("scancel", "100") in scancels
+
+
+def test_cancel_work_and_ack(rig: Rig) -> None:
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    rig.engine.stop.set()
+    rig.cycle()
+    assert rig.engine.ack.is_set()
+    assert ("scancel", "100") in rig.cluster.calls
+    assert rig.index()[-1] == "Cancelled"
+    rig.close()
+    active = rig.engine.state.active.read_text()
+    assert '"event":"end"' not in active  # S10
+
+
+def test_cancel_ack_timeout_best_effort(rig: Rig) -> None:
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    rig.engine.best_effort_cancel()
+    assert ("scancel", "100") in rig.cluster.calls
+
+
+def test_run_lifecycle_end_line(rig: Rig) -> None:
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    assert len(rig.worker_dirs()) == 1
+    rig.close()  # an uncollected worker: no end line
+    assert '"event":"end"' not in rig.engine.state.active.read_text()
+
+
+def test_stop_reports_held_jobs(rig: Rig) -> None:
+    rig.host.stop_reason = "a job failed and --keep-going is not set"
+    rig.submit(*jobs(2))
+    rig.cycle()
+    assert sorted(j for j, _ in rig.host.kinds("error")) == [1, 2]
+    assert rig.cluster.scripts == []
+
+
+def test_index_write_failure_stops_submission(rig: Rig) -> None:
+    rig.submit(*jobs(1))
+    assert rig.engine.index is not None
+    os.close(rig.engine.index.fd)
+    rig.cycle()
+    rig.cycle()
+    assert [j for j, _ in rig.host.kinds("error")] == [1]
+    assert rig.cluster.scripts == []
+    rig.engine.index.fd = -1
+
+
+def test_no_extra_threads(rig: Rig) -> None:
+    before = threading.active_count()
+    rig.submit(*jobs(3))
+    for _ in range(3):
+        rig.cycle()
+    assert threading.active_count() == before
+
+
+def test_job_script_sbatch_options(tmp_path: Path) -> None:
+    script = job_script(
+        cores=16,
+        mem_bytes=(64 << 30) + 1,
+        walltime_s=3601,
+        constraint="ukko&c",
+        grace_s=300,
+        worker_dir=tmp_path / "w",
+        name="sls-x-1",
+        binary=Path("/opt/bin/slurm-lustre-scheduler"),
+    )
+    lines = script.splitlines()
+    assert lines == [
+        "#!/bin/bash",
+        "#SBATCH --cpus-per-task=16",
+        f"#SBATCH --mem={(64 << 10) + 1}M",
+        "#SBATCH --time=61",
+        "#SBATCH --constraint=ukko&c",
+        "#SBATCH --no-requeue",
+        "#SBATCH --signal=B:USR1@300",
+        f"#SBATCH --output={tmp_path}/w/slurm-%j.out",
+        "#SBATCH --job-name=sls-x-1",
+        f"exec /opt/bin/slurm-lustre-scheduler run {tmp_path}/w",
+    ]
+
+
+def test_job_script_has_no_srun(tmp_path: Path) -> None:
+    script = job_script(
+        cores=1,
+        mem_bytes=1 << 20,
+        walltime_s=60,
+        constraint="",
+        grace_s=0,
+        worker_dir=Path("/w"),
+        name="n",
+        binary=Path("/b"),
+    )
+    del tmp_path
+    assert "srun" not in script
+    assert "--constraint" not in script
+
+
+def test_plan_defaults_to_the_coprocess() -> None:
+    s = core.plan_settings(parse_settings(ExecutorSettings()))
+    s.validate()
+    assert s.max_worker_overhead_bytes == 19 << 30
+    caps = core.caps_of(parse_settings(ExecutorSettings()))
+    assert caps.mem_cap_bytes == (500 - 19) << 30
+
+
+def test_abandoned_workers_cleaned_at_end(rig: Rig) -> None:
+    """S2/U5: an sbatch that failed without a job: not found, abandoned and
+    released; the abandoned worker's dir goes when the run ends."""
+    rig.submit(*jobs(1))
+    rig.cluster.fail.add("sbatch")
+    rig.cycle()
+    assert rig.index() == ["Submitting", "Abandoned"]
+    (abandoned,) = rig.worker_dirs()
+    assert (abandoned / "batch.abandoned").exists()
+    name = f"sls-{rig.engine.run_id}-1"
+    assert ("scancel", "--me", f"--name={name}") in rig.cluster.calls
+    rig.cluster.fail.clear()
+    rig.cycle(advance=10)  # within the backoff: nothing is submitted
+    assert rig.cluster.scripts == []
+    rig.cycle(advance=60)
+    worker = rig.engine.state.worker_dir(rig.engine.run_id, 2)
+    rig.finish(worker, {})
+    rig.cycle()
+    assert rig.host.kinds("success") == [1]
+    rig.close()
+    assert not abandoned.exists()
+    assert '"event":"end"' in rig.engine.state.active.read_text()
+
+
+def test_sbatch_failures_batched(rig: Rig) -> None:
+    """W8: after the first sbatch failure no more workers are submitted in
+    that cycle."""
+    rig.engine.settings.raw.max_tasks_per_worker = 1
+    rig.engine.plan_settings = core.plan_settings(rig.engine.settings)
+    rig.submit(*jobs(3))
+    rig.cluster.fail.add("sbatch")
+    rig.cycle()
+    assert [c[0] for c in rig.cluster.calls].count("sbatch") == 1
+
+
+def test_fatal_pending_reason_needs_confirmation(rig: Rig) -> None:
+    rig.submit(*jobs(1))
+    rig.cycle()
+    job = next(iter(rig.cluster.jobs.values()))
+    job["reason"] = "BadConstraints"
+    rig.cycle(advance=61)
+    job["reason"] = "Priority"  # transient: the count resets
+    rig.cycle(advance=200)
+    job["reason"] = "BadConstraints"
+    rig.cycle(advance=100)
+    assert not any(c[0] == "scancel" for c in rig.cluster.calls)
+    rig.cycle(advance=301)
+    assert ("scancel", "100") in rig.cluster.calls
+    errors = rig.host.messages("error")
+    assert "'BadConstraints'" in errors
+    assert "rule r, jobid 1, wildcards i=0" in errors
+    assert rig.index()[-1] == "Cancelled"
+    job["state"] = "DONE"
+    rig.cycle()
+    ((_, message),) = rig.host.kinds("error")
+    assert "BadConstraints" in message

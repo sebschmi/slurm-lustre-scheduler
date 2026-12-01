@@ -710,11 +710,12 @@ class Engine:
     # 2. Poll Slurm.
 
     def _poll(self) -> list[Worker]:
-        self.poll_due = False
-        self.last_poll = self.now()
         rows, result = self.slurm.squeue_me()
         if rows is None:
+            # Retried in the next cycle.
             raise CycleError(f"squeue failed: {result.describe()}")
+        self.poll_due = False
+        self.last_poll = self.now()
         prefix = WorkerName.prefix(self.run_id)
         listed: dict[str, list[Any]] = {}
         for row in rows:

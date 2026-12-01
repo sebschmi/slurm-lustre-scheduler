@@ -72,3 +72,50 @@ def test_start_up_errors_are_reraised_without_plugin_frames(
         Executor(workflow=None, logger=None)
     assert excinfo.value.__cause__ is None
     assert excinfo.value.__suppress_context__
+
+
+def test_reported_job_not_yielded() -> None:
+    """R25: only infos in flight before the cycle and still in flight are
+    yielded; the engine's registry is authoritative."""
+    from types import SimpleNamespace
+
+    executor = Executor.__new__(Executor)
+    executor._ready = threading.Event()
+    executor._ready.set()
+    executor._last_cycle = 0.0
+    executor.status_interval = 1000
+    in_flight, finished, held = object(), object(), object()
+    executor.engine = SimpleNamespace(  # type: ignore[assignment]
+        started=True,
+        stop=threading.Event(),
+        entries={
+            "a": SimpleNamespace(info=in_flight, state="submitted"),
+            "c": SimpleNamespace(info=held, state="held"),
+        },
+        cycle=lambda: None,
+    )
+    executor._last_cycle = 1e18  # no cycle this time
+    assert asyncio.run(collect(executor, [in_flight, finished, held])) == [in_flight]
+
+
+def test_no_lock_in_callbacks() -> None:
+    """#4 P7: the plugin adds nothing (no lock) to Snakemake's callbacks."""
+    assert Executor.handle_job_success is RemoteExecutor.handle_job_success
+    assert Executor.handle_job_error is RemoteExecutor.handle_job_error
+
+
+def test_profile_slurm_settings_ignored_with_warning() -> None:
+    from types import SimpleNamespace
+
+    from snakemake_executor_plugin_slurm_lustre.executor import ignored_slurm_settings
+
+    workflow = SimpleNamespace(
+        resource_settings=SimpleNamespace(default_resources={"slurm_partition": "x"}),
+        rules=[SimpleNamespace(resources={"slurm_extra": "--qos=a", "mem_mb": 1})],
+    )
+    assert ignored_slurm_settings(workflow, ["--slurm-requeue"]) == [
+        "slurm-requeue",
+        "slurm_extra",
+        "slurm_partition",
+    ]
+    assert ignored_slurm_settings(SimpleNamespace(rules=[]), []) == []
