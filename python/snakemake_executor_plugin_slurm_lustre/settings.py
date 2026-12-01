@@ -19,8 +19,8 @@ Per-rule settings are strings in the *rule map* format::
 
 i.e. ``;``-separated entries of ``<rule>:<comma-separated names>``. Whitespace
 around names is ignored, and an entry with no names (``rule_a:``) maps the rule
-to an empty list. Rule lists (``shared_dirs_ok``) and pattern lists
-(``fatal_pending_reasons``) are comma-separated.
+to an empty list. Pattern lists (``fatal_pending_reasons``) are
+comma-separated.
 
 In a profile they must be quoted YAML strings::
 
@@ -205,16 +205,18 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "synced at worker exit).",
         minimum=1,
     )
+    task_output_files: str = _setting(
+        "failed",
+        "Which tasks get their own stdout/stderr files tasks/<id>.out|.err in "
+        "the worker directory, besides the worker's shared output.out and "
+        "output.err streams: failed (tasks that did not succeed) or all. "
+        "[Design question Q8, answered: option (ii).]",
+        choices=("failed", "all"),
+    )
     io_buffer_bytes: int = _setting(
         1_048_576,
         "Bytes of the worker's buffer per task for its stdout and stderr.",
         minimum=4096,
-    )
-    worker_creates_dirs: bool = _setting(
-        False,
-        "Let the worker create the parent directories of task outputs and logs "
-        "(mkdir -p). Default: the plugin creates them before sbatch.",
-        question="Q1",
     )
 
     # --- Holding -------------------------------------------------------------
@@ -234,31 +236,32 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         20,
         "Observations a (rule, version-factor group) needs before its runs are "
         "packed normally; below that, a sample of this many random runs is "
-        "submitted first in short workers. 0 disables calibration.",
+        "submitted first in one short worker. 0 disables calibration. "
+        "[Design question Q3, answered: the calibration hold rule is adopted.]",
         minimum=0,
-        question="Q3",
     )
     calibration_max_wait: int = _setting(
         1200,
-        "Maximum seconds the rest of a group waits for its calibration sample.",
+        "Maximum seconds the rest of a group waits for its calibration sample. "
+        "[Design question Q3, answered: the calibration hold rule is adopted.]",
         minimum=0,
-        question="Q3",
     )
 
     # --- Packing -------------------------------------------------------------
     plan_time_statistic: str = _setting(
         "mean",
         "Statistic of the predicted runtime used to fill workers: mean "
-        "(exp(mu + sd^2/2)) or median.",
+        "(exp(mu + sd^2/2)) or median. [Design question Q4, answered: plan "
+        "with the mean; the median is used only for ordering.]",
         choices=("mean", "median"),
-        question="Q4",
     )
     admission_memory: str = _setting(
         "limit",
         "Memory per task used for worker admission and --mem: limit (the kill "
-        "limit) or median.",
+        "limit) or median. [Design question Q5, answered: admit by the kill "
+        "limit; --mem is sized to the kill limits of the tasks planned to run "
+        "at the same time.]",
         choices=("limit", "median"),
-        question="Q5",
     )
     worker_cores: int = _setting(
         16,
@@ -313,24 +316,17 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         41400,
         "Largest worker walltime in seconds (default 11 h 30 min, below the "
         "12 h preemption limit). Task time limits are capped at max_walltime "
-        "- signal_grace - 60 s - term_lead.",
+        "- signal_grace - 60 s - term_lead. [Design question Q7, answered: "
+        "cap at 11 h 30 min; a run that hits the cap is reported as an error.]",
         minimum=60,
-        question="Q7",
     )
     fallback_tasks_per_worker: int = _setting(
         1,
         "Jobs without a rendered shell command (run:, script:, ...) that one "
-        "worker runs one after another. 1 = each such job gets its own worker.",
+        "worker runs one after another. 1 = each such job gets its own worker. "
+        "[Design question Q6, answered: one per worker by default; sequential "
+        "batching is optional.]",
         minimum=1,
-        question="Q6",
-    )
-
-    # --- Conflicts -----------------------------------------------------------
-    shared_dirs_ok: Optional[str] = _setting(
-        None,
-        "Comma-separated rules whose jobs are exempt from the directory "
-        "conflict check, e.g. 'rule_a,rule_b'. none or unset: no rule.",
-        question="Q2",
     )
 
     # --- Prediction ----------------------------------------------------------
@@ -395,7 +391,6 @@ class ParsedSettings:
     input_wildcards: RuleMap
     version_inputs: RuleMap
     version_factor_by: RuleMap
-    shared_dirs_ok: frozenset[str]
     fatal_pending_reasons: tuple[str, ...]
 
     def state_dir(self, workdir: Path) -> Path:
@@ -417,7 +412,6 @@ class ParsedSettings:
             ("input_wildcards", self.input_wildcards.keys()),
             ("version_inputs", self.version_inputs.keys()),
             ("version_factor_by", self.version_factor_by.keys()),
-            ("shared_dirs_ok", self.shared_dirs_ok),
         ):
             unknown = sorted(set(names) - known)
             if unknown:
@@ -457,14 +451,6 @@ def _check_rule_name(name: str, setting: str) -> str:
 
 def _is_none(value: Optional[str]) -> bool:
     return value is None or value.strip() == NONE_SENTINEL
-
-
-def parse_rule_list(value: Optional[str], setting: str) -> frozenset[str]:
-    """Parse a comma-separated list of rule names (``none``: empty)."""
-    if value is None or _is_none(value):
-        return frozenset()
-    names = [part.strip() for part in value.split(",")]
-    return frozenset(_check_rule_name(name, setting) for name in names if name)
 
 
 def parse_pattern_list(value: str, setting: str) -> tuple[str, ...]:
@@ -590,7 +576,6 @@ def parse_settings(settings: ExecutorSettings) -> ParsedSettings:
         version_factor_by=parse_rule_map(
             settings.version_factor_by, "version_factor_by"
         ),
-        shared_dirs_ok=parse_rule_list(settings.shared_dirs_ok, "shared_dirs_ok"),
         fatal_pending_reasons=parse_pattern_list(
             settings.fatal_pending_reasons, "fatal_pending_reasons"
         ),

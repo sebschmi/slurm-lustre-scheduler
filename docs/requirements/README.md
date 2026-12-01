@@ -58,23 +58,30 @@ Ids are unique within a file. A design requirement is listed in the part that im
 - **source:** see above.
 - **also:** other parts that contribute.
 - **test:** the covering test. Written tests are in `code`, with their file. Planned tests are in *italics*; their part turns them into real tests.
-- **Q:** the open question the row depends on. While a question is open, the recommended option is the provisional default (a setting where possible), and the part's PR lists it.
+- **Q:** the design question the row depends on (Q1–Q8 are answered, see below). While a question is open, the recommended option is the provisional default (a setting where possible), and the part's PR lists it.
   - Q1–Q9: design review round 1 (#3); Q10: plan review round 2 (#5).
   - `I1`–`I3`: interpretations of design sentences (#4), valid unless Sebastian objects.
   - `ack A1`: plan review round 3 (#6) asks for owner acknowledgement of a change to D19 (fatal pending reasons).
+
+## Answered questions (Sebastian, #3, 2026-12-01)
+
+Q1–Q8 are answered; Q9, Q10, A1 and I1–I3 stay provisional.
+
+| Q | decision | setting(s) | parts |
+|---|---|---|---|
+| Q1 | the plugin creates all output/log parent dirs in the main process before `sbatch`; the worker never creates directories outside its own worker dir | none (`worker_creates_dirs` removed) | P2, P6 |
+| Q2 | the conflict rule stays strict: a job never conflicts with itself, no per-rule opt-out; layouts like `logs/{rule}/{sample}.log` or a flat `results/{sample}.x` must not be used on Lustre | none (`shared_dirs_ok` removed) | P6 |
+| Q3 | the calibration hold rule is adopted (sample of 20 random runs in one short worker, max wait 20 min) | `calibration_runs`, `calibration_max_wait` | P4, P5 |
+| Q4 | plan with the mean; the median is used only for ordering | `plan_time_statistic` (default mean) | P5 |
+| Q5 | admit by kill limits; `--mem` sized to the kill limits of the tasks planned to run together | `admission_memory` (default limit) | P2, P5 |
+| Q6 | fallback jobs one per worker by default; optional sequential batching (one worker runs several fallback tasks one after another); in TSE, `compare_ts` should become a local or `shell:` rule | `fallback_tasks_per_worker` (default 1) | P5, P6 |
+| Q7 | cap at 11 h 30 min; a run that hits the cap is reported as an error with a clear message | `max_walltime` (default 41400 s) | P5, P6 |
+| Q8 | option (ii): one stdout and one stderr stream per worker (`output.out`, `output.err`) with per-task extents in the manifest; per-task files `tasks/<id>.out\|.err` for failed tasks (or all) | `task_output_files` (default failed) | P2, P6 |
 
 ## Open questions and their provisional settings
 
 | Q | provisional default | setting(s) | parts |
 |---|---|---|---|
-| Q1 | the plugin creates output/log parent dirs before `sbatch` | `worker_creates_dirs` (default false) | P2, P6 |
-| Q2 | keep the directory rule, exclude self-pairs, per-rule opt-out | `shared_dirs_ok` | P6 |
-| Q3 | calibration sample of 20 random runs, max wait 20 min | `calibration_runs`, `calibration_max_wait` | P4, P5 |
-| Q4 | plan with the mean | `plan_time_statistic` (default mean) | P5 |
-| Q5 | admit by kill limits; `--mem` from the kill limits | `admission_memory` (default limit) | P2, P5 |
-| Q6 | fallback jobs one per worker; optional sequential batching | `fallback_tasks_per_worker` (default 1) | P5, P6 |
-| Q7 | cap at 11 h 30 min, report longer runs | `max_walltime` (default 41400 s) | P5 |
-| Q8 | per-task stdout/stderr files, created lazily | (no setting; option (ii) would be a new mode) | P2, P6 |
 | Q9 | the worker does not retry killed tasks itself | none (not implemented) | — |
 | Q10 | at most 2000 runs per worker | `max_tasks_per_worker` (default 2000) | P5 |
 

@@ -30,10 +30,12 @@ Per-rule settings are **one string** in the form `rule:name,name;rule2:name`, an
 executor: slurm-lustre
 slurm-lustre-input-wildcards: "tsalign:pair_a,pair_b;fpa_scan:pair_a,pair_b"
 slurm-lustre-version-factor-by: "tsalign:alignment_method"
-slurm-lustre-shared-dirs-ok: none
+slurm-lustre-version-inputs: none
 ```
 
 Snakemake's profile loader silently drops a YAML mapping or an empty (null) value given for a plugin setting, and turns an empty string into the profile directory's path. As a best-effort check, the plugin re-reads the profiles Snakemake used (`--profile`, `$SNAKEMAKE_PROFILE`, the workflow profile) and stops with an error if it finds such a value, unless the same setting is also given on the command line or in a later profile. The check may miss unusual setups (for example Snakemake called through its Python API), so always use the string form.
+
+**Directory layout on Lustre.** Two jobs that write into the same directory (or one writes where the other reads) never run at the same time: the plugin serializes them, with no per-rule opt-out. So layouts such as `logs/{rule}/{sample}.log` or a flat `results/{sample}.x` must not be used: give every job its own directory, e.g. `results/{sample}/x` and `logs/{sample}/{rule}.log`.
 
 Rule names in per-rule settings must exist in the workflow; they may be any rule name without whitespace, `:`, `,` or `;`. Wildcard and input names must be identifiers.
 

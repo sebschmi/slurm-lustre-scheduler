@@ -840,7 +840,7 @@ impl Worker {
         };
         let prepared = fs::create_dir_all(&tmpdir)
             .map_err(|e| format!("cannot create {}: {e}", tmpdir.display()))
-            .and_then(|()| task::prepare(&task, self.batch.worker.worker_creates_dirs));
+            .and_then(|()| task::prepare(&task));
         let overhead_s = begin.elapsed().as_secs_f64();
         if let Err(message) = prepared {
             return self.fail_before_start(idx, &message, overhead_s);

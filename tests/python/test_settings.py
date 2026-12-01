@@ -12,7 +12,6 @@ from snakemake_interface_executor_plugins.registry import ExecutorPluginRegistry
 from snakemake_executor_plugin_slurm_lustre.executor import effective_status_interval
 from snakemake_executor_plugin_slurm_lustre.settings import (
     ExecutorSettings,
-    parse_rule_list,
     parse_rule_map,
     parse_settings,
 )
@@ -33,8 +32,8 @@ PLAN_DEFAULTS = {
     "term_lead": 45,
     "mem_watchdog_interval": 0.5,
     "fsync_interval": 30,
+    "task_output_files": "failed",
     "io_buffer_bytes": 1_048_576,
-    "worker_creates_dirs": False,
     "hold_time": 30,
     "target_worker_time": 3600,
     "calibration_runs": 20,
@@ -51,7 +50,6 @@ PLAN_DEFAULTS = {
     "walltime_extra": 360,
     "max_walltime": 41400,
     "fallback_tasks_per_worker": 1,
-    "shared_dirs_ok": None,
     "time_quantile": 0.99,
     "mem_quantile": 0.8,
     "cold_start_runtime": 3600,
@@ -122,18 +120,29 @@ def test_provisional_settings_name_their_question() -> None:
     }
     assert questions == {
         "max_tasks_per_worker": "Q10",
-        "worker_creates_dirs": "Q1",
-        "calibration_runs": "Q3",
-        "calibration_max_wait": "Q3",
-        "plan_time_statistic": "Q4",
-        "admission_memory": "Q5",
-        "max_walltime": "Q7",
-        "fallback_tasks_per_worker": "Q6",
-        "shared_dirs_ok": "Q2",
     }
     for thefield in fields(ExecutorSettings):
         if thefield.name in questions:
             assert questions[thefield.name] in thefield.metadata["help"]
+
+
+def test_answered_questions_state_their_decision() -> None:
+    """Q1-Q8 were answered (#3): no provisional marker, the decision is
+    stated, and the settings the answers removed are gone."""
+    help_of = {f.name: f.metadata["help"] for f in fields(ExecutorSettings)}
+    assert "worker_creates_dirs" not in help_of
+    assert "shared_dirs_ok" not in help_of
+    for name, question in (
+        ("calibration_runs", "Q3"),
+        ("calibration_max_wait", "Q3"),
+        ("plan_time_statistic", "Q4"),
+        ("admission_memory", "Q5"),
+        ("fallback_tasks_per_worker", "Q6"),
+        ("max_walltime", "Q7"),
+        ("task_output_files", "Q8"),
+    ):
+        assert f"Design question {question}, answered" in help_of[name]
+        assert "Provisional" not in help_of[name]
 
 
 def test_defaults_are_valid() -> None:
@@ -141,7 +150,6 @@ def test_defaults_are_valid() -> None:
     assert parsed.input_wildcards == {}
     assert parsed.version_inputs == {}
     assert parsed.version_factor_by == {}
-    assert parsed.shared_dirs_ok == frozenset()
 
 
 def test_parse_rule_map() -> None:
@@ -173,13 +181,6 @@ def test_parse_rule_map_rejects(value: str) -> None:
         parse_rule_map(value, "input_wildcards")
 
 
-def test_parse_rule_list() -> None:
-    assert parse_rule_list(None, "x") == frozenset()
-    assert parse_rule_list("a, b,,c", "x") == frozenset({"a", "b", "c"})
-    with pytest.raises(WorkflowError, match="shared_dirs_ok"):
-        parse_rule_list("a,b c", "shared_dirs_ok")
-
-
 def test_rule_names_need_not_be_identifiers() -> None:
     # Snakemake names unnamed rules 1, 2, ...; `name:` accepts any string.
     assert parse_rule_map("1:a;ts-align:b;rule.x:c", "x") == {
@@ -187,7 +188,6 @@ def test_rule_names_need_not_be_identifiers() -> None:
         "ts-align": ("b",),
         "rule.x": ("c",),
     }
-    assert parse_rule_list("1,ts-align", "x") == frozenset({"1", "ts-align"})
     # Wildcard and input names stay identifiers.
     with pytest.raises(WorkflowError, match="expected a Python identifier"):
         parse_rule_map("1:a-b", "x")
@@ -198,13 +198,11 @@ def test_parse_settings_parses_rule_maps() -> None:
         input_wildcards="tsalign:a,b",
         version_inputs="tsalign:binary",
         version_factor_by="tsalign:alignment_method",
-        shared_dirs_ok="r1,r2",
     )
     parsed = parse_settings(settings)
     assert parsed.input_wildcards == {"tsalign": ("a", "b")}
     assert parsed.version_inputs == {"tsalign": ("binary",)}
     assert parsed.version_factor_by == {"tsalign": ("alignment_method",)}
-    assert parsed.shared_dirs_ok == frozenset({"r1", "r2"})
 
 
 @pytest.mark.parametrize(
@@ -316,7 +314,6 @@ def test_cli_arguments_round_trip() -> None:
             "1.5",
             "--slurm-lustre-keep-worker-dirs",
             "always",
-            "--slurm-lustre-worker-creates-dirs",
             "--slurm-lustre-input-wildcards",
             "tsalign:a,b",
             "--slurm-lustre-binary",
@@ -328,7 +325,6 @@ def test_cli_arguments_round_trip() -> None:
     assert settings.hold_time == 10
     assert settings.slack == 1.5
     assert settings.keep_worker_dirs == "always"
-    assert settings.worker_creates_dirs is True
     assert settings.binary is not None
     assert str(settings.binary) == "/opt/bin/slurm-lustre-scheduler"
     assert parse_settings(settings).input_wildcards == {"tsalign": ("a", "b")}
@@ -347,7 +343,7 @@ def test_cross_checks_accept_the_boundaries() -> None:
 
 @pytest.mark.parametrize(
     "setting",
-    ["input_wildcards", "version_inputs", "version_factor_by", "shared_dirs_ok"],
+    ["input_wildcards", "version_inputs", "version_factor_by"],
 )
 def test_none_sentinel_means_empty(setting: str) -> None:
     changes: dict[str, Any] = {setting: "none"}
@@ -365,9 +361,6 @@ def test_none_sentinel_for_fatal_pending_reasons() -> None:
 
 def test_profile_directory_path_gives_a_hint() -> None:
     # Snakemake turns "" in a profile into the profile directory's path.
-    parsed = parse_settings(ExecutorSettings(shared_dirs_ok="/home/user/profile"))
-    with pytest.raises(WorkflowError, match="write the value as a quoted string"):
-        parsed.check_rule_names(["a"])
     with pytest.raises(WorkflowError, match="an empty value as none"):
         parse_settings(ExecutorSettings(input_wildcards="/home/user/profile"))
 
@@ -378,13 +371,11 @@ def test_rule_names_are_checked_against_the_workflow() -> None:
             input_wildcards="tsalign:a",
             version_inputs="build:binary",
             version_factor_by="tsalign:m",
-            shared_dirs_ok="logs",
         )
     )
-    parsed.check_rule_names(["tsalign", "build", "logs", "other"])
+    parsed.check_rule_names(["tsalign", "build", "other"])
     with pytest.raises(WorkflowError) as excinfo:
         parsed.check_rule_names(["tsalign"])
     message = str(excinfo.value)
     assert "version_inputs: build" in message
-    assert "shared_dirs_ok: logs" in message
     assert "input_wildcards" not in message

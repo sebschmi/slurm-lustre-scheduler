@@ -80,7 +80,6 @@ impl Setup {
                 "plugin_version": "0.1.0",
                 "watchdog_interval_s": 0.1,
                 "fsync_interval_s": 0.5,
-                "worker_creates_dirs": false,
                 "per_task_tmpdir": false,
                 "io_buffer_bytes": MIB,
             },
@@ -684,18 +683,8 @@ fn prepare_deletes_old_outputs_and_logs() {
 }
 
 #[test]
-fn worker_creates_dirs_setting() {
-    let mut s = Setup::new();
-    s.worker().insert("worker_creates_dirs".into(), json!(true));
-    let task = s.task(1, "test -d new/sub && test -d logdir && touch new/sub/f");
-    task.insert(
-        "outputs".into(),
-        json!([{"path": "new/sub/f", "is_directory": false}]),
-    );
-    task.insert("logs".into(), json!(["logdir/l"]));
-    let done = s.run();
-    assert_eq!(done.outcome("1-1"), Outcome::Ok);
-    // Off: the plugin created them, the worker does not.
+fn worker_never_creates_output_dirs() {
+    // Q1: the plugin creates the parent dirs before sbatch; the worker never does.
     let mut s = Setup::new();
     let task = s.task(1, "test ! -e new");
     task.insert(

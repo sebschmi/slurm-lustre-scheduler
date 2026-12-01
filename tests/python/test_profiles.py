@@ -64,7 +64,7 @@ def test_valid_string_form_and_none_sentinel(tmp_path: Path, fake_binary: Path) 
     output = run_with_profile(
         tmp_path,
         'slurm-lustre-input-wildcards: "a:x"\n'
-        "slurm-lustre-shared-dirs-ok: none\n"
+        "slurm-lustre-version-factor-by: none\n"
         "slurm-lustre-version-inputs: none\n"
         "slurm-lustre-fatal-pending-reasons: none\n",
         fake_binary,
@@ -84,9 +84,9 @@ def test_mapping_is_reported(tmp_path: Path, fake_binary: Path) -> None:
 
 def test_empty_string_is_reported(tmp_path: Path, fake_binary: Path) -> None:
     output = run_with_profile(
-        tmp_path, 'slurm-lustre-shared-dirs-ok: ""\n', fake_binary
+        tmp_path, 'slurm-lustre-version-factor-by: ""\n', fake_binary
     )
-    assert "slurm-lustre-shared-dirs-ok is an empty string" in output, output
+    assert "slurm-lustre-version-factor-by is an empty string" in output, output
 
 
 def test_problems_in_profile() -> None:
@@ -94,7 +94,7 @@ def test_problems_in_profile() -> None:
         "jobs": 1,
         "resources": {"mem_mb": 1},
         "slurm-lustre-input-wildcards": {"a": "x"},
-        "slurm-lustre-shared-dirs-ok": "",
+        "slurm-lustre-fatal-pending-reasons": "",
         "slurm-lustre-version-inputs": "a:b",
         "slurm-lustre-version-factor-by": None,
     }

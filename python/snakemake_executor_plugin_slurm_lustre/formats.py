@@ -375,7 +375,6 @@ class WorkerSpec(_Record):
     watchdog_interval_s: float
     memory_events_path: str | None = None
     fsync_interval_s: float
-    worker_creates_dirs: bool
     per_task_tmpdir: bool
     io_buffer_bytes: U64
     kill_delay_s: float | None = None

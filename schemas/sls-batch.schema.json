@@ -318,10 +318,6 @@
           "description": "The period of the memory/time watchdog (0.5 s by default).",
           "format": "double",
           "type": "number"
-        },
-        "worker_creates_dirs": {
-          "description": "Whether the worker creates the parent dirs of outputs and logs\n(Q1, provisional default false: the plugin creates them).",
-          "type": "boolean"
         }
       },
       "required": [
@@ -338,7 +334,6 @@
         "plugin_version",
         "watchdog_interval_s",
         "fsync_interval_s",
-        "worker_creates_dirs",
         "per_task_tmpdir",
         "io_buffer_bytes"
       ],

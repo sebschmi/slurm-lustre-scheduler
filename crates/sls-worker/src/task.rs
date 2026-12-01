@@ -36,10 +36,10 @@ fn remove(path: &Path, is_directory: bool) -> io::Result<()> {
 }
 
 /// Step 2: deletes the old outputs (`rm -rf` for `directory()` outputs) and
-/// logs, and with `worker_creates_dirs` creates their parent directories.
-/// Relative paths are relative to the task's `workdir`.
-pub fn prepare(task: &Task, worker_creates_dirs: bool) -> Result<(), String> {
-    let mut parents = Vec::new();
+/// logs. It never creates directories: the plugin created the parent
+/// directories before `sbatch` (Q1). Relative paths are relative to the
+/// task's `workdir`.
+pub fn prepare(task: &Task) -> Result<(), String> {
     let paths = task
         .outputs
         .iter()
@@ -49,15 +49,6 @@ pub fn prepare(task: &Task, worker_creates_dirs: bool) -> Result<(), String> {
         let full = resolve(&task.workdir, path);
         remove(&full, is_directory)
             .map_err(|e| format!("cannot remove {}: {e}", full.display()))?;
-        if let Some(parent) = full.parent() {
-            parents.push(parent.to_owned());
-        }
-    }
-    if worker_creates_dirs {
-        for parent in parents {
-            fs::create_dir_all(&parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-        }
     }
     Ok(())
 }
@@ -237,21 +228,18 @@ mod tests {
     }
 
     #[test]
-    fn prepare_removes_and_creates() {
+    fn prepare_removes_and_never_creates() {
         let dir = tempfile::tempdir().unwrap();
         let t = task(dir.path());
         fs::create_dir_all(dir.path().join("out/dir/deep")).unwrap();
         fs::write(dir.path().join("out/dir/deep/x"), "x").unwrap();
         fs::write(dir.path().join("out/file"), "x").unwrap();
-        prepare(&t, false).unwrap();
+        prepare(&t).unwrap();
         assert!(!dir.path().join("out/file").exists());
         assert!(!dir.path().join("out/dir").exists());
         assert!(!dir.path().join("logs/sub").exists());
-        prepare(&t, true).unwrap();
-        assert!(dir.path().join("logs/sub").is_dir());
-        assert!(dir.path().join("out").is_dir());
         // A non-empty directory where a file output is expected is an error.
         fs::create_dir_all(dir.path().join("out/file/x")).unwrap();
-        assert!(prepare(&t, false).is_err());
+        assert!(prepare(&t).is_err());
     }
 }

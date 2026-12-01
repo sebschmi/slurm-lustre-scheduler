@@ -64,9 +64,6 @@ pub struct WorkerSpec {
     pub memory_events_path: Option<String>,
     /// The manifest is fsynced at least this often.
     pub fsync_interval_s: f64,
-    /// Whether the worker creates the parent dirs of outputs and logs
-    /// (Q1, provisional default false: the plugin creates them).
-    pub worker_creates_dirs: bool,
     /// One TMPDIR per task instead of one per worker.
     pub per_task_tmpdir: bool,
     /// The bound of each per-task stdout/stderr buffer.
