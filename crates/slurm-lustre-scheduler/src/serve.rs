@@ -413,7 +413,19 @@ impl<W: Write> Server<W> {
                 let Some(task) = self.planner.task(&task_id) else {
                     return Err(error(format!("unknown task {task_id}")));
                 };
-                let prediction = self.predict(&task.features.clone(), escalated.as_ref());
+                let mut prediction = self.predict(&task.features.clone(), escalated.as_ref());
+                if let Err(e) = prediction.validate() {
+                    // As for re-predictions: keep the old one (R2-2).
+                    log(
+                        Level::Error,
+                        &format!("task {task_id}: invalid prediction after update, kept the old one: {e}"),
+                    );
+                    prediction = self
+                        .planner
+                        .prediction(&task_id)
+                        .expect("known task")
+                        .clone();
+                }
                 self.planner
                     .update(&task_id, flags, not_before, escalated, prediction);
                 ack

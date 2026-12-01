@@ -77,6 +77,12 @@ pub enum Cores {
     /// The largest threads: with equal threads, tasks run one at a time
     /// (sequential fallback batches, Q6).
     Largest,
+    /// One wave (calibration samples, rule 5 / Q3: one short worker): the
+    /// capacity is the sum of the tasks' threads and admission memory,
+    /// capped at `max_worker_cores` and the memory cap, and a prefix fits
+    /// only if every task starts at time 0. Past the caps the sample is
+    /// split into further one-wave workers.
+    OneWave,
 }
 
 /// A planned worker: tasks (indices into the packed slice) in admission
@@ -147,6 +153,8 @@ struct Sums {
     max_planned: f64,
     max_threads: u32,
     max_mem: u64,
+    sum_threads: u32,
+    sum_mem: u64,
 }
 
 impl PackConfig {
@@ -195,6 +203,12 @@ impl PackConfig {
                 floor_mib(shape.mem_bytes).max(sums.max_mem),
             ),
             Cores::Largest => (sums.max_threads, sums.max_mem),
+            Cores::OneWave => (
+                sums.sum_threads
+                    .min(self.max_worker_cores)
+                    .max(sums.max_threads),
+                sums.sum_mem,
+            ),
         };
         Capacity {
             cores,
@@ -284,8 +298,11 @@ impl PackConfig {
         let cap = self.capacity(shape, cores, &sums);
         let tasks = self.sim_tasks(items, prefix);
         let simulation = sim::simulate(cap, self.packing_budget(), &tasks);
-        let ok = simulation.starts.iter().all(Result::is_ok)
+        let mut ok = simulation.starts.iter().all(Result::is_ok)
             && simulation.makespan_s * self.slack + self.extra_s <= self.target_s;
+        if cores == Cores::OneWave {
+            ok &= simulation.starts.iter().all(|s| *s == Ok(0.0));
+        }
         (ok, cap, simulation)
     }
 
@@ -439,6 +456,8 @@ fn add(sums: &mut Sums, it: &Item, cfg: &PackConfig) {
     sums.max_planned = sums.max_planned.max(it.planned_time_s);
     sums.max_threads = sums.max_threads.max(it.threads);
     sums.max_mem = sums.max_mem.max(mem);
+    sums.sum_threads = sums.sum_threads.saturating_add(it.threads);
+    sums.sum_mem = sums.sum_mem.saturating_add(mem);
 }
 
 /// What packing assumes of the settings beyond their own validation
