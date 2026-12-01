@@ -1,0 +1,531 @@
+"""Tests of the Python mirror of the formats (``formats.py``) against the
+golden fixtures and the generated JSON Schemas in ``schemas/``. The Rust
+crate sls-schema runs the same fixture checks
+(crates/sls-schema/tests/fixtures.rs), so both languages accept, refuse and
+re-serialize the fixtures identically."""
+
+import dataclasses
+import json
+import os
+import types
+import typing
+from pathlib import Path
+from typing import Any, get_args, get_origin
+
+import jsonschema  # type: ignore[import-untyped]
+import pytest
+
+from snakemake_executor_plugin_slurm_lustre import formats as f
+
+SCHEMAS = Path(__file__).resolve().parents[2] / "schemas"
+FIXTURES = SCHEMAS / "fixtures"
+VALID = sorted((FIXTURES / "valid").iterdir())
+INVALID = sorted(
+    (kind.name, path)
+    for kind in (FIXTURES / "invalid").iterdir()
+    for path in kind.iterdir()
+)
+
+#: Format → (header schema file or None, body schema file), as Rust's
+#: schema::schema_files.
+SCHEMA_FILES = {
+    "sls-batch": (None, "sls-batch.schema.json"),
+    "sls-manifest": ("sls-manifest.header.schema.json", "sls-manifest.schema.json"),
+    "sls-run-index": (
+        "sls-run-index.header.schema.json",
+        "sls-run-index.schema.json",
+    ),
+    "sls-active": (None, "sls-active.schema.json"),
+    "sls-tasks": (None, "sls-tasks.schema.json"),
+    "sls-history": (None, "sls-history.schema.json"),
+    "sls-history-compacted": (None, "sls-history-compacted.schema.json"),
+    "sls-model": (None, "sls-model.schema.json"),
+    "sls-plan-request": (None, "sls-plan-request.schema.json"),
+    "sls-plan-reply": (None, "sls-plan-reply.schema.json"),
+}
+
+
+def named_format(path: Path) -> str:
+    return path.name.split(".")[0].split("--")[0]
+
+
+def schema(name: str) -> dict[str, Any]:
+    loaded: dict[str, Any] = json.loads((SCHEMAS / name).read_text())
+    return loaded
+
+
+def test_every_format_has_schemas_and_fixtures() -> None:
+    assert set(SCHEMA_FILES) == set(f.FORMAT_VERSIONS) == set(f.FORMAT_LAYOUTS)
+    on_disk = {p.name for p in SCHEMAS.glob("*.schema.json")}
+    assert on_disk == {n for pair in SCHEMA_FILES.values() for n in pair if n}
+    assert {named_format(p) for p in VALID} == set(f.FORMAT_VERSIONS)
+
+
+# ---------------------------------------------------------------------------
+# Fixtures: accepted, refused, canonical.
+
+
+@pytest.mark.parametrize("path", VALID, ids=lambda p: p.name)
+def test_valid_fixture_round_trip(path: Path) -> None:
+    """A valid fixture is accepted and re-serializes to the same bytes."""
+    data = path.read_bytes()
+    result = f.check_bytes(data)
+    assert result.format == named_format(path)
+    originals = [
+        line
+        for number, line in enumerate(data.decode().split("\n"), start=1)
+        if line.strip(" \t\r") and number not in result.read.torn
+    ]
+    assert result.canonical == originals
+
+
+@pytest.mark.parametrize(("kind", "path"), INVALID, ids=str)
+def test_invalid_fixture_has_its_kind(kind: str, path: Path) -> None:
+    with pytest.raises(f.FormatError) as error:
+        f.check_bytes(path.read_bytes())
+    assert error.value.kind == kind, str(error.value)
+
+
+def test_reject_unknown_version() -> None:
+    with pytest.raises(f.FormatError, match="sls-batch version 2 is not supported"):
+        f.check_bytes(
+            (FIXTURES / "invalid/version/sls-batch--version-2.json").read_bytes()
+        )
+    with pytest.raises(f.FormatError) as error:
+        f.check_bytes(
+            (FIXTURES / "invalid/version/sls-manifest--version-2.jsonl").read_bytes()
+        )
+    assert (error.value.kind, error.value.line) == ("version", 1)
+    with pytest.raises(f.FormatError) as error:
+        f.check_bytes(
+            (
+                FIXTURES / "invalid/version/sls-active--second-line-version-2.jsonl"
+            ).read_bytes()
+        )
+    assert (error.value.kind, error.value.line) == ("version", 2)
+    text = (FIXTURES / "valid/sls-batch.json").read_text()
+    with pytest.raises(f.FormatError) as error:
+        f.parse_document(f.Batch, text.replace('"version":1', '"version":2'))
+    assert error.value.kind == "version"
+    for version in (0, 2, "1", 1.0, True, None):
+        assert not f.is_supported_version("sls-batch", version)
+    assert f.is_supported_version("sls-batch", 1)
+
+
+# ---------------------------------------------------------------------------
+# The fixtures against the generated JSON Schemas.
+
+
+def _validator(name: str) -> jsonschema.Draft202012Validator:
+    return jsonschema.Draft202012Validator(schema(name))
+
+
+def _schema_errors(path: Path) -> list[str]:
+    """Validates each line (or the document) of a file against the schemas
+    of the format the file is named after."""
+    fmt = named_format(path)
+    header, body = SCHEMA_FILES[fmt]
+    text = path.read_text()
+    if f.FORMAT_LAYOUTS[fmt] == "document":
+        values = [json.loads(text)]
+    else:
+        values = []
+        lines = text.split("\n")
+        for line in lines[:-1]:  # the part after the last newline is torn
+            if not line.strip():
+                continue
+            try:
+                values.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue  # torn
+    errors = []
+    for i, value in enumerate(values):
+        name = header if (i == 0 and header) else body
+        errors += [e.message for e in _validator(name).iter_errors(value)]
+    return errors
+
+
+@pytest.mark.parametrize("path", VALID, ids=lambda p: p.name)
+def test_fixtures_validate_against_schemas(path: Path) -> None:
+    assert _schema_errors(path) == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "path"),
+    [(k, p) for k, p in INVALID if k in ("schema", "version")],
+    ids=str,
+)
+def test_structurally_invalid_fixtures_fail_the_schemas(kind: str, path: Path) -> None:
+    if path.name == "sls-tasks--duplicate-key.json":
+        # JSON Schema sees parsed objects, so duplicate keys are invisible
+        # to it; the readers refuse them.
+        with pytest.raises(f.FormatError, match="duplicate field"):
+            f.check_bytes(path.read_bytes())
+        return
+    assert _schema_errors(path), f"{kind} fixture passes the schemas"
+
+
+def _without_null(hint: Any) -> Any:
+    args = get_args(hint)
+    assert type(None) in args, hint
+    (inner,) = [a for a in args if a is not type(None)]
+    return inner
+
+
+def _enum_values(prop: dict[str, Any]) -> list[Any] | None:
+    """The values of an enum schema (``enum``, ``const``, or a ``oneOf`` of
+    them), or None if it is not one."""
+    if "const" in prop or "enum" in prop:
+        return list(prop.get("enum", [prop.get("const")]))
+    if "oneOf" in prop and "type" not in prop:
+        return [v for alt in prop["oneOf"] for v in _enum_values(alt) or []]
+    return None
+
+
+def _python_type_matches(  # noqa: PLR0912
+    hint: Any, prop: dict[str, Any], defs: dict[str, Any]
+) -> None:
+    """Checks that a Python field type and a schema property agree."""
+    if "$ref" in prop:
+        prop = defs[prop["$ref"].split("/")[-1]]
+    if "anyOf" in prop:  # Option<struct>: [{"$ref"}, {"type": "null"}]
+        non_null = [p for p in prop["anyOf"] if p != {"type": "null"}]
+        assert len(non_null) == 1
+        _python_type_matches(_without_null(hint), non_null[0], defs)
+        return
+    schema_type = prop.get("type")
+    if isinstance(schema_type, list):  # Option<scalar>: ["integer", "null"]
+        assert "null" in schema_type
+        (inner_type,) = [t for t in schema_type if t != "null"]
+        _python_type_matches(_without_null(hint), {**prop, "type": inner_type}, defs)
+        return
+    origin = get_origin(hint)
+    values = _enum_values(prop)
+    if values is not None:
+        assert origin is typing.Literal, hint
+        assert set(get_args(hint)) == set(values), hint
+        return
+    if schema_type == "integer":
+        assert origin is typing.Annotated, hint
+        assert get_args(hint)[1] == (prop["minimum"], prop["maximum"]), hint
+    elif schema_type == "number":
+        assert hint is float
+    elif schema_type == "boolean":
+        assert hint is bool
+    elif schema_type == "string" and "pattern" in prop:
+        assert prop["pattern"] == hint.PATTERN, hint
+    elif schema_type == "string":
+        assert hint is str, hint
+    elif schema_type == "array" and "prefixItems" in prop:
+        assert origin is tuple, hint
+        assert len(get_args(hint)) == len(prop["prefixItems"]), hint
+    elif schema_type == "array":
+        assert origin is list, hint
+        _python_type_matches(get_args(hint)[0], prop["items"], defs)
+    elif schema_type == "object" and "properties" in prop:
+        _record_matches(hint, prop, defs)
+    elif schema_type == "object":
+        assert origin is dict, hint
+        additional = prop["additionalProperties"]
+        if additional is not True:
+            _python_type_matches(get_args(hint)[1], additional, defs)
+    else:
+        raise AssertionError(f"unexpected schema {prop}")
+
+
+def _record_matches(cls: Any, obj: dict[str, Any], defs: dict[str, Any]) -> None:
+    hints = typing.get_type_hints(cls, include_extras=True)
+    fields = dataclasses.fields(cls)
+    expected = [x.name for x in fields]
+    if cls.FORMAT is not None:
+        expected = ["format", "version", *expected]
+    if cls.TAG_FIELD is not None:
+        expected = [cls.TAG_FIELD, *expected]
+    properties = obj["properties"]
+    assert set(properties) == set(expected), cls
+    # Required fields appear in declaration order (the Rust order, which is
+    # also the order on the wire).
+    required = [n for n in expected if n in obj.get("required", [])]
+    assert obj.get("required", []) == required, cls
+    optional = {x.name for x in fields if x.default is not dataclasses.MISSING}
+    assert set(expected) - set(required) == optional, cls
+    assert obj["additionalProperties"] is False, cls
+    for x in fields:
+        _python_type_matches(hints[x.name], properties[x.name], defs)
+
+
+def _union_members(hint: Any) -> list[Any]:
+    assert get_origin(hint) in (typing.Union, types.UnionType)
+    return list(get_args(hint))
+
+
+@pytest.mark.parametrize(
+    ("schema_file", "python"),
+    [
+        ("sls-batch.schema.json", f.Batch),
+        ("sls-manifest.header.schema.json", f.ManifestHeader),
+        ("sls-manifest.schema.json", f.ManifestLine),
+        ("sls-run-index.header.schema.json", f.RunIndexHeader),
+        ("sls-run-index.schema.json", f.RunIndexLine),
+        ("sls-active.schema.json", f.ActiveLine),
+        ("sls-tasks.schema.json", f.WorkerTasks),
+        ("sls-history.schema.json", f.HistoryRecord),
+        ("sls-history-compacted.schema.json", f.HistoryCompacted),
+        ("sls-model.schema.json", f.ModelSnapshot),
+        ("sls-plan-request.schema.json", f.PlanRequest),
+        ("sls-plan-reply.schema.json", f.PlanReply),
+    ],
+)
+def test_python_types_match_schemas(schema_file: str, python: Any) -> None:
+    """The Python mirror has exactly the fields, types, optionality and
+    order of the Rust types (via their generated schemas)."""
+    root = schema(schema_file)
+    defs = root.get("$defs", {})
+    if "oneOf" in root and "properties" not in root:
+        members = _union_members(python)
+        assert len(members) == len(root["oneOf"])
+        tag_field = members[0].TAG_FIELD
+        by_tag = {m.TAG: m for m in members}
+        for variant in root["oneOf"]:
+            tag = variant["properties"][tag_field]["const"]
+            _record_matches(by_tag[tag], variant, defs)
+    else:
+        _record_matches(python, root, defs)
+    # Named definitions with properties are Python classes of the same name.
+    for name, definition in defs.items():
+        if "properties" in definition:
+            _record_matches(f.RECORD_TYPES[name], definition, defs)
+
+
+# ---------------------------------------------------------------------------
+# Behaviour.
+
+
+def test_float_formatting_matches_rust() -> None:
+    lines = (FIXTURES / "floats.txt").read_text().split()
+    assert len(lines) > 300
+    for line in lines:
+        assert f.format_float(float(line)) == line
+
+
+def test_batch_round_trip() -> None:
+    text = (FIXTURES / "valid/sls-batch.json").read_text()
+    batch = f.parse_document(f.Batch, text)
+    assert f.to_canonical(batch) + "\n" == text
+    assert batch.worker.walltime_s == 2700.0
+    assert [t.task_id for t in batch.tasks_in_order()] == ["7-2", "12-1"]
+    assert batch.tasks[1].kind == "fallback"
+    assert batch.tasks[0].outputs[1].is_directory
+    assert f.parse_document(f.Batch, f.to_canonical(batch)) == batch
+    # Integers in float fields are written as floats, like Rust.
+    changed = f.parse_document(
+        f.Batch, text.replace('"grace_s":300.0', '"grace_s":300')
+    )
+    assert f.to_canonical(changed) + "\n" == text
+    script = f.parse_document(
+        f.Batch, (FIXTURES / "valid/sls-batch--script-file.json").read_text()
+    )
+    assert script.tasks[0].args is None
+    assert script.tasks[0].script_file
+    assert script.worker.memory_events_path
+
+
+def _manifest(name: str) -> f.JsonlRead:
+    return f.read_with_header(
+        f.ManifestHeader, f.ManifestLine, (FIXTURES / name).read_bytes()
+    )
+
+
+def test_manifest_last_line_wins() -> None:
+    read = _manifest("valid/sls-manifest--last-line-wins.jsonl")
+    summary = f.ManifestSummary.from_lines(read.lines)
+    last = summary.tasks[f.TaskId.make(12, 1)]
+    assert isinstance(last, f.ManifestFinished)
+    assert last.outcome == "interrupted"
+    assert summary.worker_done is not None
+    summary = f.ManifestSummary.from_lines(_manifest("valid/sls-manifest.jsonl").lines)
+    assert len(summary.tasks) == 4
+    ok = summary.tasks[f.TaskId("7-2")]
+    assert isinstance(ok, f.ManifestFinished)
+    assert ok.outcome == "ok"
+    assert isinstance(summary.tasks[f.TaskId("13-1")], f.ManifestNotStarted)
+
+
+def test_manifest_torn_last_line_ignored() -> None:
+    read = _manifest("valid/sls-manifest--torn-last-line.jsonl")
+    assert read.header is not None
+    assert len(read.lines) == 2
+    assert read.torn == [4]
+    summary = f.ManifestSummary.from_lines(read.lines)
+    assert isinstance(summary.tasks[f.TaskId("12-1")], f.ManifestStarted)
+    assert summary.worker_done is None
+    data = (FIXTURES / "valid/sls-manifest.jsonl").read_bytes()[:-1]
+    read = f.read_with_header(f.ManifestHeader, f.ManifestLine, data)
+    assert (len(read.lines), read.torn) == (6, [8])
+    read = f.read_with_header(f.ManifestHeader, f.ManifestLine, b'{"format":"sls-man')
+    assert (read.header, read.torn) == (None, [1])
+    read = f.read_with_header(f.ManifestHeader, f.ManifestLine, b"")
+    assert (read.header, read.torn) == (None, [])
+
+
+def test_torn_line_in_the_middle_is_skipped() -> None:
+    data = (FIXTURES / "valid/sls-run-index--torn-then-appended.jsonl").read_bytes()
+    read = f.read_with_header(f.RunIndexHeader, f.RunIndexLine, data)
+    assert read.torn == [3]
+    assert len(read.lines) == 2
+    assert isinstance(read.lines[1], f.RunIndexEnded)
+    assert read.lines[1].recovered_by is not None
+
+
+def test_append_line_repairs_a_torn_tail(tmp_path: Path) -> None:
+    path = tmp_path / "active.jsonl"
+    run = f.RunId("20261201T143005Z-0123456789abcdef")
+
+    def line(event: f.ActiveEvent, at: float) -> f.ActiveLine:
+        return f.ActiveLine(event=event, run_id=run, at=at)
+
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        f.append_line(fd, line("start", 1.0))
+        os.write(fd, f.to_line(line("start", 2.0))[:20])  # a crashed writer
+        f.append_line(fd, line("end", 3.0))
+    finally:
+        os.close(fd)
+    data = path.read_bytes()
+    assert data.endswith(b"\n")
+    read = f.read_self_describing(f.ActiveLine, data)
+    assert read.torn == [2]
+    assert read.lines == [line("start", 1.0), line("end", 3.0)]
+    assert f.open_runs(read.lines) == []
+
+
+def test_index_round_trip() -> None:
+    data = (FIXTURES / "valid/sls-run-index.jsonl").read_bytes()
+    read = f.read_with_header(f.RunIndexHeader, f.RunIndexLine, data)
+    assert len(read.lines) == 11
+    text = "".join(f.to_canonical(r) + "\n" for r in [read.header, *read.lines])
+    assert text.encode() == data
+    active = f.read_self_describing(
+        f.ActiveLine, (FIXTURES / "valid/sls-active.jsonl").read_bytes()
+    )
+    assert f.open_runs(active.lines) == ["20261201T143005Z-0123456789abcdef"]
+    tasks = f.check_bytes((FIXTURES / "valid/sls-tasks.json").read_bytes())
+    assert tasks.format == "sls-tasks"
+
+
+def test_index_header_has_liveness_mode() -> None:
+    for name, mode in [
+        ("valid/sls-run-index.jsonl", "flock"),
+        ("valid/sls-run-index--torn-then-appended.jsonl", "heartbeat"),
+    ]:
+        data = (FIXTURES / name).read_bytes()
+        read = f.read_with_header(f.RunIndexHeader, f.RunIndexLine, data)
+        assert read.header.liveness == mode
+    first = (FIXTURES / "valid/sls-run-index.jsonl").read_text().split("\n")[0]
+    with pytest.raises(f.FormatError, match="liveness") as error:
+        f.parse_document(f.RunIndexHeader, first.replace(',"liveness":"flock"', ""))
+    assert error.value.kind == "schema"
+
+
+def test_history_record_round_trip() -> None:
+    data = (FIXTURES / "valid/sls-history.jsonl").read_bytes()
+    records = f.read_self_describing(f.HistoryRecord, data).lines
+    assert len(records) == 3
+    assert "".join(f.to_canonical(r) + "\n" for r in records).encode() == data
+    assert records[0].wildcards[0] == ("cost", "linear")
+    assert records[1].outcome in f.CENSORED_OUTCOMES
+    for name in ["valid/sls-history-compacted.json", "valid/sls-model.json"]:
+        f.check_bytes((FIXTURES / name).read_bytes())
+
+
+def test_history_dedup_key() -> None:
+    data = (FIXTURES / "valid/sls-history.jsonl").read_bytes()
+    records: list[f.HistoryRecord] = f.read_self_describing(f.HistoryRecord, data).lines
+    unique = f.dedup_history(records)
+    assert len(unique) == 2
+    assert unique[0] == records[0]
+    other = dataclasses.replace(records[0], task_id=f.TaskId.make(12, 2))
+    assert len(f.dedup_history([records[0], other])) == 2
+
+
+def test_protocol_messages_round_trip() -> None:
+    data = (FIXTURES / "valid/sls-plan-request.jsonl").read_bytes()
+    read = f.read_with_header(f.PlanRequest, f.PlanRequest, data)
+    requests = [read.header, *read.lines]
+    assert isinstance(requests[0], f.HelloRequest)
+    assert [r.id for r in requests] == list(range(11))
+    assert "".join(f.to_canonical(r) + "\n" for r in requests).encode() == data
+    add = requests[1]
+    assert isinstance(add, f.AddRequest)
+    assert add.tasks[1].state == "submitting"  # T11
+
+    data = (FIXTURES / "valid/sls-plan-reply.jsonl").read_bytes()
+    read = f.read_with_header(f.PlanReply, f.PlanReply, data)
+    replies = [read.header, *read.lines]
+    assert "".join(f.to_canonical(r) + "\n" for r in replies).encode() == data
+    pack = replies[4]
+    assert isinstance(pack, f.PackReply)
+    worker = pack.workers[0]
+    assert (worker.admission_cores, worker.admission_mem_bytes) == (3, 5368709120)  # U7
+    error = replies[9]
+    assert isinstance(error, f.ErrorReply)
+    assert error.id is None
+    # A request line is parsed on its own too.
+    line = f.parse_line(f.PlanRequest, '{"op":"shutdown","id":7}')
+    assert line == f.ShutdownRequest(id=7)
+
+
+def test_run_id_format() -> None:
+    run = f.RunId.from_parts(1_764_599_405, 0x0123_4567_89AB_CDEF)
+    assert run == "20251201T143005Z-0123456789abcdef"
+    assert f.RunId.from_parts(0, 2**64 - 1) == "19700101T000000Z-ffffffffffffffff"
+    assert f.RunId.from_parts(951_782_400, 1)[:16] == "20000229T000000Z"
+    fresh = f.RunId.new()
+    assert len(fresh) == 33
+    assert fresh != f.RunId.new()
+    for bad in [
+        "",
+        "20251201T143005Z-0123456789ABCDEF",
+        "20251201T143005Z-0123456789abcde",
+        "2025-12-01T14:30:05Z-0123456789abcdef",
+        "20251201T143005Z-0123456789abcdef\n",
+    ]:
+        with pytest.raises(ValueError, match="invalid run id"):
+            f.RunId(bad)
+
+
+def test_worker_name_format() -> None:
+    run = f.RunId("20251201T143005Z-0123456789abcdef")
+    name = f.WorkerName.make(run, 17)
+    assert name == "sls-20251201T143005Z-0123456789abcdef-17"
+    assert (name.run_id, name.seq) == (run, 17)
+    assert name.startswith(f.WorkerName.prefix(run))
+    for bad in [
+        "sls-20251201T143005Z-0123456789abcdef-",
+        "sls-20251201T143005Z-0123456789abcdef-01",
+        "sls-20251201T143005Z-0123456789abcdef-4294967296",
+        "x-20251201T143005Z-0123456789abcdef-1",
+    ]:
+        with pytest.raises(ValueError, match="invalid worker name"):
+            f.WorkerName(bad)
+    task = f.TaskId.make(42, 3)
+    assert (task, task.jobid, task.attempt) == ("42-3", 42, 3)
+    for bad in ["42", "42-0", "042-1", "-1", "42-1-1"]:
+        with pytest.raises(ValueError, match="invalid task id"):
+            f.TaskId(bad)
+
+
+def test_strict_json_rules() -> None:
+    """The reader follows serde_json: NaN/Infinity and overflowing numbers
+    are not JSON; duplicate fields of a record are errors, of a map not."""
+    for text in ['{"a":NaN}', '{"a":1e400}', "[1,"]:
+        with pytest.raises(f.FormatError) as error:
+            f.check_bytes(text.encode())
+        assert error.value.kind == "json"
+    batch = (FIXTURES / "valid/sls-batch.json").read_text()
+    duplicated = batch.replace(
+        '"env_set":{"OMP_NUM_THREADS":"1"}',
+        '"env_set":{"OMP_NUM_THREADS":"2","OMP_NUM_THREADS":"1"}',
+    )
+    assert duplicated != batch
+    assert f.to_canonical(f.parse_document(f.Batch, duplicated)) + "\n" == batch
