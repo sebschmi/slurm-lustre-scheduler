@@ -1082,12 +1082,20 @@ class Features(_Record):
 class Limits(_Record):
     time_limit_s: float | None = None
     mem_limit_bytes: U64 | None = None
+    #: The bound the run is known to exceed after its last limit hit:
+    #: max(the limit it hit, its wall time / peak).
+    time_exceeded_s: float | None = None
+    mem_exceeded_bytes: U64 | None = None
 
     def validate(self) -> None:
         if self.time_limit_s is not None:
             _positive_seconds("time_limit_s", self.time_limit_s)
         if self.mem_limit_bytes is not None:
             _whole_mib("mem_limit_bytes", self.mem_limit_bytes)
+        if self.time_exceeded_s is not None:
+            _positive_seconds("time_exceeded_s", self.time_exceeded_s)
+        if self.mem_exceeded_bytes == 0:
+            raise ValueError("mem_exceeded_bytes must be > 0")
 
 
 @dataclass(frozen=True, kw_only=True)
