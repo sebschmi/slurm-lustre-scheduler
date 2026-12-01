@@ -21,6 +21,8 @@ pytest.importorskip("snakemake")
 
 def plugin_env() -> dict[str, str]:
     env = dict(os.environ)
+    # The tests choose their profiles themselves.
+    env.pop("SNAKEMAKE_PROFILE", None)
     # Make the plugin importable when it is not installed (source tree).
     package_parent = str(Path(plugin.__file__).resolve().parents[1])
     env["PYTHONPATH"] = os.pathsep.join(

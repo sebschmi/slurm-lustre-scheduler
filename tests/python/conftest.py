@@ -47,3 +47,9 @@ def write_fake_binary(directory: Path, output: str, exit_code: int = 0) -> Path:
 def fake_binary(tmp_path: Path) -> Path:
     """A fake binary in a fake scripts dir that reports the plugin version."""
     return write_fake_binary(tmp_path / "scripts", f"{BINARY_NAME} {__version__}")
+
+
+@pytest.fixture(autouse=True)
+def no_global_snakemake_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The tests must not depend on the user's $SNAKEMAKE_PROFILE."""
+    monkeypatch.delenv("SNAKEMAKE_PROFILE", raising=False)

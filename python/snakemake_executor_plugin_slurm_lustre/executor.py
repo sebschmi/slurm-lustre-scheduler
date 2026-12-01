@@ -113,7 +113,7 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
             raise WorkflowError(
                 "The slurm-lustre executor got no settings of its own type."
             )
-        check_profiles(sys.argv[1:], Path(self.workflow.workdir_init))
+        check_profiles(sys.argv[1:], self.workflow.main_snakefile)
         self.settings = parse_settings(settings)
         self.settings.check_rule_names(rule.name for rule in self.workflow.rules)
         check_refusals(

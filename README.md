@@ -33,9 +33,9 @@ slurm-lustre-version-factor-by: "tsalign:alignment_method"
 slurm-lustre-shared-dirs-ok: none
 ```
 
-Snakemake's profile loader silently drops a YAML mapping given for a plugin setting, and turns an empty string into the profile directory's path. The plugin detects both in the profiles Snakemake used and stops with an error.
+Snakemake's profile loader silently drops a YAML mapping or an empty (null) value given for a plugin setting, and turns an empty string into the profile directory's path. As a best-effort check, the plugin re-reads the profiles Snakemake used (`--profile`, `$SNAKEMAKE_PROFILE`, the workflow profile) and stops with an error if it finds such a value, unless the same setting is also given on the command line or in a later profile. The check may miss unusual setups (for example Snakemake called through its Python API), so always use the string form.
 
-Rule names in per-rule settings must exist in the workflow.
+Rule names in per-rule settings must exist in the workflow; they may be any rule name without whitespace, `:`, `,` or `;`. Wildcard and input names must be identifiers.
 
 The settings are validated when the executor starts. `snakemake -n` (dry run) uses Snakemake's own dry-run executor, so it does **not** validate them.
 
