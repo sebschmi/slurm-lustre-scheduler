@@ -201,7 +201,10 @@ pub fn kill_verified(pid: i32, starttime: u64, signal: libc::c_int) {
     // SAFETY: plain syscall; returns an fd or -1.
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as libc::c_int;
     if pidfd < 0 {
-        if io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS)
+        // ESRCH: gone. Anything else (ENOSYS on old kernels, EMFILE, …):
+        // fall back to a start-time check and kill(2), with the small
+        // pid-reuse window that pidfds close.
+        if io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
             && crate::procfs::read_stat(pid).is_some_and(|s| s.starttime == starttime)
         {
             kill(pid, signal);
@@ -240,6 +243,43 @@ pub struct Reaped {
     pub cpu_s: f64,
     /// `ru_maxrss` in bytes.
     pub maxrss_bytes: u64,
+}
+
+/// Whether the child `pid` has exited, without reaping it: an unreaped
+/// zombie keeps its pid, and so its process group id, reserved.
+pub fn has_exited(pid: i32) -> bool {
+    // SAFETY: zeroed siginfo; si_pid stays 0 if the child has not exited.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let ret = libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        ret == 0 && info.si_pid() == pid
+    }
+}
+
+/// Raises the soft `RLIMIT_NOFILE` to the hard limit (the worker holds two
+/// pipes per running task) and returns the original limits, which the
+/// tasks get back.
+pub fn raise_nofile() -> Option<libc::rlimit> {
+    // SAFETY: valid out-pointer.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return None;
+        }
+        let raised = libc::rlimit {
+            rlim_cur: limit.rlim_max,
+            rlim_max: limit.rlim_max,
+        };
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) != 0 {
+            return None;
+        }
+        Some(limit)
+    }
 }
 
 /// The pid of a child that can be reaped, without reaping it (so its pid,

@@ -3,17 +3,29 @@
 //!
 //! **Threads.** The main thread owns all state and runs one event loop. It
 //! blocks SIGCHLD, SIGUSR1, SIGTERM and SIGINT before any other thread
-//! exists and receives them through a `signalfd`, which it `poll`s with a
+//! exists and receives them through a `signalfd`. It `poll`s the signalfd
+//! and a wake-up eventfd (output progress, finished preparations) with a
 //! timeout up to the next deadline (watchdog tick, a task's time limit, a
-//! kill delay, walltime − `term_lead_s`). Tasks reset their signal mask to
-//! empty between fork and exec. Other threads: the output
-//! reader and writer ([`crate::io`]) and the manifest fsync timer
-//! ([`crate::manifest`]).
+//! kill delay, walltime − `term_lead_s`, an output wait). Tasks reset their
+//! signal mask between fork and exec. Other threads: the output reader and
+//! writer ([`crate::io`]), the manifest fsync timer ([`crate::manifest`]),
+//! a short-lived thread per task preparation (deleting old outputs on
+//! Lustre) and per tick for the slow `/proc` reads ([`crate::track`]).
+//!
+//! **Kill delays** (K2). While a task is between SIGTERM and SIGKILL (its
+//! time limit, the term lead, or a SIGTERM to the worker), its main process
+//! is not reaped when it exits: the zombie keeps the process group id
+//! reserved, and the rest of the group gets its grace period (a shell dies
+//! at once on SIGTERM, the program under it may still clean up). The task
+//! ends when it has no live process left (seen by a scan after the main
+//! process exited) or the kill deadline passed.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sls_admission::{admit, time_budget, Capacity, Free, Need, Verdict};
@@ -26,24 +38,27 @@ use sls_schema::{SlurmJobId, V1};
 use crate::io::{IoHub, Token};
 use crate::manifest::Manifest;
 use crate::outcome::{classify, job_end_time, EndFacts};
-use crate::procfs::{self, Stat};
-use crate::sys::{self, Exit, Reaped};
+use crate::procfs;
+use crate::sys::{self, EventFd, Exit, Reaped};
 use crate::task;
+use crate::track::{Owner, Snapshot, Tracker};
 use crate::{log, now_unix, INTERRUPT_WINDOW};
 
-/// Who a process belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Owner {
-    Task(usize),
-    /// Reparented to the worker without a readable `SLS_TASK_ID`.
-    Orphan,
-}
+/// How long a `finished` line waits for a pipe that is still open (a
+/// process that escaped the kill, e.g. an untagged orphan, can hold it until
+/// the worker exits).
+const OUTPUT_WAIT: Duration = Duration::from_secs(2);
+/// How long a `finished` line waits for the writer once both pipes are at
+/// EOF (the bytes are in the worker; only the file system is slow).
+const WRITER_WAIT: Duration = Duration::from_secs(60);
+/// After a SIGTERM, how long the worker still waits for output and for
+/// emptying `tmp/` once its tasks are gone.
+const SIGTERM_CLEANUP: Duration = Duration::from_secs(3);
 
 /// A running task.
 struct Run {
     pid: i32,
     started: Instant,
-    started_unix: f64,
     /// The stdout and stderr streams.
     out: Option<Token>,
     err: Option<Token>,
@@ -53,6 +68,7 @@ struct Run {
     kill_sent: bool,
     mem_killed: bool,
     oom_before: Option<u64>,
+    /// The enforced memory measure's peak.
     peak_sampled: u64,
     /// CPU seconds of the live processes at the last scan.
     cpu_live_s: f64,
@@ -62,12 +78,25 @@ struct Run {
     tmpdir: Option<PathBuf>,
     /// An `interrupted` line was written: no further line for this task.
     interrupted: bool,
+    /// The main process exited during a kill delay and is kept as a zombie:
+    /// the scan sequence number at that moment.
+    held_since_scan: Option<u64>,
 }
 
 enum State {
     Waiting,
+    /// Admitted; its old outputs are being deleted on a helper thread.
+    Preparing,
     Running(Box<Run>),
     Done,
+}
+
+/// A finished preparation.
+struct Prepared {
+    idx: usize,
+    tmpdir: PathBuf,
+    result: Result<(), String>,
+    overhead_s: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,99 +124,37 @@ struct Recent {
 }
 
 /// A `finished` line waiting until the task's output is written, so that
-/// `stdout_bytes`/`stderr_bytes` are final (at most [`OUTPUT_WAIT`]).
+/// `stdout_bytes`/`stderr_bytes` are final.
 struct Pending {
     line: ManifestLine,
     out: Option<Token>,
     err: Option<Token>,
-    reaped: Instant,
-}
-
-/// How long a `finished` line waits for the task's output streams to end
-/// (a process that escaped the kill, e.g. an untagged orphan, can hold a
-/// pipe open until the worker exits).
-const OUTPUT_WAIT: Duration = Duration::from_secs(2);
-
-/// The pid → owner map, keyed by (pid, starttime).
-#[derive(Default)]
-struct Tracker {
-    owners: HashMap<(i32, u64), Owner>,
-    logged_orphans: HashSet<(i32, u64)>,
-}
-
-impl Tracker {
-    /// One `/proc` scan: every process in the worker's subtree with its
-    /// owner. A direct child of the worker is a task's main process, a
-    /// known process, or a reparented one, identified by `SLS_TASK_ID`
-    /// (else an orphan); deeper processes belong to their parent's owner.
-    fn scan(
-        &mut self,
-        me: i32,
-        leaders: &HashMap<i32, usize>,
-        tags: &HashMap<String, usize>,
-    ) -> Vec<(Stat, Owner)> {
-        let stats: Vec<Stat> = procfs::list_pids()
-            .into_iter()
-            .filter_map(procfs::read_stat)
-            .collect();
-        let mut children: HashMap<i32, Vec<usize>> = HashMap::new();
-        for (i, stat) in stats.iter().enumerate() {
-            children.entry(stat.ppid).or_default().push(i);
-        }
-        let mut result = Vec::new();
-        let mut owners = HashMap::new();
-        let mut visited = HashSet::new();
-        let mut stack: Vec<(usize, Option<Owner>)> = children
-            .get(&me)
-            .map(|c| c.iter().map(|&i| (i, None)).collect())
-            .unwrap_or_default();
-        while let Some((i, inherited)) = stack.pop() {
-            let stat = stats[i];
-            if !visited.insert(stat.pid) {
-                continue;
-            }
-            let key = (stat.pid, stat.starttime);
-            let owner = self.owners.get(&key).copied().unwrap_or_else(|| {
-                inherited.unwrap_or_else(|| {
-                    if let Some(&idx) = leaders.get(&stat.pid) {
-                        Owner::Task(idx)
-                    } else {
-                        procfs::task_tag(stat.pid)
-                            .and_then(|tag| tags.get(&tag).copied())
-                            .map_or(Owner::Orphan, Owner::Task)
-                    }
-                })
-            });
-            owners.insert(key, owner);
-            result.push((stat, owner));
-            for &child in children.get(&stat.pid).into_iter().flatten() {
-                stack.push((child, Some(owner)));
-            }
-        }
-        self.owners = owners;
-        result
-    }
+    ended: Instant,
 }
 
 struct Worker {
     dir: PathBuf,
     batch: Batch,
     capacity: Capacity,
+    limits: Vec<u64>,
     /// Task indices in admission order.
     order: Vec<usize>,
     states: Vec<State>,
     tags: HashMap<String, usize>,
     leaders: HashMap<i32, usize>,
     tracker: Tracker,
-    /// The processes of the last scan.
-    procs: Vec<(Stat, Owner)>,
-    orphan_mem: u64,
+    /// The last scan.
+    snapshot: Snapshot,
     manifest: Manifest,
-    io: Option<IoHub>,
+    io: IoHub,
     signals: OwnedFd,
+    wake: Arc<EventFd>,
+    prepared_tx: Sender<Prepared>,
+    prepared_rx: Receiver<Prepared>,
     me: i32,
     clock_ticks: f64,
     oom_score_adj: i32,
+    nofile: Option<libc::rlimit>,
     memory_events: Option<PathBuf>,
     end_at_unix: f64,
     term_lead_at: Instant,
@@ -197,6 +164,8 @@ struct Worker {
     pending: Vec<Pending>,
     watchdog: Duration,
     next_tick: Instant,
+    /// During `finish`: when to give up waiting (shortened by a SIGTERM).
+    finish_deadline: Instant,
 }
 
 /// What [`run`] returns: the process exit status.
@@ -245,10 +214,20 @@ fn dur(seconds: f64) -> Duration {
     Duration::from_secs_f64(seconds.max(0.0))
 }
 
+/// Removes a directory tree on a helper thread (Lustre unlinks may hang).
+fn remove_in_background(path: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("sls-rm".into())
+        .spawn(move || {
+            let _ = fs::remove_dir_all(path);
+        });
+}
+
 impl Worker {
     fn new(dir: &Path, batch: Batch, signal_list: &[libc::c_int]) -> Result<Worker, String> {
         let signals = sys::signalfd(signal_list).map_err(|e| format!("signalfd: {e}"))?;
         sys::set_child_subreaper().map_err(|e| format!("PR_SET_CHILD_SUBREAPER: {e}"))?;
+        let nofile = sys::raise_nofile();
         let started_unix = now_unix();
         let started = Instant::now();
         let spec = &batch.worker;
@@ -290,8 +269,10 @@ impl Worker {
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .map(|ms| dur(ms / 1000.0));
+        let wake = Arc::new(EventFd::new().map_err(|e| format!("eventfd: {e}"))?);
         let buffer = usize::try_from(spec.io_buffer_bytes).unwrap_or(usize::MAX);
-        let io = IoHub::start(buffer, write_delay).map_err(|e| format!("I/O threads: {e}"))?;
+        let io = IoHub::start(buffer, write_delay, wake.clone())
+            .map_err(|e| format!("I/O threads: {e}"))?;
         let mut order: Vec<usize> = (0..batch.tasks.len()).collect();
         order.sort_by_key(|&i| batch.tasks[i].order);
         let tags = batch
@@ -300,7 +281,7 @@ impl Worker {
             .enumerate()
             .map(|(i, t)| (t.task_id.as_str().to_owned(), i))
             .collect();
-        let watchdog = dur(spec.watchdog_interval_s);
+        let (prepared_tx, prepared_rx) = mpsc::channel();
         log(&format!(
             "{} starting: {} tasks, {} cores / {} bytes for admission, walltime ends at {:.0} \
              (in {:.0} s), term lead at {:.0} s",
@@ -315,19 +296,23 @@ impl Worker {
         Ok(Worker {
             dir: dir.to_owned(),
             capacity: Capacity::of(spec),
+            limits: batch.tasks.iter().map(|t| t.mem_limit_bytes).collect(),
             states: batch.tasks.iter().map(|_| State::Waiting).collect(),
             order,
             tags,
             leaders: HashMap::new(),
-            tracker: Tracker::default(),
-            procs: Vec::new(),
-            orphan_mem: 0,
+            tracker: Tracker::new(),
+            snapshot: Snapshot::default(),
             manifest,
-            io: Some(io),
+            io,
             signals,
+            wake,
+            prepared_tx,
+            prepared_rx,
             me: std::process::id() as i32,
             clock_ticks: sys::clock_ticks(),
             oom_score_adj: task::task_oom_score_adj(),
+            nofile,
             memory_events,
             end_at_unix,
             term_lead_at,
@@ -335,8 +320,9 @@ impl Worker {
             worker_done_written: false,
             recent: Vec::new(),
             pending: Vec::new(),
-            watchdog,
+            watchdog: dur(spec.watchdog_interval_s),
             next_tick: started,
+            finish_deadline: started,
             batch,
         })
     }
@@ -357,17 +343,23 @@ impl Worker {
         })
     }
 
-    fn any_running(&self) -> bool {
-        self.running().next().is_some()
+    fn run_mut(&mut self, idx: usize) -> Option<&mut Run> {
+        match &mut self.states[idx] {
+            State::Running(run) => Some(run),
+            _ => None,
+        }
     }
 
-    fn any_waiting(&self) -> bool {
-        self.states.iter().any(|s| matches!(s, State::Waiting))
+    fn busy(&self) -> bool {
+        self.states.iter().any(|s| !matches!(s, State::Done)) || !self.pending.is_empty()
     }
 
     fn main(&mut self) -> ExitStatus {
         loop {
             self.wait_for_event();
+            // Reap first (K6): an exit that happened before a signal is
+            // seen as such.
+            self.reap_all();
             for signal in sys::read_signals(&self.signals) {
                 match signal {
                     libc::SIGUSR1 => self.on_usr1(),
@@ -375,8 +367,7 @@ impl Worker {
                     _ => {}
                 }
             }
-            self.reap_all();
-            self.flush_pending(false);
+            self.start_prepared();
             let now = Instant::now();
             if now >= self.next_tick {
                 self.next_tick = now + self.watchdog;
@@ -389,25 +380,24 @@ impl Worker {
                 self.on_term_lead();
             }
             self.enforce_phase_kill();
+            self.release_held();
+            self.flush_pending(false);
             if self.phase == Phase::Normal {
                 self.admit();
             }
-            if !self.any_running() && !self.any_waiting() && self.pending.is_empty() {
+            if !self.busy() {
                 break;
             }
         }
         self.finish()
     }
 
-    /// Sleeps until a signal arrives or the next deadline.
+    /// Sleeps until a signal, a wake-up, or the next deadline.
     fn wait_for_event(&self) {
         let mut deadline = self.next_tick;
-        // Interrupted tasks are past their limits' concern (the phase kill
-        // deadline covers them): skipping them avoids a busy loop.
         for (idx, run) in self.running().filter(|(_, run)| !run.interrupted) {
-            let limit = run.started + dur(self.task(idx).time_limit_s);
             match run.term_sent {
-                None => deadline = deadline.min(limit),
+                None => deadline = deadline.min(run.started + dur(self.task(idx).time_limit_s)),
                 Some(sent) if !run.kill_sent => {
                     deadline = deadline.min(sent + dur(self.batch.worker.kill_delay()));
                 }
@@ -415,7 +405,7 @@ impl Worker {
             }
         }
         for pending in &self.pending {
-            deadline = deadline.min(pending.reaped + OUTPUT_WAIT);
+            deadline = deadline.min(pending.ended + OUTPUT_WAIT);
         }
         match self.phase {
             Phase::Normal | Phase::NoAdmission => deadline = deadline.min(self.term_lead_at),
@@ -426,92 +416,56 @@ impl Worker {
             | Phase::Sigterm {
                 kill_at,
                 killed: false,
-            } => {
-                deadline = deadline.min(kill_at);
-            }
+            } => deadline = deadline.min(kill_at),
             _ => {}
         }
+        self.poll_until(deadline);
+    }
+
+    fn poll_until(&self, deadline: Instant) {
         let timeout = deadline.saturating_duration_since(Instant::now());
         // Round up, so the deadline has passed when poll returns.
-        let ms = (timeout.as_micros().div_ceil(1000)).min(i32::MAX as u128) as i32;
-        let mut fds = vec![self.signals.as_raw_fd()];
-        if let Some(io) = &self.io {
-            fds.push(io.done_fd());
-        }
-        sys::poll_readable(&fds, Some(ms));
-        if let Some(io) = &self.io {
-            io.drain_done();
-        }
+        let ms = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+        sys::poll_readable(&[self.signals.as_raw_fd(), self.wake.raw()], Some(ms));
+        self.wake.drain();
     }
 
-    fn run_mut(&mut self, idx: usize) -> Option<&mut Run> {
-        match &mut self.states[idx] {
-            State::Running(run) => Some(run),
-            _ => None,
-        }
-    }
-
-    fn scan(&mut self) {
-        self.procs = self.tracker.scan(self.me, &self.leaders, &self.tags);
+    /// Whether a task is in a kill delay (between SIGTERM and SIGKILL), so
+    /// its exited main process is kept as a zombie.
+    fn in_kill_delay(&self, run: &Run) -> bool {
+        let phase_delay = matches!(
+            self.phase,
+            Phase::TermLead { killed: false, .. } | Phase::Sigterm { killed: false, .. }
+        );
+        (run.term_sent.is_some() && !run.kill_sent) || (run.interrupted && phase_delay)
     }
 
     /// Sends `signal` to all processes of a running task: its process group
     /// (safe: the main process is not reaped yet, so the group id cannot be
-    /// reused) and every tracked process outside it.
+    /// reused) and every process the last scan found outside it.
     fn signal_task(&self, idx: usize, signal: libc::c_int) {
         if let State::Running(run) = &self.states[idx] {
             sys::kill(-run.pid, signal);
         }
-        for (stat, owner) in &self.procs {
+        for (stat, owner) in &self.snapshot.procs {
             if *owner == Owner::Task(idx) {
                 sys::kill_verified(stat.pid, stat.starttime, signal);
             }
         }
     }
 
-    /// One watchdog tick: `/proc` scan, memory and CPU per task, the memory
-    /// limits, leftovers of ended tasks and untagged orphans.
+    /// One watchdog tick: the scan, memory and CPU per task, the memory
+    /// limits, leftovers of ended tasks.
     fn tick(&mut self) {
-        self.scan();
-        let mut mem: HashMap<usize, u64> = HashMap::new();
-        let mut cpu: HashMap<usize, u64> = HashMap::new();
-        let mut orphan_mem = 0;
-        let mut leftovers = Vec::new();
-        for (stat, owner) in &self.procs {
-            let bytes = if stat.state == b'Z' {
-                0
-            } else {
-                procfs::mem_bytes(stat.pid)
-            };
-            match *owner {
-                Owner::Task(idx) => {
-                    if matches!(self.states[idx], State::Running(_)) {
-                        *mem.entry(idx).or_default() += bytes;
-                        *cpu.entry(idx).or_default() += stat.cpu_ticks;
-                    } else {
-                        leftovers.push(*stat);
-                    }
-                }
-                Owner::Orphan => {
-                    orphan_mem += bytes;
-                    if self
-                        .tracker
-                        .logged_orphans
-                        .insert((stat.pid, stat.starttime))
-                    {
-                        log(&format!(
-                            "untagged orphan process {} ({}) counts as worker memory and is \
-                             killed at exit",
-                            stat.pid,
-                            procfs::cmdline(stat.pid)
-                        ));
-                    }
+        self.snapshot = self
+            .tracker
+            .scan(self.me, &self.leaders, &self.tags, &self.limits);
+        for (stat, owner) in &self.snapshot.procs {
+            if let Owner::Task(idx) = owner {
+                if !matches!(self.states[*idx], State::Running(_)) {
+                    sys::kill_verified(stat.pid, stat.starttime, libc::SIGKILL);
                 }
             }
-        }
-        self.orphan_mem = orphan_mem;
-        for stat in leftovers {
-            sys::kill_verified(stat.pid, stat.starttime, libc::SIGKILL);
         }
         let ticks = self.clock_ticks;
         let mut to_kill = Vec::new();
@@ -520,15 +474,23 @@ impl Worker {
                 continue;
             };
             let task = &self.batch.tasks[idx];
-            let limit = task.mem_limit_bytes;
-            let bytes = mem.get(&idx).copied().unwrap_or(0);
-            run.peak_sampled = run.peak_sampled.max(bytes);
-            run.cpu_live_s = cpu.get(&idx).copied().unwrap_or(0) as f64 / ticks;
-            if bytes > limit && !run.mem_killed && !run.interrupted {
+            let mem = self
+                .snapshot
+                .task_mem
+                .get(&idx)
+                .copied()
+                .unwrap_or_default();
+            run.cpu_live_s =
+                self.snapshot.task_cpu_ticks.get(&idx).copied().unwrap_or(0) as f64 / ticks;
+            if !mem.reliable {
+                continue;
+            }
+            run.peak_sampled = run.peak_sampled.max(mem.bytes);
+            if mem.bytes > task.mem_limit_bytes && !run.mem_killed && !run.interrupted {
                 run.mem_killed = true;
                 log(&format!(
-                    "task {}: memory {bytes} bytes above its limit {limit}: SIGKILL",
-                    task.task_id
+                    "task {}: memory {} bytes above its limit {}: SIGKILL",
+                    task.task_id, mem.bytes, task.mem_limit_bytes
                 ));
                 to_kill.push(idx);
             }
@@ -556,10 +518,6 @@ impl Worker {
                 _ => {}
             }
         }
-        if actions.is_empty() {
-            return;
-        }
-        self.scan();
         for (idx, signal) in actions {
             let task_id = self.task(idx).task_id.clone();
             let run = self.run_mut(idx).expect("running");
@@ -576,34 +534,108 @@ impl Worker {
         }
     }
 
-    /// Reaps every exited child: a task's main process ends the task; other
-    /// (reparented) descendants add their CPU time and max RSS to their task.
+    /// Reaps exited children. A task's main process ends the task, or is
+    /// held as a zombie during a kill delay; other (reparented) descendants
+    /// add their CPU time and max RSS to their task.
     fn reap_all(&mut self) {
-        while let Some(pid) = sys::peek_exited_child() {
-            if let Some(&idx) = self.leaders.get(&pid) {
-                // Kill what is left of its process group while the group id
-                // is still reserved by the unreaped main process.
-                sys::kill(-pid, libc::SIGKILL);
-                let Some(reaped) = sys::reap(pid) else {
-                    break;
-                };
-                self.leaders.remove(&pid);
-                self.end_task(idx, reaped);
-            } else {
-                let stat = procfs::read_stat(pid);
-                let Some(reaped) = sys::reap(pid) else {
-                    break;
-                };
-                let owner =
-                    stat.and_then(|s| self.tracker.owners.get(&(s.pid, s.starttime)).copied());
-                if let Some(Owner::Task(idx)) = owner {
-                    if let Some(run) = self.run_mut(idx) {
-                        run.cpu_reaped_s += reaped.cpu_s;
-                        run.maxrss_reaped = run.maxrss_reaped.max(reaped.maxrss_bytes);
+        match procfs::children(self.me) {
+            Some(children) => {
+                for pid in children {
+                    if let Some(&idx) = self.leaders.get(&pid) {
+                        let held = matches!(
+                            &self.states[idx],
+                            State::Running(run) if run.held_since_scan.is_some()
+                        );
+                        if !held && sys::has_exited(pid) {
+                            self.on_leader_exit(idx, pid);
+                        }
+                    } else {
+                        self.reap_other(pid);
+                    }
+                }
+            }
+            None => {
+                // No `children` file: take exited children one by one; a
+                // held main process stops the loop (it would come first
+                // again).
+                while let Some(pid) = sys::peek_exited_child() {
+                    if let Some(&idx) = self.leaders.get(&pid) {
+                        if matches!(
+                            &self.states[idx],
+                            State::Running(run) if run.held_since_scan.is_some()
+                        ) {
+                            break;
+                        }
+                        self.on_leader_exit(idx, pid);
+                    } else if !self.reap_other(pid) {
+                        break;
                     }
                 }
             }
         }
+    }
+
+    /// Reaps a non-leader child if it exited; returns whether it did.
+    fn reap_other(&mut self, pid: i32) -> bool {
+        let stat = procfs::read_stat(pid);
+        let Some(reaped) = sys::reap(pid) else {
+            return false;
+        };
+        let owner = stat.and_then(|s| self.tracker.owner(s.pid, s.starttime));
+        if let Some(Owner::Task(idx)) = owner {
+            if let Some(run) = self.run_mut(idx) {
+                run.cpu_reaped_s += reaped.cpu_s;
+                run.maxrss_reaped = run.maxrss_reaped.max(reaped.maxrss_bytes);
+            }
+        }
+        true
+    }
+
+    fn on_leader_exit(&mut self, idx: usize, pid: i32) {
+        let seq = self.snapshot.seq;
+        let State::Running(run) = &self.states[idx] else {
+            return;
+        };
+        if self.in_kill_delay(run) {
+            // Hold the zombie: the group keeps its grace period (K2).
+            self.run_mut(idx).expect("running").held_since_scan = Some(seq);
+            // A scan soon shows whether anything of the task is left.
+            self.next_tick = self
+                .next_tick
+                .min(Instant::now() + Duration::from_millis(50));
+        } else {
+            self.finish_leader(idx, pid);
+        }
+    }
+
+    /// Ends held tasks whose processes are all gone (seen by a scan after
+    /// the main process exited) or whose kill delay is over.
+    fn release_held(&mut self) {
+        let mut release = Vec::new();
+        for (idx, run) in self.running() {
+            let Some(since) = run.held_since_scan else {
+                continue;
+            };
+            let empty =
+                self.snapshot.seq > since && !self.snapshot.task_has_live_process(idx, run.pid);
+            if empty || !self.in_kill_delay(run) {
+                release.push((idx, run.pid));
+            }
+        }
+        for (idx, pid) in release {
+            self.finish_leader(idx, pid);
+        }
+    }
+
+    /// Kills what is left of the task's process group while its id is still
+    /// reserved by the unreaped main process, then reaps it.
+    fn finish_leader(&mut self, idx: usize, pid: i32) {
+        sys::kill(-pid, libc::SIGKILL);
+        let Some(reaped) = sys::reap(pid) else {
+            return;
+        };
+        self.leaders.remove(&pid);
+        self.end_task(idx, reaped);
     }
 
     fn end_task(&mut self, idx: usize, reaped: Reaped) {
@@ -612,23 +644,20 @@ impl Worker {
         };
         // Leftover processes outside the process group (setsid, reparented)
         // known from the last scan. Newer ones are killed by the next tick,
-        // which treats every process of an ended task as a leftover; no
-        // extra /proc scan per task (thousands of short tasks).
-        for (stat, owner) in &self.procs {
+        // which treats every process of an ended task as a leftover.
+        for (stat, owner) in &self.snapshot.procs {
             if *owner == Owner::Task(idx) {
                 sys::kill_verified(stat.pid, stat.starttime, libc::SIGKILL);
             }
         }
-        if let Some(tmpdir) = &run.tmpdir {
-            let _ = fs::remove_dir_all(tmpdir);
+        if let Some(tmpdir) = run.tmpdir.clone() {
+            remove_in_background(tmpdir);
         }
         if run.interrupted {
-            if let Some(io) = &self.io {
-                run.out
-                    .into_iter()
-                    .chain(run.err)
-                    .for_each(|t| io.forget(t));
-            }
+            run.out
+                .into_iter()
+                .chain(run.err)
+                .for_each(|t| self.io.forget(t));
             return;
         }
         let oom_after = self.oom_kill_count();
@@ -643,19 +672,19 @@ impl Worker {
             Exit::Code(code) => (Some(code), None),
             Exit::Signal(signal) => (None, Some(signal)),
         };
+        let wall_s = run.started.elapsed().as_secs_f64();
+        let at = now_unix();
         let line = ManifestLine::Finished {
             task_id: self.task(idx).task_id.clone(),
-            at: now_unix(),
-            started_at: run.started_unix,
+            at,
+            started_at: (at - wall_s).max(0.0),
             outcome,
             exit_code,
             signal,
-            wall_s: run.started.elapsed().as_secs_f64(),
+            wall_s,
             cpu_s: reaped.cpu_s + run.cpu_reaped_s,
-            peak_rss_bytes: run
-                .peak_sampled
-                .max(reaped.maxrss_bytes)
-                .max(run.maxrss_reaped),
+            peak_rss_bytes: run.peak_sampled,
+            maxrss_bytes: Some(reaped.maxrss_bytes.max(run.maxrss_reaped)).filter(|&m| m > 0),
             overhead_s: run.overhead_s,
             stdout_bytes: None,
             stderr_bytes: None,
@@ -671,36 +700,37 @@ impl Worker {
             line,
             out: run.out,
             err: run.err,
-            reaped: Instant::now(),
+            ended: Instant::now(),
         });
     }
 
-    /// The bytes written so far to a task's stdout/stderr file (`None`: no
-    /// file).
-    fn written(&self, token: Option<Token>) -> Option<u64> {
-        let io = self.io.as_ref()?;
-        Some(io.status(token?).written).filter(|&n| n > 0)
-    }
-
-    fn output_done(&self, token: Option<Token>) -> bool {
-        match (&self.io, token) {
-            (Some(io), Some(token)) => io.status(token).done,
-            _ => true,
-        }
+    /// The byte count of a stream for a manifest line (K10): absent if the
+    /// file does not exist and never will; else the bytes written so far
+    /// (a lower bound if the stream is not done).
+    fn bytes(&self, token: Option<Token>) -> Option<u64> {
+        let status = self.io.status(token?);
+        (status.created || !status.done).then_some(status.written)
     }
 
     /// Writes the pending `finished` lines whose output is complete, or
-    /// that waited [`OUTPUT_WAIT`], or all of them with `force`.
+    /// that waited long enough, or all of them with `force`.
     fn flush_pending(&mut self, force: bool) {
         let now = Instant::now();
         let mut keep = Vec::new();
         for mut pending in std::mem::take(&mut self.pending) {
-            let complete = self.output_done(pending.out) && self.output_done(pending.err);
-            if !(force || complete || now >= pending.reaped + OUTPUT_WAIT) {
+            let statuses: Vec<_> = [pending.out, pending.err]
+                .into_iter()
+                .flatten()
+                .map(|t| self.io.status(t))
+                .collect();
+            let done = statuses.iter().all(|s| s.done);
+            let eof = statuses.iter().all(|s| s.eof);
+            let wait = if eof { WRITER_WAIT } else { OUTPUT_WAIT };
+            if !(force || done || now >= pending.ended + wait) {
                 keep.push(pending);
                 continue;
             }
-            let (out, err) = (self.written(pending.out), self.written(pending.err));
+            let (out, err) = (self.bytes(pending.out), self.bytes(pending.err));
             if let ManifestLine::Finished {
                 task_id,
                 stdout_bytes,
@@ -710,10 +740,10 @@ impl Worker {
             } = &mut pending.line
             {
                 (*stdout_bytes, *stderr_bytes) = (out, err);
-                if !complete {
+                if !done {
                     log(&format!(
-                        "task {}: its output was still open {OUTPUT_WAIT:?} after it ended",
-                        task_id
+                        "task {task_id}: its output was not complete {:?} after it ended",
+                        now - pending.ended
                     ));
                 }
                 // A failure the worker did not cause itself may be the
@@ -723,19 +753,16 @@ impl Worker {
                     Outcome::Ok | Outcome::MemLimit | Outcome::TimeLimit
                 ) {
                     self.recent.push(Recent {
-                        at: pending.reaped,
+                        at: pending.ended,
                         line: pending.line.clone(),
                     });
                 }
             }
             self.manifest.write(&pending.line);
-            if let Some(io) = &self.io {
-                pending
-                    .out
-                    .into_iter()
-                    .chain(pending.err)
-                    .for_each(|t| io.forget(t));
-            }
+            [pending.out, pending.err]
+                .into_iter()
+                .flatten()
+                .for_each(|t| self.io.forget(t));
         }
         self.pending = keep;
     }
@@ -751,9 +778,11 @@ impl Worker {
             return;
         }
         let (mut used_cores, mut used_mem) = (0u32, 0u64);
-        for (idx, _) in self.running() {
-            used_cores += self.task(idx).threads;
-            used_mem += self.task(idx).admission_mem_bytes;
+        for (idx, state) in self.states.iter().enumerate() {
+            if matches!(state, State::Running(_) | State::Preparing) {
+                used_cores += self.task(idx).threads;
+                used_mem += self.task(idx).admission_mem_bytes;
+            }
         }
         let mut free = Free {
             cores: self.capacity.cores.saturating_sub(used_cores),
@@ -761,24 +790,28 @@ impl Worker {
                 .capacity
                 .mem_bytes
                 .saturating_sub(used_mem)
-                .saturating_sub(self.orphan_mem),
+                .saturating_sub(self.snapshot.orphan_mem),
             time_s: time_budget(self.end_at_unix - now_unix(), self.batch.worker.grace_s),
         };
         let needs: Vec<Need> = waiting.iter().map(|&i| Need::of(self.task(i))).collect();
         let verdicts = admit(&mut free, self.capacity, &needs);
         for (&idx, verdict) in waiting.iter().zip(verdicts) {
             match verdict {
-                Verdict::Start => self.start_task(idx),
+                Verdict::Start => self.prepare(idx),
                 Verdict::Never(reason) => self.not_started(idx, reason),
                 Verdict::Wait => {}
             }
         }
-        if !self.any_running() && self.any_waiting() {
+        let active = self
+            .states
+            .iter()
+            .any(|s| matches!(s, State::Running(_) | State::Preparing));
+        if !active && self.states.iter().any(|s| matches!(s, State::Waiting)) {
             // Only worker-level (orphan) memory can keep a task that fits the
             // empty worker from starting; it is freed only at exit.
             log(&format!(
                 "untagged orphans use {} bytes: the remaining tasks do not fit",
-                self.orphan_mem
+                self.snapshot.orphan_mem
             ));
             for idx in self.order.clone() {
                 if matches!(self.states[idx], State::Waiting) {
@@ -804,33 +837,41 @@ impl Worker {
             .join(format!("{}.{extension}", self.task(idx).task_id))
     }
 
-    /// A task that failed before it ran: its error goes to its `.err` file
-    /// and the manifest.
-    fn fail_before_start(&mut self, idx: usize, message: &str, overhead_s: f64) {
+    /// A task that ended before it ran (`error`, or `interrupted` for a
+    /// problem of the worker, K3): the message goes to its `.err` file and
+    /// the manifest.
+    fn end_before_start(&mut self, idx: usize, outcome: Outcome, message: &str, overhead_s: f64) {
         log(&format!("task {}: {message}", self.task(idx).task_id));
         let path = self.task_file(idx, "err");
         let _ = fs::create_dir_all(path.parent().expect("tasks dir"));
-        let _ = fs::write(&path, format!("slurm-lustre-scheduler: {message}\n"));
+        let written = fs::write(&path, format!("slurm-lustre-scheduler: {message}\n"));
         self.states[idx] = State::Done;
         let at = now_unix();
         self.manifest.write(&ManifestLine::Finished {
             task_id: self.task(idx).task_id.clone(),
             at,
             started_at: at,
-            outcome: Outcome::Error,
+            outcome,
             exit_code: None,
             signal: None,
             wall_s: 0.0,
             cpu_s: 0.0,
             peak_rss_bytes: 0,
+            maxrss_bytes: None,
             overhead_s,
             stdout_bytes: None,
-            stderr_bytes: fs::metadata(&path).ok().map(|m| m.len()).filter(|&n| n > 0),
+            stderr_bytes: written
+                .ok()
+                .and_then(|()| fs::metadata(&path).ok())
+                .map(|m| m.len()),
         });
     }
 
-    fn start_task(&mut self, idx: usize) {
-        let begin = Instant::now();
+    /// Step 2 on a helper thread: the task's tmp dir, deleting the old
+    /// outputs and logs, creating their parents. Its duration is the
+    /// overhead.
+    fn prepare(&mut self, idx: usize) {
+        self.states[idx] = State::Preparing;
         let task = self.task(idx).clone();
         let tmp_root = self.dir.join(crate::TMP_DIR_NAME);
         let tmpdir = if self.batch.worker.per_task_tmpdir {
@@ -838,30 +879,74 @@ impl Worker {
         } else {
             tmp_root
         };
-        let prepared = fs::create_dir_all(&tmpdir)
-            .map_err(|e| format!("cannot create {}: {e}", tmpdir.display()))
-            .and_then(|()| task::prepare(&task, self.batch.worker.worker_creates_dirs));
-        let overhead_s = begin.elapsed().as_secs_f64();
-        if let Err(message) = prepared {
-            return self.fail_before_start(idx, &message, overhead_s);
+        let creates_dirs = self.batch.worker.worker_creates_dirs;
+        let (tx, wake) = (self.prepared_tx.clone(), self.wake.clone());
+        let spawned = std::thread::Builder::new()
+            .name("sls-prepare".into())
+            .spawn(move || {
+                let begin = Instant::now();
+                let result = fs::create_dir_all(&tmpdir)
+                    .map_err(|e| format!("cannot create {}: {e}", tmpdir.display()))
+                    .and_then(|()| task::prepare(&task, creates_dirs));
+                let _ = tx.send(Prepared {
+                    idx,
+                    tmpdir,
+                    result,
+                    overhead_s: begin.elapsed().as_secs_f64(),
+                });
+                wake.notify();
+            });
+        if let Err(e) = spawned {
+            self.end_before_start(
+                idx,
+                Outcome::Interrupted,
+                &format!("cannot start a preparation thread: {e}"),
+                0.0,
+            );
         }
+    }
+
+    /// Spawns the tasks whose preparation finished.
+    fn start_prepared(&mut self) {
+        while let Ok(prepared) = self.prepared_rx.try_recv() {
+            let idx = prepared.idx;
+            if !matches!(self.states[idx], State::Preparing) {
+                // The worker stopped meanwhile (`not_started` written).
+                continue;
+            }
+            match prepared.result {
+                Err(message) => {
+                    self.end_before_start(idx, Outcome::Error, &message, prepared.overhead_s)
+                }
+                Ok(()) => self.spawn(idx, prepared.tmpdir, prepared.overhead_s),
+            }
+        }
+    }
+
+    fn spawn(&mut self, idx: usize, tmpdir: PathBuf, overhead_s: f64) {
+        let task = self.task(idx).clone();
         let oom_before = self.oom_kill_count();
-        let spawned = match task::spawn(&task, &tmpdir, self.oom_score_adj) {
+        // The task's clock starts before the fork (K8).
+        let started = Instant::now();
+        let spawned = match task::spawn(&task, &tmpdir, self.oom_score_adj, self.nofile) {
             Ok(spawned) => spawned,
             Err(e) => {
+                let outcome = if task::spawn_error_is_permanent(&e) {
+                    Outcome::Error
+                } else {
+                    Outcome::Interrupted
+                };
                 let message = format!("cannot start {}: {e}", task.executable);
-                return self.fail_before_start(idx, &message, overhead_s);
+                return self.end_before_start(idx, outcome, &message, overhead_s);
             }
         };
-        let started = Instant::now();
-        let started_unix = now_unix();
         let mut tokens = [None, None];
         for (slot, (fd, extension)) in [(spawned.stdout, "out"), (spawned.stderr, "err")]
             .into_iter()
             .enumerate()
         {
             let path = self.task_file(idx, extension);
-            match self.io.as_mut().expect("I/O running").add(fd, path) {
+            match self.io.add(fd, path) {
                 Ok(token) => tokens[slot] = Some(token),
                 Err(e) => log(&format!(
                     "task {}: cannot watch its {extension}: {e}",
@@ -870,15 +955,15 @@ impl Worker {
             }
         }
         self.leaders.insert(spawned.pid, idx);
+        let at = now_unix();
         self.manifest.write(&ManifestLine::Started {
             task_id: task.task_id.clone(),
-            at: started_unix,
+            at,
             pid: spawned.pid as u32,
         });
         self.states[idx] = State::Running(Box::new(Run {
             pid: spawned.pid,
             started,
-            started_unix,
             out: tokens[0],
             err: tokens[1],
             overhead_s,
@@ -892,20 +977,28 @@ impl Worker {
             maxrss_reaped: 0,
             tmpdir: self.batch.worker.per_task_tmpdir.then_some(tmpdir),
             interrupted: false,
+            held_since_scan: None,
         }));
     }
 
-    /// `not_started {reason: stopping}` for every waiting task.
-    fn stop_admission(&mut self) {
+    /// `not_started {reason: stopping}` for every waiting task, and with
+    /// `preparing` also for the admitted ones not spawned yet.
+    fn stop_admission(&mut self, preparing: bool) {
         for idx in self.order.clone() {
-            if matches!(self.states[idx], State::Waiting) {
+            let stop = match self.states[idx] {
+                State::Waiting => true,
+                State::Preparing => preparing,
+                _ => false,
+            };
+            if stop {
                 self.not_started(idx, NotStartedReason::Stopping);
             }
         }
     }
 
     /// `interrupted` lines for the running tasks, with their measurements
-    /// so far.
+    /// so far. A task the worker is already killing for its own limit keeps
+    /// that outcome (K6).
     fn write_interrupted(&mut self) {
         let mut lines = Vec::new();
         for idx in 0..self.states.len() {
@@ -913,19 +1006,22 @@ impl Worker {
             let Some((out, err)) = self.run_mut(idx).map(|run| (run.out, run.err)) else {
                 continue;
             };
-            let (stdout_bytes, stderr_bytes) = (self.written(out), self.written(err));
+            let (stdout_bytes, stderr_bytes) = (self.bytes(out), self.bytes(err));
             let run = self.run_mut(idx).expect("running");
-            if run.interrupted {
+            if run.interrupted || run.term_sent.is_some() || run.mem_killed {
                 continue;
             }
             run.interrupted = true;
+            let wall_s = run.started.elapsed().as_secs_f64();
+            let at = now_unix();
             lines.push(ManifestLine::Interrupted {
                 task_id,
-                at: now_unix(),
-                started_at: run.started_unix,
-                wall_s: run.started.elapsed().as_secs_f64(),
+                at,
+                started_at: (at - wall_s).max(0.0),
+                wall_s,
                 cpu_s: run.cpu_live_s + run.cpu_reaped_s,
-                peak_rss_bytes: run.peak_sampled.max(run.maxrss_reaped),
+                peak_rss_bytes: run.peak_sampled,
+                maxrss_bytes: Some(run.maxrss_reaped).filter(|&m| m > 0),
                 overhead_s: run.overhead_s,
                 stdout_bytes,
                 stderr_bytes,
@@ -937,7 +1033,6 @@ impl Worker {
     }
 
     fn signal_running(&mut self, signal: libc::c_int) {
-        self.scan();
         let running: Vec<usize> = self.running().map(|(i, _)| i).collect();
         for idx in running {
             self.signal_task(idx, signal);
@@ -948,13 +1043,13 @@ impl Worker {
         if self.phase == Phase::Normal {
             log("USR1: no more tasks are started");
             self.phase = Phase::NoAdmission;
-            self.stop_admission();
+            self.stop_admission(false);
         }
     }
 
     fn on_term_lead(&mut self) {
         log("walltime − term lead reached: interrupting the running tasks");
-        self.stop_admission();
+        self.stop_admission(true);
         self.write_interrupted();
         self.manifest.sync();
         self.signal_running(libc::SIGTERM);
@@ -964,16 +1059,9 @@ impl Worker {
         };
     }
 
-    fn on_sigterm(&mut self) {
-        if matches!(self.phase, Phase::Sigterm { .. }) {
-            return;
-        }
-        log("SIGTERM: interrupting the running tasks");
-        self.flush_pending(true);
-        self.stop_admission();
-        self.write_interrupted();
-        // Failures just before the SIGTERM were probably caused by the same
-        // termination (Slurm signals every process of the job): R16.
+    /// Writes the `interrupted` versions of failures within the window
+    /// before a SIGTERM (R16).
+    fn reclassify_recent(&mut self) {
         let now = Instant::now();
         for recent in std::mem::take(&mut self.recent) {
             if now.duration_since(recent.at) <= INTERRUPT_WINDOW {
@@ -985,6 +1073,17 @@ impl Worker {
                 self.manifest.write(&line);
             }
         }
+    }
+
+    fn on_sigterm(&mut self) {
+        if matches!(self.phase, Phase::Sigterm { .. }) {
+            return;
+        }
+        log("SIGTERM: interrupting the running tasks");
+        self.flush_pending(true);
+        self.stop_admission(true);
+        self.write_interrupted();
+        self.reclassify_recent();
         self.manifest.write(&ManifestLine::WorkerDone {
             at: now_unix(),
             reason: WorkerDoneReason::Sigterm,
@@ -1029,52 +1128,78 @@ impl Worker {
             .retain(|r| now.duration_since(r.at) <= INTERRUPT_WINDOW);
     }
 
-    /// Kills everything left in the worker's subtree (untagged orphans,
-    /// leftovers) and reaps it, for at most `timeout`.
-    fn kill_all_descendants(&mut self, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
+    /// During `finish`: waits until `done` holds or the finish deadline,
+    /// still handling signals (K11): a SIGTERM writes `worker_done` (if not
+    /// yet written), fsyncs, and shortens the deadline.
+    fn finish_wait(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> bool {
         loop {
-            self.reap_all();
-            self.scan();
-            if self.procs.is_empty() {
-                return;
+            if done(self) {
+                return true;
             }
-            for (stat, owner) in &self.procs {
-                if *owner == Owner::Orphan {
-                    log(&format!("killing untagged orphan {}", stat.pid));
+            if Instant::now() >= self.finish_deadline {
+                return false;
+            }
+            let deadline = self
+                .finish_deadline
+                .min(Instant::now() + Duration::from_millis(50));
+            self.poll_until(deadline);
+            for signal in sys::read_signals(&self.signals) {
+                if matches!(signal, libc::SIGTERM | libc::SIGINT) {
+                    log("SIGTERM while finishing");
+                    if !self.worker_done_written {
+                        self.manifest.write(&ManifestLine::WorkerDone {
+                            at: now_unix(),
+                            reason: WorkerDoneReason::Sigterm,
+                        });
+                        self.worker_done_written = true;
+                    }
+                    self.manifest.sync();
+                    self.finish_deadline =
+                        self.finish_deadline.min(Instant::now() + SIGTERM_CLEANUP);
                 }
-                sys::kill_verified(stat.pid, stat.starttime, libc::SIGKILL);
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                log(&format!("{} processes did not die", self.procs.len()));
-                return;
-            }
-            sys::poll_readable(
-                &[self.signals.as_raw_fd()],
-                Some(left.as_millis().min(50) as i32 + 1),
-            );
-            let _ = sys::read_signals(&self.signals);
         }
     }
 
     fn finish(&mut self) -> ExitStatus {
         let sigterm = matches!(self.phase, Phase::Sigterm { .. });
-        self.kill_all_descendants(Duration::from_secs(2));
-        // Flush the task output; after a SIGTERM only briefly (Slurm's
-        // KillWait is 30 s).
-        let io_timeout = if sigterm {
-            Duration::from_secs(3)
-        } else {
-            Duration::from_secs(60)
-        };
-        match self.io.take().map(|io| io.finish(io_timeout)) {
-            Some(Some(stats)) => log(&format!(
+        // Untagged orphans and leftovers: kill and reap, at most 2 s.
+        self.finish_deadline = Instant::now() + Duration::from_secs(2);
+        let all_gone = self.finish_wait(|w| {
+            w.reap_all();
+            w.snapshot = w.tracker.scan(w.me, &w.leaders, &w.tags, &w.limits);
+            for (stat, owner) in &w.snapshot.procs {
+                if *owner == Owner::Orphan {
+                    log(&format!("killing untagged orphan {}", stat.pid));
+                }
+                sys::kill_verified(stat.pid, stat.starttime, libc::SIGKILL);
+            }
+            w.snapshot.procs.is_empty()
+        });
+        if !all_gone {
+            log(&format!(
+                "{} processes did not die",
+                self.snapshot.procs.len()
+            ));
+        }
+        // The task output; after a SIGTERM only briefly (KillWait is 30 s).
+        self.finish_deadline = Instant::now()
+            + if sigterm {
+                SIGTERM_CLEANUP
+            } else {
+                WRITER_WAIT
+            };
+        self.io.close();
+        if self.finish_wait(|w| w.io.try_finished().is_some()) {
+            let stats = self.io.try_finished().expect("finished");
+            log(&format!(
                 "task output: at most {} bytes buffered, {} write errors",
                 stats.max_total_pending, stats.write_errors
-            )),
-            _ => log("task output was not completely written"),
+            ));
+        } else {
+            log("task output was not completely written");
         }
+        self.flush_pending(true);
         if !self.worker_done_written {
             let reason = match self.phase {
                 Phase::TermLead { .. } => WorkerDoneReason::TermLead,
@@ -1087,7 +1212,25 @@ impl Worker {
             self.worker_done_written = true;
         }
         self.manifest.sync();
-        empty_dir(&self.dir.join(crate::TMP_DIR_NAME));
+        // Emptying tmp/ (Lustre unlinks) on a helper thread, bounded.
+        let (tx, rx) = mpsc::channel();
+        let (tmp, wake) = (self.dir.join(crate::TMP_DIR_NAME), self.wake.clone());
+        let _ = std::thread::Builder::new()
+            .name("sls-rm".into())
+            .spawn(move || {
+                empty_dir(&tmp);
+                let _ = tx.send(());
+                wake.notify();
+            });
+        self.finish_deadline = Instant::now()
+            + if sigterm {
+                SIGTERM_CLEANUP
+            } else {
+                WRITER_WAIT
+            };
+        if !self.finish_wait(|_| rx.try_recv().is_ok()) {
+            log("tmp/ was not emptied in time");
+        }
         log("done");
         0
     }

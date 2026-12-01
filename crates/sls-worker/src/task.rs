@@ -102,7 +102,12 @@ pub struct Spawned {
 /// Step 3: spawns the task in its own process group, with stdin
 /// `/dev/null`, stdout/stderr on blocking pipes, `oom_score_adj` raised to
 /// `oom_score_adj` and the task's environment.
-pub fn spawn(task: &Task, tmpdir: &Path, oom_score_adj: i32) -> io::Result<Spawned> {
+pub fn spawn(
+    task: &Task,
+    tmpdir: &Path,
+    oom_score_adj: i32,
+    nofile: Option<libc::rlimit>,
+) -> io::Result<Spawned> {
     let mut command = Command::new(&task.executable);
     command.arg0(&task.argv0);
     match (&task.args, &task.script_file) {
@@ -135,6 +140,11 @@ pub fn spawn(task: &Task, tmpdir: &Path, oom_score_adj: i32) -> io::Result<Spawn
             // `std::process` does not reset the mask, so the task would
             // inherit them blocked (and ignore SIGTERM).
             libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            // The worker raised its own open-files limit; the task gets the
+            // original one back.
+            if let Some(limit) = &nofile {
+                libc::setrlimit(libc::RLIMIT_NOFILE, limit);
+            }
             let fd = libc::open(
                 c"/proc/self/oom_score_adj".as_ptr(),
                 libc::O_WRONLY | libc::O_CLOEXEC,
@@ -156,6 +166,17 @@ pub fn spawn(task: &Task, tmpdir: &Path, oom_score_adj: i32) -> io::Result<Spawn
         stdout,
         stderr,
     })
+}
+
+/// Whether a spawn error is the task's own fault (missing or not
+/// executable program: ENOENT, EACCES, ENOEXEC, ENOTDIR), so the task is an
+/// `error`. Anything else (EAGAIN, EMFILE, ENOMEM, …) is a problem of the
+/// worker or node and the task is `interrupted`, to be run again.
+pub fn spawn_error_is_permanent(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::ENOENT | libc::EACCES | libc::ENOEXEC | libc::ENOTDIR)
+    )
 }
 
 /// The worker's own `oom_score_adj` + 500, at most 1000 (plan §3.3 step 3).

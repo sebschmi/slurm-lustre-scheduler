@@ -47,6 +47,16 @@ fn hog(mb: u64, seconds: f64) -> String {
     )
 }
 
+/// Like [`hog`], but the process first writes its pid to `pidfile` (so the
+/// file is complete before the memory can trigger a kill).
+fn hog_with_pidfile(mb: u64, seconds: f64, pidfile: &str) -> String {
+    format!(
+        "{} -c 'import os, time; open(\"{pidfile}\", \"w\").write(str(os.getpid())); \
+         x = b\"x\" * ({mb} * 1000 * 1000); time.sleep({seconds})'",
+        python()
+    )
+}
+
 /// A batch under construction plus its directories: `<tmp>/wf` is the
 /// workflow's working directory, `<tmp>/wf/w` the worker directory.
 struct Setup {
@@ -361,6 +371,14 @@ impl Done {
         }
     }
 
+    fn maxrss(&self, task_id: &str) -> Option<u64> {
+        match self.last(task_id) {
+            ManifestLine::Finished { maxrss_bytes, .. }
+            | ManifestLine::Interrupted { maxrss_bytes, .. } => *maxrss_bytes,
+            other => panic!("{task_id}: not finished: {other:?}"),
+        }
+    }
+
     fn not_started(&self, task_id: &str) -> NotStartedReason {
         match self.last(task_id) {
             ManifestLine::NotStarted { reason, .. } => *reason,
@@ -505,7 +523,7 @@ fn manifest_created_before_first_task() {
 fn manifest_records_measurements() {
     let mut s = Setup::new();
     let busy = format!(
-        "{} -c 'import time\nx = b\"x\" * (40 * 1000 * 1000)\nt = time.process_time()\nwhile time.process_time() - t < 0.3: pass'",
+        "{} -c 'import time\nx = b\"x\" * (40 * 1000 * 1000)\ntime.sleep(1.5)\nt = time.process_time()\nwhile time.process_time() - t < 0.3: pass'",
         python()
     );
     s.task(1, &busy);
@@ -513,22 +531,50 @@ fn manifest_records_measurements() {
     done.assert_success();
     let (exit, signal, wall, cpu, peak, overhead) = done.finished("1-1");
     assert_eq!((exit, signal), (Some(0), None));
-    assert!(wall >= 0.3, "wall {wall}");
+    assert!(wall >= 1.8, "wall {wall}");
     assert!(cpu >= 0.25, "cpu {cpu}");
-    assert!(peak >= 40_000_000, "peak {peak}");
+    // The memory is held for 1.5 s, so a scan sees it even when the worker
+    // is starved of CPU (under heavy load the 0.1 s ticks were seen 0.8 s
+    // apart).
+    assert!(peak >= 40_000_000, "peak {peak}, wall {wall}\n{}", s.log());
+    assert!(done.maxrss("1-1").unwrap() >= 40_000_000);
     assert!(overhead >= 0.0);
 }
 
 #[test]
-fn peak_is_max_of_sampled_and_rusage() {
-    // No watchdog sample during the task: the peak comes from ru_maxrss.
+fn maxrss_is_recorded_without_samples() {
+    // No watchdog sample during the task: peak_rss_bytes (the enforced,
+    // sampled measure) is 0, maxrss_bytes comes from ru_maxrss (K5).
     let mut s = Setup::new();
     s.worker().insert("watchdog_interval_s".into(), json!(30.0));
     s.task(1, &hog(40, 0.0));
     let done = s.run();
     done.assert_success();
     let (_, _, _, _, peak, _) = done.finished("1-1");
-    assert!(peak >= 40_000_000, "peak {peak}");
+    assert_eq!(peak, 0);
+    let maxrss = done.maxrss("1-1").unwrap();
+    assert!(maxrss >= 40_000_000, "maxrss {maxrss}");
+}
+
+#[test]
+fn cow_after_fork_is_counted_once() {
+    // K1: a parent touches 60 MB and forks 3 children that share the pages.
+    // RssAnon summed over the 4 processes is about 240 MB; the proportional
+    // set size is about 60 MB. A 150 MiB limit must not kill it.
+    let mut s = Setup::new();
+    let script = format!(
+        "{} -c 'import os, time\nx = b\"x\" * (60 * 1000 * 1000)\npids = []\n\
+         for _ in range(3):\n    pid = os.fork()\n    if pid == 0:\n        time.sleep(1.5)\n        os._exit(0)\n    pids.append(pid)\n\
+         for pid in pids: os.waitpid(pid, 0)'",
+        python()
+    );
+    s.task(1, &script)
+        .insert("mem_limit_bytes".into(), json!(150 * MIB));
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(done.outcome("1-1"), Outcome::Ok, "{}", s.log());
+    let (_, _, _, _, peak, _) = done.finished("1-1");
+    assert!((50_000_000..150 * MIB).contains(&peak), "peak {peak}");
 }
 
 #[test]
@@ -720,7 +766,9 @@ fn overhead_measured_separately() {
     let done = s.run();
     done.assert_success();
     let (_, _, wall, _, _, overhead) = done.finished("1-1");
-    assert!(overhead > 0.001, "overhead {overhead}");
+    // The prepare time is measured apart from the wall time (K8: only its
+    // existence is asserted, not a size that depends on the file system).
+    assert!(overhead > 0.0, "overhead {overhead}");
     assert!((0.2..5.2).contains(&wall), "wall {wall}");
     assert!(!s.path("big").exists());
 }
@@ -945,6 +993,81 @@ fn time_limit_term_then_kill() {
 }
 
 #[test]
+fn kill_delay_gives_shell_children_grace() {
+    // K2: bash dies at once on the time limit's SIGTERM; the program under
+    // it handles SIGTERM, cleans up for 1 s and exits. The worker keeps the
+    // main process as a zombie, so the group is not SIGKILLed before the
+    // kill delay (5 s) is over.
+    let mut s = Setup::new();
+    s.worker().insert("kill_delay_s".into(), json!(5.0));
+    let child = "trap 'sleep 1; echo cleaned > cleanup; exit 0' TERM; while :; do sleep 0.1; done";
+    let task = s.task(
+        1,
+        &format!("set -euo pipefail; sh -c \"{child}\"; echo after"),
+    );
+    task.insert("time_limit_s".into(), json!(0.5));
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(done.outcome("1-1"), Outcome::TimeLimit);
+    assert_eq!(fs::read_to_string(s.path("cleanup")).unwrap(), "cleaned\n");
+    let (_, signal, wall, ..) = done.finished("1-1");
+    assert_eq!(signal, Some(libc::SIGTERM), "bash died of the SIGTERM");
+    assert!((1.4..5.0).contains(&wall), "wall {wall}");
+}
+
+#[test]
+fn time_limited_task_keeps_its_outcome_on_sigterm() {
+    // K6: a task already being killed for its time limit when the worker
+    // gets SIGTERM keeps `time_limit` instead of `interrupted`.
+    let mut s = Setup::new();
+    s.worker().insert("kill_delay_s".into(), json!(30.0));
+    s.worker().insert("sigterm_wait_s".into(), json!(0.5));
+    s.task(1, "trap '' TERM; sleep 30")
+        .insert("time_limit_s".into(), json!(0.3));
+    let running = s.spawn();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !s.log().contains("time limit reached") {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    running.signal(libc::SIGTERM);
+    let done = running.wait(Duration::from_secs(30));
+    done.assert_success();
+    assert_eq!(done.outcome("1-1"), Outcome::TimeLimit);
+    assert_eq!(done.finished("1-1").1, Some(libc::SIGKILL));
+}
+
+#[test]
+fn nofile_limit_is_restored_for_tasks() {
+    // K3: the worker raises its own soft limit; the task gets the original.
+    let mut s = Setup::new();
+    s.task(1, "ulimit -Sn");
+    let done = s.run();
+    done.assert_success();
+    // SAFETY: valid out-pointer.
+    let soft = unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        limit.rlim_cur
+    };
+    assert_eq!(s.read_task_file("1-1", "out").trim(), soft.to_string());
+}
+
+#[test]
+fn missing_executable_is_an_error() {
+    let mut s = Setup::new();
+    s.task(1, "true")
+        .insert("executable".into(), json!("/nonexistent/sh"));
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(done.outcome("1-1"), Outcome::Error);
+    assert_eq!(done.finished("1-1").0, None);
+    let err = s.read_task_file("1-1", "err");
+    assert!(err.contains("cannot start /nonexistent/sh"), "{err}");
+    assert_eq!(done.times_and_bytes("1-1").3, Some(err.len() as u64));
+}
+
+#[test]
 fn leftover_pids_killed() {
     let mut s = Setup::new();
     s.worker().insert("admission_cores".into(), json!(1));
@@ -975,7 +1098,7 @@ fn leftover_pids_killed() {
 fn memory_watchdog_kills_only_the_hog() {
     let mut s = Setup::new();
     s.task(1, &hog(80, 30.0))
-        .insert("mem_limit_bytes".into(), json!(50 * 1000 * 1000));
+        .insert("mem_limit_bytes".into(), json!(48 * MIB));
     s.task(2, "sleep 1");
     let done = s.run();
     done.assert_success();
@@ -997,7 +1120,7 @@ fn forking_hog_is_caught() {
         hog(25, 30.0)
     );
     s.task(1, &script)
-        .insert("mem_limit_bytes".into(), json!(50 * 1000 * 1000));
+        .insert("mem_limit_bytes".into(), json!(48 * MIB));
     let done = s.run();
     done.assert_success();
     assert_eq!(done.outcome("1-1"), Outcome::MemLimit);
@@ -1013,11 +1136,12 @@ fn setsid_and_double_fork_are_tracked() {
     // SLS_TASK_ID) together exceed the limit; the shell itself is tiny.
     let mut s = Setup::new();
     let script = format!(
-        "setsid {hog} & echo $! > p1; ( {hog} & echo $! > p2 ) & wait $!; sleep 30",
-        hog = hog(30, 30.0)
+        "setsid {} & ( {} & ) & wait $!; sleep 30",
+        hog_with_pidfile(30, 30.0, "p1"),
+        hog_with_pidfile(30, 30.0, "p2"),
     );
     s.task(1, &script)
-        .insert("mem_limit_bytes".into(), json!(50 * 1000 * 1000));
+        .insert("mem_limit_bytes".into(), json!(48 * MIB));
     let done = s.run();
     done.assert_success();
     assert_eq!(done.outcome("1-1"), Outcome::MemLimit);
@@ -1032,17 +1156,24 @@ fn untagged_orphan_counts_as_worker_memory() {
     // 50 MB), but it takes 60 of the 100 MiB admission memory: task 2
     // (60 MiB) can then never start, task 3 (30 MiB) can. The orphan is
     // killed at exit.
+    //
+    // A process first seen while it is still a descendant of the task
+    // belongs to the task for good (by parent), so the first scan after the
+    // task's start must come after the reparenting: the scans run at start
+    // (before the task) and every 2 s, and task 1 ends after 2.5 s, so the
+    // scan at 2 s (or a late one, before the next admission) sees it.
     let mut s = Setup::new();
+    s.worker().insert("watchdog_interval_s".into(), json!(2.0));
     s.worker().insert("admission_cores".into(), json!(1));
     s.worker()
         .insert("admission_mem_bytes".into(), json!(100 * MIB));
     let script = format!(
-        "( setsid env -i {} & echo $! > orphan ); sleep 1",
+        "( setsid env -i {} & echo $! > orphan ); sleep 2.5",
         hog(60, 30.0)
     );
     let t = s.task(1, &script);
     t.insert("admission_mem_bytes".into(), json!(30 * MIB));
-    t.insert("mem_limit_bytes".into(), json!(50 * 1000 * 1000));
+    t.insert("mem_limit_bytes".into(), json!(48 * MIB));
     s.task(2, "true")
         .insert("admission_mem_bytes".into(), json!(60 * MIB));
     s.task(3, "true")
@@ -1175,16 +1306,17 @@ fn sigterm_records_interrupted_and_exits() {
     let mut s = Setup::new();
     s.worker().insert("sigterm_wait_s".into(), json!(1.0));
     s.task(1, "sleep 30");
-    s.task(2, "trap '' TERM; sleep 30");
+    s.task(2, "trap '' TERM; touch ready; sleep 30");
     s.task(3, "trap '' TERM; sleep 30")
         .insert("threads".into(), json!(4));
     let running = s.spawn();
-    let manifest = running.wait_for("both started", |m| {
+    let manifest = running.wait_for("both started, the trap set", |m| {
         m.lines
             .iter()
             .filter(|l| matches!(l, ManifestLine::Started { .. }))
             .count()
             == 2
+            && s.path("ready").exists()
     });
     let sent = Instant::now();
     let mut pids = Vec::new();
@@ -1203,7 +1335,12 @@ fn sigterm_records_interrupted_and_exits() {
     );
     done.assert_success();
     assert_eq!(done.outcome("1-1"), Outcome::Interrupted);
-    assert!(matches!(done.last("2-1"), ManifestLine::Interrupted { .. }));
+    assert!(
+        matches!(done.last("2-1"), ManifestLine::Interrupted { .. }),
+        "{:#?}\n{}",
+        done.manifest.lines,
+        s.log()
+    );
     assert_eq!(done.not_started("3-1"), NotStartedReason::Stopping);
     assert_eq!(done.worker_done(), WorkerDoneReason::Sigterm);
     for pid in pids {
@@ -1215,10 +1352,10 @@ fn sigterm_records_interrupted_and_exits() {
 fn exit_143_before_worker_sigterm_is_interrupted() {
     // A task that fails just before the worker's SIGTERM (Slurm signalled
     // it first) is interrupted; one that failed earlier than 2 s stays an
-    // error.
+    // error. (4 s apart, so a loaded machine cannot bring them within 2 s.)
     let mut s = Setup::new();
     s.task(1, "exit 1");
-    s.task(2, "sleep 2.6; exit 143");
+    s.task(2, "sleep 4; exit 143");
     s.task(3, "sleep 30");
     let running = s.spawn();
     running.wait_for("2-1 finished", |m| {
