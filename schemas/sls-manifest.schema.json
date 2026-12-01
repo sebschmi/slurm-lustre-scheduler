@@ -163,7 +163,7 @@
           "type": "number"
         },
         "peak_rss_bytes": {
-          "description": "The peak of the memory the worker enforces the limit on\n(`RssAnon + RssShmem + VmSwap` of a single process, else the\nproportional `Pss_Anon + Pss_Shmem + SwapPss` summed over the\ntask's processes), sampled every watchdog tick; 0 if the task\nended before the first sample.",
+          "description": "The sampled peak of an estimate of the memory the worker enforces\nthe limit on: the proportional `Pss_Anon + Pss_Shmem + SwapPss`\nsum when read, else the status sum `RssAnon + RssShmem + VmSwap`\nscaled by the last PSS/status ratio (never above the status\nsum). 0 if the task ended before the first sample.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,

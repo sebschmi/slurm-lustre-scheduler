@@ -143,7 +143,9 @@ pub fn own_cgroup_procs_path() -> Option<String> {
 /// 2. a walk of `/proc/<pid>/task/*/children` from the worker;
 /// 3. all of `/proc`.
 ///
-/// The caller still selects the subtree by parent pid.
+/// The caller still selects the subtree by parent pid. Zombies are not in
+/// `cgroup.procs` (Q6), so they may or may not be returned; callers must
+/// not rely on seeing them (reaping uses [`children`] and `waitid`).
 pub fn enumerate(me: i32, cgroup_procs: Option<&str>) -> Vec<Stat> {
     if let Some(path) = cgroup_procs {
         if let Ok(text) = fs::read_to_string(path) {

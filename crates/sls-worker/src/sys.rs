@@ -326,6 +326,17 @@ pub fn reap(pid: i32) -> Option<Reaped> {
     }
 }
 
+/// The CPU time (user + system) of the worker process itself so far.
+pub fn own_cpu_seconds() -> f64 {
+    // SAFETY: valid out-pointer.
+    unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+        seconds(usage.ru_utime) + seconds(usage.ru_stime)
+    }
+}
+
 /// The host name.
 pub fn hostname() -> String {
     let mut buffer = [0u8; 256];

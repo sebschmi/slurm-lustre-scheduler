@@ -556,25 +556,54 @@ fn maxrss_is_recorded_without_samples() {
     assert!(maxrss >= 40_000_000, "maxrss {maxrss}");
 }
 
-#[test]
-fn cow_after_fork_is_counted_once() {
-    // K1: a parent touches 60 MB and forks 3 children that share the pages.
-    // RssAnon summed over the 4 processes is about 240 MB; the proportional
-    // set size is about 60 MB. A 150 MiB limit must not kill it.
-    let mut s = Setup::new();
-    let script = format!(
+/// A task: a parent touches 60 MB and forks 3 children that share the
+/// pages. RssAnon summed over the 4 processes is about 240 MB; the
+/// proportional set size about 60 MB.
+fn cow_fork_script() -> String {
+    format!(
         "{} -c 'import os, time\nx = b\"x\" * (60 * 1000 * 1000)\npids = []\n\
          for _ in range(3):\n    pid = os.fork()\n    if pid == 0:\n        time.sleep(1.5)\n        os._exit(0)\n    pids.append(pid)\n\
          for pid in pids: os.waitpid(pid, 0)'",
         python()
-    );
-    s.task(1, &script)
+    )
+}
+
+/// The number of `smaps_rollup` reads the worker logged at its end.
+fn pss_reads(log: &str) -> u64 {
+    log.lines()
+        .find_map(|l| l.split("done: ").nth(1)?.split(' ').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("no read count in {log}"))
+}
+
+#[test]
+fn cow_after_fork_is_counted_once() {
+    // K1: the status sum (about 240 MB) exceeds the 150 MiB limit, so the
+    // worker reads PSS (about 60 MB) before deciding, and does not kill.
+    let mut s = Setup::new();
+    s.task(1, &cow_fork_script())
         .insert("mem_limit_bytes".into(), json!(150 * MIB));
     let done = s.run();
     done.assert_success();
     assert_eq!(done.outcome("1-1"), Outcome::Ok, "{}", s.log());
     let (_, _, _, _, peak, _) = done.finished("1-1");
     assert!((50_000_000..150 * MIB).contains(&peak), "peak {peak}");
+    assert!(pss_reads(&s.log()) > 0);
+}
+
+#[test]
+fn multi_process_task_below_its_limit_reads_no_pss() {
+    // Q3: the status sum (an upper bound of PSS) stays below the limit, so
+    // no smaps_rollup is read (about 9 ms per GiB under the mmap lock).
+    let mut s = Setup::new();
+    s.task(1, &cow_fork_script())
+        .insert("mem_limit_bytes".into(), json!(1024 * MIB));
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(done.outcome("1-1"), Outcome::Ok);
+    assert_eq!(pss_reads(&s.log()), 0, "{}", s.log());
+    // The peak is then the status sum (no PSS sample yet).
+    let (_, _, _, _, peak, _) = done.finished("1-1");
+    assert!(peak > 150 * MIB, "peak {peak}");
 }
 
 #[test]
@@ -963,6 +992,73 @@ fn high_output_task_with_slow_writes() {
 
 // ---------------------------------------------------------------------------
 // Limits
+
+#[test]
+fn slow_writer_does_not_spin_the_worker() {
+    // Q1: after the task ends, its last 3 MiB take the writer about 4 s
+    // (80 ms per 64 KiB). The `finished` line waits for them without the
+    // main loop spinning: the worker's own CPU time stays small.
+    let mut s = Setup::new();
+    s.worker().insert("io_buffer_bytes".into(), json!(4 * MIB));
+    s.worker().insert("watchdog_interval_s".into(), json!(0.5));
+    s.env("SLS_WORKER_TEST_WRITE_DELAY_MS", "80");
+    s.task(1, "head -c 3145728 /dev/zero");
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(done.times_and_bytes("1-1").2, Some(3 * MIB));
+    let log = s.log();
+    let cpu: f64 = log
+        .lines()
+        .find_map(|l| {
+            l.split("worker CPU ")
+                .nth(1)?
+                .split(' ')
+                .next()?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("no CPU time in {log}"));
+    assert!(done.elapsed > Duration::from_secs(3), "{:?}", done.elapsed);
+    assert!(cpu < 1.0, "the worker used {cpu} s of CPU\n{log}");
+}
+
+#[test]
+fn sigterm_with_slow_writer_stays_in_budget() {
+    // Q2: a task being killed for its time limit, 3 MiB of output for a
+    // writer that needs about 10 s, and a SIGTERM: the worker SIGKILLs the
+    // task after sigterm_wait_s (1 s) and ends within its fixed cleanup
+    // budget (6 s) instead of waiting for the writer.
+    let mut s = Setup::new();
+    s.worker().insert("io_buffer_bytes".into(), json!(4 * MIB));
+    s.worker().insert("kill_delay_s".into(), json!(30.0));
+    s.worker().insert("sigterm_wait_s".into(), json!(1.0));
+    s.env("SLS_WORKER_TEST_WRITE_DELAY_MS", "200");
+    s.task(1, "trap '' TERM; head -c 3145728 /dev/zero; sleep 30")
+        .insert("time_limit_s".into(), json!(0.3));
+    let running = s.spawn();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !s.log().contains("time limit reached") {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let sent = Instant::now();
+    running.signal(libc::SIGTERM);
+    let done = running.wait(Duration::from_secs(60));
+    let took = sent.elapsed();
+    done.assert_success();
+    assert!(took < Duration::from_secs(10), "{took:?}\n{}", s.log());
+    // The task keeps its own outcome; its line comes after worker_done
+    // (K6), with the output counted so far (a lower bound).
+    assert_eq!(done.outcome("1-1"), Outcome::TimeLimit);
+    assert!(done.manifest.lines.iter().any(|l| matches!(
+        l,
+        ManifestLine::WorkerDone {
+            reason: WorkerDoneReason::Sigterm,
+            ..
+        }
+    )));
+    assert!(done.times_and_bytes("1-1").2.is_some());
+}
 
 #[test]
 fn time_limit_kills_only_that_task() {

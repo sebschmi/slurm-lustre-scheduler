@@ -51,9 +51,13 @@ const OUTPUT_WAIT: Duration = Duration::from_secs(2);
 /// How long a `finished` line waits for the writer once both pipes are at
 /// EOF (the bytes are in the worker; only the file system is slow).
 const WRITER_WAIT: Duration = Duration::from_secs(60);
-/// After a SIGTERM, how long the worker still waits for output and for
-/// emptying `tmp/` once its tasks are gone.
-const SIGTERM_CLEANUP: Duration = Duration::from_secs(3);
+/// After a SIGTERM: the whole worker ends at most this long after the
+/// SIGKILL of its tasks (`sigterm_wait_s`): 20 s + 6 s stays below Slurm's
+/// KillWait of 30 s (Q2). A SIGTERM after the tasks ended gives the same
+/// budget from its arrival.
+const SIGTERM_CLEANUP: Duration = Duration::from_secs(6);
+/// Within the cleanup budget, at most this long for killing leftovers.
+const KILL_LEFTOVERS: Duration = Duration::from_secs(2);
 
 /// A running task.
 struct Run {
@@ -166,6 +170,9 @@ struct Worker {
     next_tick: Instant,
     /// During `finish`: when to give up waiting (shortened by a SIGTERM).
     finish_deadline: Instant,
+    /// No wait of any kind goes beyond this: the walltime's end, or after a
+    /// SIGTERM its kill deadline + [`SIGTERM_CLEANUP`] (Q2).
+    hard_deadline: Instant,
 }
 
 /// What [`run`] returns: the process exit status.
@@ -323,6 +330,7 @@ impl Worker {
             watchdog: dur(spec.watchdog_interval_s),
             next_tick: started,
             finish_deadline: started,
+            hard_deadline: started + dur(end_at_unix - started_unix),
             batch,
         })
     }
@@ -352,6 +360,24 @@ impl Worker {
 
     fn busy(&self) -> bool {
         self.states.iter().any(|s| !matches!(s, State::Done)) || !self.pending.is_empty()
+    }
+
+    /// After the SIGKILL of a SIGTERM, nothing waits for output any more.
+    fn sigterm_killed(&self) -> bool {
+        matches!(self.phase, Phase::Sigterm { killed: true, .. })
+    }
+
+    /// When a pending `finished` line is written at the latest (Q1: the
+    /// same in `wait_for_event` and `flush_pending`): 2 s after the task's
+    /// end while a pipe is open, 60 s once both are at EOF and only the
+    /// writer is behind; never after the hard deadline.
+    fn pending_deadline(&self, pending: &Pending) -> Instant {
+        let eof = [pending.out, pending.err]
+            .into_iter()
+            .flatten()
+            .all(|t| self.io.status(t).eof);
+        let wait = if eof { WRITER_WAIT } else { OUTPUT_WAIT };
+        (pending.ended + wait).min(self.hard_deadline)
     }
 
     fn main(&mut self) -> ExitStatus {
@@ -388,6 +414,12 @@ impl Worker {
             if !self.busy() {
                 break;
             }
+            if Instant::now() >= self.hard_deadline {
+                // Walltime over, or the SIGTERM budget used up (e.g. a task
+                // in D state that SIGKILL cannot end).
+                log("deadline reached with work left: finishing");
+                break;
+            }
         }
         self.finish()
     }
@@ -405,8 +437,9 @@ impl Worker {
             }
         }
         for pending in &self.pending {
-            deadline = deadline.min(pending.ended + OUTPUT_WAIT);
+            deadline = deadline.min(self.pending_deadline(pending));
         }
+        deadline = deadline.min(self.hard_deadline);
         match self.phase {
             Phase::Normal | Phase::NoAdmission => deadline = deadline.min(self.term_lead_at),
             Phase::TermLead {
@@ -457,9 +490,12 @@ impl Worker {
     /// One watchdog tick: the scan, memory and CPU per task, the memory
     /// limits, leftovers of ended tasks.
     fn tick(&mut self) {
+        // After a SIGTERM no slow reads (they could block up to 1 s each):
+        // the remaining kill decisions use the status memory.
+        let slow = !matches!(self.phase, Phase::Sigterm { .. });
         self.snapshot = self
             .tracker
-            .scan(self.me, &self.leaders, &self.tags, &self.limits);
+            .scan(self.me, &self.leaders, &self.tags, &self.limits, slow);
         for (stat, owner) in &self.snapshot.procs {
             if let Owner::Task(idx) = owner {
                 if !matches!(self.states[*idx], State::Running(_)) {
@@ -482,15 +518,15 @@ impl Worker {
                 .unwrap_or_default();
             run.cpu_live_s =
                 self.snapshot.task_cpu_ticks.get(&idx).copied().unwrap_or(0) as f64 / ticks;
-            if !mem.reliable {
+            run.peak_sampled = run.peak_sampled.max(mem.estimate_bytes);
+            let Some(measure) = mem.kill_measure(task.mem_limit_bytes) else {
                 continue;
-            }
-            run.peak_sampled = run.peak_sampled.max(mem.bytes);
-            if mem.bytes > task.mem_limit_bytes && !run.mem_killed && !run.interrupted {
+            };
+            if measure > task.mem_limit_bytes && !run.mem_killed && !run.interrupted {
                 run.mem_killed = true;
                 log(&format!(
-                    "task {}: memory {} bytes above its limit {}: SIGKILL",
-                    task.task_id, mem.bytes, task.mem_limit_bytes
+                    "task {}: memory {measure} bytes above its limit {}: SIGKILL",
+                    task.task_id, task.mem_limit_bytes
                 ));
                 to_kill.push(idx);
             }
@@ -555,9 +591,32 @@ impl Worker {
                 }
             }
             None => {
-                // No `children` file: take exited children one by one; a
-                // held main process stops the loop (it would come first
-                // again).
+                // No `children` file. Per pid first (Q7): the main processes,
+                // and the worker's other children from the last scan, so a
+                // held zombie cannot hide them.
+                let leaders: Vec<(i32, usize)> =
+                    self.leaders.iter().map(|(&p, &i)| (p, i)).collect();
+                for (pid, idx) in leaders {
+                    let held = matches!(
+                        &self.states[idx],
+                        State::Running(run) if run.held_since_scan.is_some()
+                    );
+                    if !held && sys::has_exited(pid) {
+                        self.on_leader_exit(idx, pid);
+                    }
+                }
+                let others: Vec<i32> = self
+                    .snapshot
+                    .procs
+                    .iter()
+                    .filter(|(s, _)| s.ppid == self.me && !self.leaders.contains_key(&s.pid))
+                    .map(|(s, _)| s.pid)
+                    .collect();
+                for pid in others {
+                    self.reap_other(pid);
+                }
+                // Then exited children the scan never saw; a held main
+                // process stops this loop (it would come first again).
                 while let Some(pid) = sys::peek_exited_child() {
                     if let Some(&idx) = self.leaders.get(&pid) {
                         if matches!(
@@ -724,9 +783,8 @@ impl Worker {
                 .map(|t| self.io.status(t))
                 .collect();
             let done = statuses.iter().all(|s| s.done);
-            let eof = statuses.iter().all(|s| s.eof);
-            let wait = if eof { WRITER_WAIT } else { OUTPUT_WAIT };
-            if !(force || done || now >= pending.ended + wait) {
+            let force = force || self.sigterm_killed();
+            if !(force || done || now >= self.pending_deadline(&pending)) {
                 keep.push(pending);
                 continue;
             }
@@ -1091,8 +1149,10 @@ impl Worker {
         self.worker_done_written = true;
         self.manifest.sync();
         self.signal_running(libc::SIGTERM);
+        let kill_at = Instant::now() + dur(self.batch.worker.sigterm_wait());
+        self.hard_deadline = self.hard_deadline.min(kill_at + SIGTERM_CLEANUP);
         self.phase = Phase::Sigterm {
-            kill_at: Instant::now() + dur(self.batch.worker.sigterm_wait()),
+            kill_at,
             killed: false,
         };
     }
@@ -1115,7 +1175,9 @@ impl Worker {
                 kill_at,
                 killed: false,
             } if now >= kill_at => {
-                log("tasks still running after SIGTERM: SIGKILL");
+                if self.running().next().is_some() {
+                    log("tasks still running after SIGTERM: SIGKILL");
+                }
                 self.signal_running(libc::SIGKILL);
                 self.phase = Phase::Sigterm {
                     kill_at,
@@ -1154,20 +1216,24 @@ impl Worker {
                         self.worker_done_written = true;
                     }
                     self.manifest.sync();
-                    self.finish_deadline =
-                        self.finish_deadline.min(Instant::now() + SIGTERM_CLEANUP);
+                    self.hard_deadline = self.hard_deadline.min(Instant::now() + SIGTERM_CLEANUP);
+                    self.finish_deadline = self.finish_deadline.min(self.hard_deadline);
                 }
             }
         }
     }
 
+    /// `now + wait`, but never after the hard deadline.
+    fn bounded(&self, wait: Duration) -> Instant {
+        (Instant::now() + wait).min(self.hard_deadline)
+    }
+
     fn finish(&mut self) -> ExitStatus {
-        let sigterm = matches!(self.phase, Phase::Sigterm { .. });
-        // Untagged orphans and leftovers: kill and reap, at most 2 s.
-        self.finish_deadline = Instant::now() + Duration::from_secs(2);
+        // Untagged orphans and leftovers: kill and reap (no slow reads).
+        self.finish_deadline = self.bounded(KILL_LEFTOVERS);
         let all_gone = self.finish_wait(|w| {
             w.reap_all();
-            w.snapshot = w.tracker.scan(w.me, &w.leaders, &w.tags, &w.limits);
+            w.snapshot = w.tracker.scan(w.me, &w.leaders, &w.tags, &w.limits, false);
             for (stat, owner) in &w.snapshot.procs {
                 if *owner == Owner::Orphan {
                     log(&format!("killing untagged orphan {}", stat.pid));
@@ -1182,13 +1248,9 @@ impl Worker {
                 self.snapshot.procs.len()
             ));
         }
-        // The task output; after a SIGTERM only briefly (KillWait is 30 s).
-        self.finish_deadline = Instant::now()
-            + if sigterm {
-                SIGTERM_CLEANUP
-            } else {
-                WRITER_WAIT
-            };
+        // The task output, within the hard deadline (after a SIGTERM only
+        // briefly: KillWait is 30 s).
+        self.finish_deadline = self.bounded(WRITER_WAIT);
         self.io.close();
         if self.finish_wait(|w| w.io.try_finished().is_some()) {
             let stats = self.io.try_finished().expect("finished");
@@ -1222,16 +1284,15 @@ impl Worker {
                 let _ = tx.send(());
                 wake.notify();
             });
-        self.finish_deadline = Instant::now()
-            + if sigterm {
-                SIGTERM_CLEANUP
-            } else {
-                WRITER_WAIT
-            };
+        self.finish_deadline = self.bounded(WRITER_WAIT);
         if !self.finish_wait(|_| rx.try_recv().is_ok()) {
             log("tmp/ was not emptied in time");
         }
-        log("done");
+        log(&format!(
+            "done: {} smaps_rollup reads, worker CPU {:.3} s",
+            self.tracker.pss_reads(),
+            sys::own_cpu_seconds()
+        ));
         0
     }
 }
