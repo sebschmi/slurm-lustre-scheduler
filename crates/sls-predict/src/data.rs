@@ -146,6 +146,29 @@ pub(crate) struct Run {
     pub(crate) obs: [Obs; 2],
 }
 
+/// The features of a stored run (see [`HistoryData::run_features`]).
+pub(crate) struct RunFeatures {
+    pub(crate) wildcards: Vec<(String, String)>,
+    pub(crate) params: Vec<(String, String)>,
+    pub(crate) threads: u32,
+    pub(crate) input_key: String,
+    pub(crate) version_hash: String,
+    pub(crate) factor_group: String,
+}
+
+impl<'a> From<&'a RunFeatures> for crate::model::FeatureRef<'a> {
+    fn from(f: &'a RunFeatures) -> Self {
+        crate::model::FeatureRef {
+            wildcards: &f.wildcards,
+            params: &f.params,
+            threads: f.threads,
+            input_key: Some(&f.input_key),
+            version_hash: &f.version_hash,
+            factor_group: Some(&f.factor_group),
+        }
+    }
+}
+
 /// What [`HistoryData::add`] did with a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Added {
@@ -307,6 +330,60 @@ impl HistoryData {
             .into_iter()
             .filter(|r| self.add(r) == Added::Run)
             .count()
+    }
+
+    /// Per run: whether it belongs to a young version, which the fit holds
+    /// out and calibrates instead (eval §6): the newest version (by first
+    /// seen, then hash) of a factor group that has older versions, while it
+    /// has fewer than `min_runs` runs.
+    pub(crate) fn young_runs(&self, min_runs: usize) -> Vec<bool> {
+        let mut counts: HashMap<(u32, u32), usize> = HashMap::new();
+        for r in &self.runs {
+            *counts.entry((r.factor_group, r.version)).or_default() += 1;
+        }
+        let mut newest: HashMap<u32, (f64, &str, u32, usize)> = HashMap::new();
+        let mut versions: HashMap<u32, usize> = HashMap::new();
+        for (&(fg, v), &n) in &counts {
+            *versions.entry(fg).or_default() += 1;
+            let key = (self.first_seen[&v], self.strings.get(v), v, n);
+            let e = newest.entry(fg).or_insert(key);
+            if (key.0, key.1) > (e.0, e.1) {
+                *e = key;
+            }
+        }
+        let young: HashSet<(u32, u32)> = newest
+            .iter()
+            .filter(|(fg, k)| versions[*fg] >= 2 && k.3 < min_runs)
+            .map(|(&fg, k)| (fg, k.2))
+            .collect();
+        self.runs
+            .iter()
+            .map(|r| young.contains(&(r.factor_group, r.version)))
+            .collect()
+    }
+
+    /// The features of a run, owned.
+    pub(crate) fn run_features(&self, i: usize) -> RunFeatures {
+        let run = &self.runs[i];
+        let raw = &self.raw[run.raw as usize];
+        let pairs = |list: &[(u32, u32)]| {
+            list.iter()
+                .map(|&(k, v)| {
+                    (
+                        self.strings.get(k).to_owned(),
+                        self.strings.get(v).to_owned(),
+                    )
+                })
+                .collect()
+        };
+        RunFeatures {
+            wildcards: pairs(&raw.wildcards),
+            params: pairs(&raw.params),
+            threads: self.strings.get(raw.threads).parse().unwrap_or(1),
+            input_key: self.strings.get(run.input).to_owned(),
+            version_hash: self.strings.get(run.version).to_owned(),
+            factor_group: self.strings.get(run.factor_group).to_owned(),
+        }
     }
 
     /// The column names: wildcards (`w:<name>`), then params (`p:<name>`),

@@ -241,11 +241,14 @@ def main() -> None:  # noqa: PLR0915
     #    a constant column, varying threads; two versions without factor group.
     c = ds[ds.version.isin(["529e277", "301fcf6"])]
     c = c[c.test_sequence_name.isin(sorted(set(c.test_sequence_name))[:3])]
-    c = (
-        c[c.seed.isin(sorted(set(c.seed))[:12])]
-        .sample(frac=1.0, random_state=3)
-        .iloc[:330]
-    )
+    c = c[c.seed.isin(sorted(set(c.seed))[:12])]
+    # The newest version has >= 200 runs: fitted, and calibrated in the fit.
+    c = pd.concat(
+        [
+            c[c.version == "529e277"].sample(240, random_state=3),
+            c[c.version == "301fcf6"].sample(90, random_state=3),
+        ]
+    ).sample(frac=1.0, random_state=4)
     copts = {
         "factor_group": False,
         "extra": lambda r: [

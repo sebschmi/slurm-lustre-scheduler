@@ -41,6 +41,7 @@ HETEROGENEITY_MIN_N = 10
 WITHIN_DF_MIN = 100
 CONVERGENCE_TOL = 1e-8
 MAX_SWEEPS = 200
+YOUNG_VERSION_RUNS = 200
 MILLS_ASYMPTOTIC_FROM = 35.0
 TARGETS = ("time", "mem")
 
@@ -78,6 +79,30 @@ def target_values(rec: dict[str, Any]) -> dict[str, tuple[float, bool]] | None:
     if outcome == "interrupted":
         return {"time": (math.log(wall), True), "mem": (math.log(peak), True)}
     raise ValueError(outcome)
+
+
+def version_key(rec: dict[str, Any]) -> tuple[str, str]:
+    return (rec.get("factor_group") or "", rec["version_hash"])
+
+
+def young_versions(
+    recs: list[dict[str, Any]], first_seen: dict[str, float]
+) -> set[tuple[str, str]]:
+    """The newest version (first seen, then hash) of each factor group with
+    older versions, while it has fewer than YOUNG_VERSION_RUNS runs: held
+    out of the fit and calibrated instead (eval §6)."""
+    counts: dict[tuple[str, str], int] = {}
+    for r in recs:
+        counts[version_key(r)] = counts.get(version_key(r), 0) + 1
+    groups: dict[str, list[tuple[float, str]]] = {}
+    for g, h in counts:
+        groups.setdefault(g, []).append((first_seen[h], h))
+    young = set()
+    for g, vs in groups.items():
+        newest = max(vs)[1]
+        if len(vs) >= 2 and counts[(g, newest)] < YOUNG_VERSION_RUNS:
+            young.add((g, newest))
+    return young
 
 
 def column_values(rec: dict[str, Any]) -> dict[str, str]:
@@ -138,11 +163,23 @@ class Model:
                 vals.append(tv)
         if not recs:
             raise ValueError("no usable records")
+        self.has_input = any(r.get("input_key") is not None for r in recs)
+        first_seen: dict[str, float] = {}
+        for r in recs:
+            h = r["version_hash"]
+            first_seen[h] = min(
+                first_seen.get(h, math.inf), float(r["version_first_seen"])
+            )
+        self.first_seen = first_seen
+        young = young_versions(recs, first_seen)
+        self.held = [r for r in recs if version_key(r) in young]
+        keep = [version_key(r) not in young for r in recs]
+        vals = [v for v, k in zip(vals, keep, strict=True) if k]
+        recs = [r for r, k in zip(recs, keep, strict=True) if k]
         self.records = recs
         names = column_names(recs)
         cv = [column_values(r) for r in recs]
         raw = {c: [v.get(c, "") for v in cv] for c in names}
-        self.has_input = any(r.get("input_key") is not None for r in recs)
         inputs = [r.get("input_key") or "" for r in recs]
         fgs = [r.get("factor_group") or "" for r in recs]
         versions = [r["version_hash"] for r in recs]
@@ -175,13 +212,6 @@ class Model:
         self.blocks = blocks
         self.vblock = len(blocks) - 1
         self.cells, _ = encode(list(zip(ps, inputs, versions, fgs, strict=True)))
-        first_seen: dict[str, float] = {}
-        for r in recs:
-            h = r["version_hash"]
-            first_seen[h] = min(
-                first_seen.get(h, math.inf), float(r["version_first_seen"])
-            )
-        self.first_seen = first_seen
         self.y0 = {t: np.array([v[t][0] for v in vals]) for t in TARGETS}
         self.cens = {t: np.array([v[t][1] for v in vals]) for t in TARGETS}
         overheads = [float(r["overhead_s"]) for r in records]
@@ -257,6 +287,8 @@ class Model:
     def fit_all(self, sweeps: int | None = None) -> None:
         for t in TARGETS:
             self.fit_target(t, sweeps)
+        # Young versions calibrate against the model fitted without them.
+        self.observe(self.held)
 
     def _version_prior(self, t: str) -> None:
         vb = self.blocks[self.vblock]

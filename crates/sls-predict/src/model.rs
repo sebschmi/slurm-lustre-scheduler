@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sls_schema::history::{HistoryRecord, ModelFormat, ModelSnapshot};
 use sls_schema::protocol::Features;
 
-use crate::data::{record_observations, Target};
+use crate::data::{record_observations, Obs, Target};
 
 /// The floor of a calibration's prior variance (eval §6).
 pub const CALIBRATION_TAU2_MIN: f64 = 1e-3;
@@ -394,45 +394,16 @@ impl RuleModel {
     /// (eval §6) without a refit. Returns the number used. A censored
     /// record contributes its bound.
     pub fn observe<'a>(&mut self, records: impl IntoIterator<Item = &'a HistoryRecord>) -> usize {
-        let v_block = self.levels.v_block();
         let mut used = 0;
         for r in records {
-            let Some(obs) = record_observations(r) else {
-                continue;
-            };
-            let f = FeatureRef::from(r);
-            let levels = self.levels.query(&f);
-            let fg = r.factor_group.as_deref().unwrap_or("");
-            let mut any = false;
-            for (t, o) in self.targets.iter_mut().zip(obs) {
-                let pos = t
-                    .calibrations
-                    .iter()
-                    .position(|c| c.version == r.version_hash && c.factor_group == fg);
-                if pos.is_none() && levels[v_block].is_some() {
-                    continue;
+            if let Some(obs) = record_observations(r) {
+                if self.observe_one(&FeatureRef::from(r), obs) {
+                    used += 1;
+                    self.first_seen
+                        .entry(r.version_hash.clone())
+                        .and_modify(|v| *v = v.min(r.version_first_seen))
+                        .or_insert(r.version_first_seen);
                 }
-                let (mu, var) = t.without_v(&levels, v_block);
-                let pos = pos.unwrap_or_else(|| {
-                    t.calibrations.push(Calibration {
-                        version: r.version_hash.clone(),
-                        factor_group: fg.to_owned(),
-                        residuals: Vec::new(),
-                        expected: Vec::new(),
-                        state: None,
-                    });
-                    t.calibrations.len() - 1
-                });
-                t.calibrations[pos].residuals.push(o.y - mu);
-                t.calibrations[pos].expected.push(var);
-                any = true;
-            }
-            if any {
-                used += 1;
-                self.first_seen
-                    .entry(r.version_hash.clone())
-                    .and_modify(|v| *v = v.min(r.version_first_seen))
-                    .or_insert(r.version_first_seen);
             }
             if r.overhead_s.is_finite() && r.overhead_s >= 0.0 {
                 self.overhead_sum += r.overhead_s;
@@ -440,12 +411,51 @@ impl RuleModel {
             }
         }
         if used > 0 {
-            for t in &mut self.targets {
-                t.refresh_calibrations();
-            }
-            self.update_token();
+            self.refresh();
         }
         used
+    }
+
+    /// Adds one observation to the calibration of its version, if that
+    /// version is calibrated or not in the fit. Call [`Self::refresh`]
+    /// afterwards.
+    pub(crate) fn observe_one(&mut self, f: &FeatureRef<'_>, obs: [Obs; 2]) -> bool {
+        let v_block = self.levels.v_block();
+        let levels = self.levels.query(f);
+        let fg = f.factor_group.unwrap_or("");
+        let mut any = false;
+        for (t, o) in self.targets.iter_mut().zip(obs) {
+            let pos = t
+                .calibrations
+                .iter()
+                .position(|c| c.version == f.version_hash && c.factor_group == fg);
+            if pos.is_none() && levels[v_block].is_some() {
+                continue;
+            }
+            let (mu, var) = t.without_v(&levels, v_block);
+            let pos = pos.unwrap_or_else(|| {
+                t.calibrations.push(Calibration {
+                    version: f.version_hash.to_owned(),
+                    factor_group: fg.to_owned(),
+                    residuals: Vec::new(),
+                    expected: Vec::new(),
+                    state: None,
+                });
+                t.calibrations.len() - 1
+            });
+            t.calibrations[pos].residuals.push(o.y - mu);
+            t.calibrations[pos].expected.push(var);
+            any = true;
+        }
+        any
+    }
+
+    /// Recomputes the calibration states and the token.
+    pub(crate) fn refresh(&mut self) {
+        for t in &mut self.targets {
+            t.refresh_calibrations();
+        }
+        self.update_token();
     }
 
     /// Opaque; changes whenever predictions may change (refit, observe).

@@ -9,6 +9,12 @@
 //!     + b[input] + c[input × factor group] + d[input × param set]
 //!     + v[version × factor group] + ε
 //!
+//! The newest version of a factor group is held out of the fit while it has
+//! fewer than [`fit::YOUNG_VERSION_RUNS`] runs: its runs calibrate its
+//! factor against the model fitted without them (eval report §6), exactly as
+//! runs observed between fits do. Afterwards it is fitted like the others
+//! and still calibrated (heterogeneity term) while it is the newest.
+//!
 //! It is specified exactly by the numpy reference `tests/reference/model.py`;
 //! the parity test checks agreement within 1e-9.
 //!

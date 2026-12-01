@@ -24,6 +24,12 @@ pub const TAU2_V_MIN: f64 = 0.25;
 pub const WITHIN_DF_MIN: f64 = 100.0;
 pub const CONVERGENCE_TOL: f64 = 1e-8;
 pub const MAX_SWEEPS: u32 = 200;
+/// The newest version of a factor group is held out of the fit and only
+/// calibrated (eval §6) while it has fewer runs than this [plan choice].
+pub const YOUNG_VERSION_RUNS: usize = 200;
+
+/// `run_cell` of a held-out run.
+const HELD_OUT: u32 = u32::MAX;
 
 /// How long to iterate.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -114,18 +120,28 @@ fn counts(levels: &[u32], weights: &[f64], n_levels: usize) -> Vec<f64> {
 }
 
 impl Structure {
-    fn build(data: &HistoryData) -> Structure {
+    fn build(data: &HistoryData, held_out: &[bool]) -> Structure {
         let names = data.column_names();
         let raw_values: Vec<Vec<u32>> = data.raw.iter().map(|r| data.column_values(r)).collect();
+        let fitted = || {
+            data.runs
+                .iter()
+                .zip(held_out)
+                .filter(|(_, &h)| !h)
+                .map(|(r, _)| r)
+        };
+        let mut present: Vec<u32> = fitted().map(|r| r.raw).collect();
+        present.sort_unstable();
+        present.dedup();
         // Partition tests over the distinct raw param sets (each has runs)
         // and over the distinct (raw param set, input) pairs.
-        let mut raw_inputs: Vec<(u32, u32)> = data.runs.iter().map(|r| (r.raw, r.input)).collect();
+        let mut raw_inputs: Vec<(u32, u32)> = fitted().map(|r| (r.raw, r.input)).collect();
         raw_inputs.sort_unstable();
         raw_inputs.dedup();
         let pair_inputs: Vec<u32> = raw_inputs.iter().map(|&(_, i)| i).collect();
         let mut kept: Vec<usize> = Vec::new();
         for c in 0..names.len() {
-            let col: Vec<u32> = raw_values.iter().map(|v| v[c]).collect();
+            let col: Vec<u32> = present.iter().map(|&r| raw_values[r as usize][c]).collect();
             if n_distinct(&col) <= 1 {
                 continue;
             }
@@ -139,7 +155,7 @@ impl Structure {
                 }
             }
             if kept.iter().any(|&k| {
-                let other: Vec<u32> = raw_values.iter().map(|v| v[k]).collect();
+                let other: Vec<u32> = present.iter().map(|&r| raw_values[r as usize][k]).collect();
                 same_partition(&col, &other)
             }) {
                 continue;
@@ -162,7 +178,11 @@ impl Structure {
         let mut cell_ps = Vec::new();
         let mut cell_keys = Vec::new();
         let mut run_cell = Vec::with_capacity(data.runs.len());
-        for run in &data.runs {
+        for (run, &held) in data.runs.iter().zip(held_out) {
+            if held {
+                run_cell.push(HELD_OUT);
+                continue;
+            }
             let ps = *raw_ps.entry(run.raw).or_insert_with(|| {
                 let values = &raw_values[run.raw as usize];
                 let mains: Vec<u32> = kept
@@ -191,7 +211,7 @@ impl Structure {
         let n_ps = ps_main.len();
         let n_cells = cell_ps.len();
         let mut cell_n = vec![0.0; n_cells];
-        for &c in &run_cell {
+        for &c in run_cell.iter().filter(|&&c| c != HELD_OUT) {
             cell_n[c as usize] += 1.0;
         }
         let mut ps_n = vec![0.0; n_ps];
@@ -250,7 +270,7 @@ impl Structure {
             cell_blocks,
             cell_block_n,
             run_cell,
-            n: data.runs.len() as f64,
+            n: fitted().count() as f64,
         }
     }
 
@@ -308,6 +328,9 @@ impl State {
         let mut q_exact = vec![0.0; n_cells];
         let mut censored = Vec::new();
         for (i, (run, &cell)) in data.runs.iter().zip(&st.run_cell).enumerate() {
+            if cell == HELD_OUT {
+                continue;
+            }
             let o = run.obs[t];
             let c = cell as usize;
             if shift[c].is_nan() {
@@ -325,13 +348,15 @@ impl State {
         // Cold initialisation: mu = mean y (bounds for censored runs),
         // effects 0, σ² = max(floor, var y), τ² = 0.
         let n = st.n;
-        let mean = data.runs.iter().map(|r| r.obs[t].y).sum::<f64>() / n;
-        let var = data
-            .runs
-            .iter()
-            .map(|r| (r.obs[t].y - mean).powi(2))
-            .sum::<f64>()
-            / n;
+        let ys = || {
+            data.runs
+                .iter()
+                .zip(&st.run_cell)
+                .filter(|(_, &c)| c != HELD_OUT)
+                .map(|(r, _)| r.obs[t].y)
+        };
+        let mean = ys().sum::<f64>() / n;
+        let var = ys().map(|y| (y - mean).powi(2)).sum::<f64>() / n;
         let n_blocks = st.n_blocks();
         let mut eff: Vec<Vec<f64>> = st.ps_block_n.iter().map(|n| vec![0.0; n.len()]).collect();
         eff.extend(st.cell_block_n.iter().map(|n| vec![0.0; n.len()]));
@@ -638,7 +663,8 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
     if data.is_empty() {
         return None;
     }
-    let st = Structure::build(data);
+    let held_out = data.young_runs(YOUNG_VERSION_RUNS);
+    let st = Structure::build(data, &held_out);
     let mut first_seen: HashMap<String, f64> = HashMap::new();
     for (&v, &t) in &data.first_seen {
         first_seen.insert(data.strings.get(v).to_owned(), t);
@@ -663,7 +689,13 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
         n_records: data.len() as u64,
         token: String::new(),
     };
-    model.update_token();
+    // The runs of young versions calibrate them against the model fitted
+    // without them, as observations between fits do.
+    for (i, _) in held_out.iter().enumerate().filter(|(_, &h)| h) {
+        let f = data.run_features(i);
+        model.observe_one(&(&f).into(), data.runs[i].obs);
+    }
+    model.refresh();
     Some(model)
 }
 
@@ -773,6 +805,9 @@ fn fit_target(
             state: None,
         };
         for (i, run) in data.runs.iter().enumerate() {
+            if st.run_cell[i] == HELD_OUT {
+                continue;
+            }
             let c = st.run_cell[i] as usize;
             if v_cells[c] != level {
                 continue;

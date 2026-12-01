@@ -119,7 +119,40 @@ fn same_partition(a: &[usize], b: &[usize]) -> bool {
 
 /// mu, σ² and the τ² of every block after `sweeps` sweeps of the time fit.
 pub fn record_level_fit(records: &[HistoryRecord], sweeps: usize) -> (f64, f64, Vec<f64>) {
-    let recs: Vec<&HistoryRecord> = records.iter().filter(|r| target(r).is_some()).collect();
+    let usable: Vec<&HistoryRecord> = records.iter().filter(|r| target(r).is_some()).collect();
+    // Young versions are held out of the fit (sls_predict::fit::YOUNG_VERSION_RUNS).
+    let mut first: HashMap<&str, f64> = HashMap::new();
+    let mut counts: HashMap<(String, &str), usize> = HashMap::new();
+    for r in &usable {
+        let e = first.entry(&r.version_hash).or_insert(f64::INFINITY);
+        *e = e.min(r.version_first_seen);
+        *counts
+            .entry((r.factor_group.clone().unwrap_or_default(), &r.version_hash))
+            .or_default() += 1;
+    }
+    let mut young = Vec::new();
+    let groups: std::collections::BTreeSet<String> = counts.keys().map(|k| k.0.clone()).collect();
+    for g in groups {
+        let mut vs: Vec<(f64, &str, usize)> = counts
+            .iter()
+            .filter(|(k, _)| k.0 == g)
+            .map(|(k, &n)| (first[k.1], k.1, n))
+            .collect();
+        vs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
+        let newest = vs[vs.len() - 1];
+        if vs.len() >= 2 && newest.2 < sls_predict::fit::YOUNG_VERSION_RUNS {
+            young.push((g, newest.1.to_owned()));
+        }
+    }
+    let recs: Vec<&HistoryRecord> = usable
+        .into_iter()
+        .filter(|r| {
+            !young.contains(&(
+                r.factor_group.clone().unwrap_or_default(),
+                r.version_hash.clone(),
+            ))
+        })
+        .collect();
     let n = recs.len();
     let mut names: Vec<String> = Vec::new();
     for r in &recs {
