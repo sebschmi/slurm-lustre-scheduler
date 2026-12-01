@@ -110,6 +110,18 @@ pub fn cold_start(resources: &ColdStartResources, s: &PredictSettings) -> ModelP
     }
 }
 
+const MIB: u64 = 1 << 20;
+
+/// A memory limit in whole MiB (protocol rule): rounded up, at most the cap
+/// rounded down to whole MiB, at least 1 MiB.
+fn limit_bytes(x: f64, cap: u64) -> u64 {
+    let cap_mib = (cap / MIB).max(1);
+    // A relative slack of 1e-9 keeps a declared whole-MiB value (cold
+    // start: exp(ln x) is x only up to rounding) from rounding up a MiB.
+    let mib = (x / MIB as f64 * (1.0 - 1e-9)).ceil() as u64;
+    mib.clamp(1, cap_mib) * MIB
+}
+
 fn bytes(x: f64) -> u64 {
     // Saturating float → integer conversion; round up to whole bytes.
     x.ceil() as u64
@@ -133,7 +145,7 @@ pub fn prediction(
         s.mem_floor_bytes as f64,
         s.mem_cap_bytes as f64,
     );
-    let mem_limit_bytes = bytes(mem_limit).min(s.mem_cap_bytes);
+    let mem_limit_bytes = limit_bytes(mem_limit, s.mem_cap_bytes);
     let overhead = overhead_mean.unwrap_or(DEFAULT_OVERHEAD_S);
     let planned = match s.plan_time_statistic {
         PlanTimeStatistic::Mean => p.time.mean(),
@@ -226,7 +238,7 @@ impl Escalation {
             }
             LimitKind::Mem => {
                 let new = escalate(old_limit, peak, s.mem_cap_bytes as f64)?;
-                self.limits.mem_limit_bytes = Some(bytes(new).min(s.mem_cap_bytes));
+                self.limits.mem_limit_bytes = Some(limit_bytes(new, s.mem_cap_bytes));
             }
         }
         self.retries += 1;
@@ -272,7 +284,7 @@ mod tests {
         assert_eq!(e.limits.mem_limit_bytes, None);
         e.on_limit_hit(LimitKind::Mem, 1e9, 1.5e9, &s).unwrap();
         assert_eq!(e.limits.time_limit_s, Some(200.0));
-        assert_eq!(e.limits.mem_limit_bytes, Some(3_000_000_000));
+        assert_eq!(e.limits.mem_limit_bytes, Some(2862 << 20)); // 3e9 B up to whole MiB
         assert_eq!(e.retries, 2);
     }
 
@@ -340,7 +352,7 @@ mod tests {
         let p = prediction(None, &r, None, &s);
         assert!(p.cold_start);
         assert!((p.time_limit_s - 7200.0).abs() < 1e-6);
-        assert!((p.mem_limit_bytes as f64 - (4u64 << 30) as f64).abs() <= 1.0);
+        assert_eq!(p.mem_limit_bytes, 4 << 30);
         assert!((p.time.sd_log - COLD_START_SD_TIME).abs() < 1e-15);
         assert!((p.mem.sd_log - COLD_START_SD_MEM).abs() < 1e-15);
         // Clamped to the caps.
@@ -358,7 +370,7 @@ mod tests {
         let s = settings();
         let p = prediction(None, &ColdStartResources::default(), None, &s);
         assert!((p.time_limit_s - s.cold_start_runtime_s).abs() < 1e-6);
-        assert!((p.mem_limit_bytes as f64 - s.default_mem_bytes as f64).abs() <= 1.0);
+        assert_eq!(p.mem_limit_bytes, s.default_mem_bytes);
     }
 
     #[test]
@@ -379,7 +391,10 @@ mod tests {
         let want_t = (8.0 + 2.326_347_874_040_841 * 0.5f64).exp();
         let want_m = (22.0 + 0.841_621_233_572_914_3 * 0.5f64).exp();
         assert!((p.time_limit_s - want_t).abs() / want_t < 1e-12);
-        assert!((p.mem_limit_bytes as f64 - want_m).abs() <= 1.0);
+        assert!(p.mem_limit_bytes % MIB == 0);
+        assert!(
+            p.mem_limit_bytes as f64 >= want_m && p.mem_limit_bytes as f64 - want_m < MIB as f64
+        );
         assert!(!p.cold_start);
     }
 

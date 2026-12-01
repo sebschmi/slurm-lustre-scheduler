@@ -40,6 +40,8 @@ proptest! {
         for p in [&lo, &hi] {
             prop_assert!(p.time_limit_s >= 60.0 && p.time_limit_s <= cap_t);
             prop_assert!(p.mem_limit_bytes >= 1 << 28 && p.mem_limit_bytes <= cap_m);
+            prop_assert!(p.mem_limit_bytes % (1 << 20) == 0);
+            prop_assert!(sls_schema::Validate::validate(p).is_ok());
             prop_assert!(p.admission_mem_bytes == p.mem_limit_bytes);
             prop_assert!(p.planned_time_s > 0.0 && p.planned_time_s.is_finite());
         }
@@ -61,7 +63,8 @@ proptest! {
         let r = ColdStartResources { runtime_s: Some(runtime), mem_bytes: Some(mem) };
         let p = prediction(None, &r, None, &s);
         prop_assert!((p.time_limit_s - runtime).abs() <= 1e-9 * runtime);
-        prop_assert!((p.mem_limit_bytes as f64 - mem as f64).abs() <= 1.0 + 1e-12 * mem as f64);
+        prop_assert!(p.mem_limit_bytes % (1 << 20) == 0);
+        prop_assert!(p.mem_limit_bytes >= mem && p.mem_limit_bytes - mem < 1 << 20);
         prop_assert!(p.cold_start);
     }
 
