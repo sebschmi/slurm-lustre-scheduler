@@ -84,6 +84,21 @@ pub struct WorkerSpec {
     /// KillWait of 30 s).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sigterm_wait_s: Option<f64>,
+    /// Which tasks get `tasks/<task_id>.out|.err` copied from the worker's
+    /// output streams (Q8 (ii)); default `failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_output_files: Option<TaskOutputFiles>,
+}
+
+/// Which tasks get per-task output files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOutputFiles {
+    /// Tasks with any outcome other than `ok`.
+    #[default]
+    Failed,
+    /// Every task.
+    All,
 }
 
 impl WorkerSpec {
@@ -108,6 +123,11 @@ impl WorkerSpec {
     /// `sigterm_wait_s` or its default.
     pub fn sigterm_wait(&self) -> f64 {
         self.sigterm_wait_s.unwrap_or(Self::DEFAULT_SIGTERM_WAIT_S)
+    }
+
+    /// `task_output_files` or its default.
+    pub fn task_output_files(&self) -> TaskOutputFiles {
+        self.task_output_files.unwrap_or_default()
     }
 }
 
@@ -171,7 +191,8 @@ pub struct Task {
     pub outputs: Vec<Output>,
     pub logs: Vec<String>,
     pub threads: u32,
-    /// The kill limit for the task's memory (RssAnon + RssShmem + VmSwap).
+    /// The kill limit for the task's memory (RssAnon + RssShmem + VmSwap);
+    /// a whole number of MiB (producers round up).
     pub mem_limit_bytes: u64,
     /// The memory admission reserves for the task (Q5: the kill limit by
     /// default; ≤ `mem_limit_bytes`).
@@ -286,6 +307,7 @@ impl Task {
                 self.threads, worker.admission_cores
             ));
         }
+        check_whole_mib("mem_limit_bytes", self.mem_limit_bytes)?;
         check_whole_mib("admission_mem_bytes", self.admission_mem_bytes)?;
         if self.admission_mem_bytes > self.mem_limit_bytes {
             return Err(format!(

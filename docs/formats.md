@@ -8,7 +8,7 @@ Every file and stream that slurm-lustre-scheduler reads or writes (plan §2, §3
 
 - **Envelope.** Every JSON document, and the first line of every JSONL file, starts with `"format"` and `"version"`. Readers refuse unknown formats and versions with an error of kind `format` or `version` (D17). Each format has its own version; all are 1. Until the first release, a format may still change without a version bump.
 - **Strict.** Unknown fields, duplicate fields (and duplicate `env_set` keys), wrong types, integers out of range of their Rust type, and unknown enum values are errors (`schema`). Cross-field rules are checked after parsing (`semantic`). The plugin and the binary come from one wheel and must have the same version, so writer and reader always agree, and strictness catches mistakes early. The only open object is `model` in `model.json`.
-- **Units.** Memory and sizes in bytes (`*_bytes`, integer). Durations in seconds (`*_s`, floating point; walltimes are whole minutes). Time points in seconds since the Unix epoch, UTC (`at`, `*_at`, floating point). Counts are integers.
+- **Units.** Memory and sizes in bytes (`*_bytes`, integer). Kill limits (`mem_limit_bytes` of a batch task, a prediction, escalated limits and packed tasks) and admission memory are whole MiB: producers round **up** (plan §4.2), so a rounded admission never exceeds its limit. Durations in seconds (`*_s`, floating point; walltimes are whole minutes). Time points in seconds since the Unix epoch, UTC (`at`, `*_at`, floating point). Counts are integers.
 - **Optional fields** are left out when absent; readers also accept `null`.
 - **Canonical form.** Compact JSON, fields in declaration order, map keys sorted, floats in Rust's shortest round-trip notation (`3.0`, `1e-7`, `0.00001`, `1e+16`). Rust and Python produce the same bytes (`to_canonical`).
 - **What is JSON** (serde_json's `Value` rules, mirrored in Python): no `NaN`/`Infinity`, no lone surrogates, numbers within the f64 range, nesting depth below 128. `-0` reads as the float `-0.0`, and integers outside i64/u64 read as floats (this matters only inside the opaque `model`).
@@ -17,7 +17,7 @@ Every file and stream that slurm-lustre-scheduler reads or writes (plan §2, §3
 - **Identifiers.**
   - run id: UTC start time and 64 random bits, `20261201T143005Z-0123456789abcdef` (W4);
   - worker name (= Slurm job name): `sls-<run-id>-<seq>`;
-  - task id: `<snakemake jobid>-<try>`, try ≥ 1 counting the workers the plugin put the job into during the run;
+  - task id: `<snakemake jobid>-<try>`; the try starts at 1 and is incremented only when the job is added to `plan` again after a worker that may have run it (for example when a task is re-held at collection). A task released after an abandoned worker keeps its id, since no task can have run there. Task ids are unique within a run, not across runs;
   - Slurm job id: decimal.
 - **Error kinds** (Rust `ErrorKind`, Python `FormatError.kind`): `json`, `format`, `version`, `schema`, `semantic`, `io`. The invalid fixtures are grouped by them.
 
@@ -43,20 +43,20 @@ Every file and stream that slurm-lustre-scheduler reads or writes (plan §2, §3
 | `sls-history-compacted` | `history/<rule>/compacted.json` | document | `sls-history-compacted.schema.json` |
 | `sls-model` | `history/<rule>/model.json` | document | `sls-model.schema.json` |
 | `sls-claim` | `runs/<dead-id>.recovering.<n>`, the compaction claim in `history/<rule>/` | document | `sls-claim.schema.json` |
-| `sls-plan-request` | `plan --serve` stdin | `hello` (enveloped) + request lines | `sls-plan-request.schema.json` |
-| `sls-plan-reply` | `plan --serve` stdout | `hello` (enveloped) + reply lines | `sls-plan-reply.schema.json` |
+| `sls-plan-request` | `plan --serve` stdin | header `hello` + request lines | `sls-plan-request.header.schema.json`, `sls-plan-request.schema.json` |
+| `sls-plan-reply` | `plan --serve` stdout | header `hello` + reply lines | `sls-plan-reply.header.schema.json`, `sls-plan-reply.schema.json` |
 
 ### `batch.json` (`sls-batch`)
 What one worker runs; written by the plugin before `sbatch`, read once by the worker.
-- `worker`: `name`, `seq`, `run_id`; `cores`, `mem_bytes` (`--mem`, whole MiB); `admission_cores` ≤ `cores` and `admission_mem_bytes` ≤ `mem_bytes` (the simulated peak, whole MiB, T4); `walltime_s` (whole minutes, > `grace_s` + `term_lead_s`), `grace_s` (whole seconds), `term_lead_s`; `plugin_version`; `watchdog_interval_s`; optional `memory_events_path`; `fsync_interval_s`; `worker_creates_dirs` (Q1); `per_task_tmpdir`; `io_buffer_bytes`; optional `kill_delay_s` (SIGTERM → SIGKILL at a task's time limit, default 10), `term_lead_kill_delay_s` (at walltime − `term_lead_s`, default 15) and `sigterm_wait_s` (after a SIGTERM to the worker, default 20); the plugin normally leaves them out, tests scale them down.
-- `tasks[]` (at least one; distinct `task_id`s and `order`s): `task_id`, `rule`, `kind` (`shell` | `fallback`), absolute `workdir`, `executable`, `argv0`, exactly one of `args` (the arguments after `argv0`) or `script_file` (the single argument) — the other may be absent or `null`, in the readers and the schema alike, `env_set` (literal values, no duplicate keys), `env_unset`, optional `env_prepend` (`NAME → value`, no duplicate keys: the worker sets `NAME=<value>:<inherited value>`, or `NAME=<value>` if the inherited value is unset or empty; for a conda env's `{"PATH": "<env>/bin"}`; names disjoint from `env_set` and `env_unset`; the worker itself always sets `TMPDIR`, `TMP`, `TEMP`, `TEMPDIR` and `SLS_TASK_ID` after these, see [worker.md](worker.md)), `outputs[] {path, is_directory}`, `logs[]`, `threads` (1..=`admission_cores`), `mem_limit_bytes`, `admission_mem_bytes` (whole MiB, ≤ the task's limit and ≤ the worker's admission memory; Q5), `time_limit_s` > 0, `planned_time_s`, `order` (admission order, smaller first).
+- `worker`: `name`, `seq`, `run_id`; `cores`, `mem_bytes` (`--mem`, whole MiB); `admission_cores` ≤ `cores` and `admission_mem_bytes` ≤ `mem_bytes` (the simulated peak, whole MiB, T4); `walltime_s` (whole minutes, > `grace_s` + `term_lead_s`), `grace_s` (whole seconds), `term_lead_s`; `plugin_version`; `watchdog_interval_s`; optional `memory_events_path`; `fsync_interval_s`; `worker_creates_dirs` (Q1); `per_task_tmpdir`; `io_buffer_bytes`; optional `kill_delay_s` (SIGTERM → SIGKILL at a task's time limit, default 10), `term_lead_kill_delay_s` (at walltime − `term_lead_s`, default 15) and `sigterm_wait_s` (after a SIGTERM to the worker, default 20); the plugin normally leaves them out, tests scale them down; optional `task_output_files` = `failed` (default) | `all`: which tasks get `tasks/<task_id>.out|.err` copied from the worker's output streams (Q8 (ii)).
+- `tasks[]` (at least one; distinct `task_id`s and `order`s): `task_id`, `rule`, `kind` (`shell` | `fallback`), absolute `workdir`, `executable`, `argv0`, exactly one of `args` (the arguments after `argv0`) or `script_file` (the single argument) — the other may be absent or `null`, in the readers and the schema alike, `env_set` (literal values, no duplicate keys), `env_unset`, optional `env_prepend` (`NAME → value`, no duplicate keys: the worker sets `NAME=<value>:<inherited value>`, or `NAME=<value>` if the inherited value is unset or empty; for a conda env's `{"PATH": "<env>/bin"}`; names disjoint from `env_set` and `env_unset`; the worker itself always sets `TMPDIR`, `TMP`, `TEMP`, `TEMPDIR` and `SLS_TASK_ID` after these, see [worker.md](worker.md)), `outputs[] {path, is_directory}`, `logs[]`, `threads` (1..=`admission_cores`), `mem_limit_bytes` (whole MiB), `admission_mem_bytes` (whole MiB, ≤ the task's limit and ≤ the worker's admission memory; Q5), `time_limit_s` > 0, `planned_time_s`, `order` (admission order, smaller first).
 
 ### `manifest.jsonl` (`sls-manifest`)
 The worker's result log. Header: `worker`, `run_id`, `seq`, optional `slurm_job_id`, `host`, `pid`, `started_at`, `plugin_version`. Event lines (tag `event`):
 - `started {task_id, at, pid}`;
-- `finished {task_id, at, started_at, outcome, exit_code?, signal?, wall_s, cpu_s, peak_rss_bytes, overhead_s, stdout_bytes?, stderr_bytes?}`; `started_at` ≤ `at`; `stdout_bytes`/`stderr_bytes` are the sizes of the lazily created `tasks/<task_id>.out|.err` (absent or 0: no file); `outcome` is `ok` (requires `exit_code` 0), `time_limit`, `mem_limit`, `oom_killed`, `interrupted`, `error`, `error_sigkill`; at most one of `exit_code` and `signal`;
+- `finished {task_id, at, started_at, outcome, exit_code?, signal?, wall_s, cpu_s, peak_rss_bytes, maxrss_bytes?, overhead_s, stdout_extents, stderr_extents, output_complete}`; the worker derives `started_at` as `at − wall_s`, with `wall_s` measured on a monotonic clock, so a wall-clock step may put it after `at` (only `≥ 0` is checked); `peak_rss_bytes` is the sampled peak of an estimate of the memory the limit is enforced on (the PSS sum `Pss_Anon + Pss_Shmem + SwapPss` of the last read plus the growth of the status sum `RssAnon + RssShmem + VmSwap` since then, never above the status sum; the status sum before any read; see [worker.md](worker.md); 0 if the task ended before the first sample) and `maxrss_bytes` the largest `ru_maxrss` of the task's reaped processes (one process, file pages included; known for short tasks too); `stdout_extents`/`stderr_extents` are the task's `[offset, length]` pieces of the worker's `output.out`/`output.err`, ascending, each of length ≥ 1, adjacent ones merged (so each starts after the previous one ends); the listed extents are exact, and `output_complete` says whether they cover all of the task's output (`false` if the line had to be written before its output was all written: a hard deadline, a SIGTERM, a pipe held open by an escaped process); `outcome` is `ok` (requires `exit_code` 0), `time_limit`, `mem_limit`, `oom_killed`, `interrupted`, `error`, `error_sigkill`; at most one of `exit_code` and `signal`;
 - `not_started {task_id, at, reason}` with `reason` `does_not_fit`, `walltime` or `stopping`;
-- `interrupted {task_id, at, started_at, wall_s, cpu_s, peak_rss_bytes, overhead_s, stdout_bytes?, stderr_bytes?}` (measurements so far);
+- `interrupted {task_id, at, started_at, wall_s, cpu_s, peak_rss_bytes, maxrss_bytes?, overhead_s, stdout_extents, stderr_extents, output_complete}` (measurements so far);
 - `worker_done {at, reason}` with `reason` `completed`, `term_lead` or `sigterm`.
 
 ### `runs/active.jsonl` (`sls-active`)
@@ -70,10 +70,12 @@ Header: `run_id`, `host`, optional `boot_id`, `pid`, `pid_start_ticks` (field 22
 `run_id`, `seq`, `worker`, `tasks[]` (at least one): `task_id`, `rule`, `kind`, `outputs[] {path, is_directory}`, `logs[]`, `inputs[] {path, is_directory}` (all absolute; `directory()` inputs are conflict subtrees), `shellcmd_sha256` for `shell` tasks only, and the history identity of the run — `version_hash`, `version_first_seen`, `factor_group?`, `wildcards`, `params`, `input_key?`, `attempt`, `threads` — so recovery can write history records for orphans (plan §2 step 7).
 
 ### History record (`sls-history`)
-One observation per line, every line enveloped, so files merge by concatenation. `at`, `run_id` (the worker's run), `worker`, `task_id`, `rule`, `version_hash`, `version_first_seen`, optional `factor_group`, `wildcards` and `params` (ordered `[name, value]` pairs), `threads`, optional `input_key`, `attempt` (≥ 1), `outcome` (`ok`, `time_limit`, `mem_limit`, `oom_killed`, `interrupted`, `error`), `wall_s`, `overhead_s`, `peak_rss_bytes`, `time_limit_s`, `mem_limit_bytes`, optional `slurm_job_id`, `host`. Readers deduplicate by (`run_id`, `worker`, `task_id`), keeping the first record (`dedup_history`).
+One observation per line, every line enveloped, so files merge by concatenation. `at`, `run_id` (the worker's run), `worker`, `task_id`, `rule`, `version_hash`, `version_first_seen`, optional `factor_group`, `wildcards` and `params` (required, possibly empty, ordered `[name, value]` pairs), `threads`, optional `input_key`, `attempt` (≥ 1), `outcome` (`ok`, `time_limit`, `mem_limit`, `oom_killed`, `interrupted`, `error`), `wall_s`, `overhead_s`, `peak_rss_bytes`, `time_limit_s`, `mem_limit_bytes`, optional `slurm_job_id`, `host`. Readers deduplicate by (`run_id`, `worker`, `task_id`), keeping the first record (`dedup_history`).
 
 ### `compacted.json` (`sls-history-compacted`)
 `rule`, `files` (names in `history/<rule>/`, no `/`), `obsolete` (earlier compacted files the next compaction deletes; disjoint from `files`), `written_at`, `written_by`.
+
+So that a crash cannot leak a compacted file, a compactor first updates the pointer to list the file it is about to write under `obsolete` (write + rename), then writes the file, then moves it to `files` in the next pointer update. A file that a crashed compactor left behind is thus always named in `obsolete` and deleted by the next compaction.
 
 ### `model.json` (`sls-model`)
 `rule`, `fitted_at`, `n_records`, `model_token` (opaque), `model` (an object owned by `sls-predict`, P4).
@@ -82,7 +84,7 @@ One observation per line, every line enveloped, so files merge by concatenation.
 Created with `O_EXCL` in heartbeat mode: `runs/<dead-id>.recovering.<n>` (`purpose` `recovery`, `target` the dead run's id, never the claimant itself) and the compaction claim in `history/<rule>/` (`purpose` `compaction`, `target` the rule). Fields: `purpose`, `target`, `claimant` (run id), `host`, `boot_id?`, `pid`, `pid_start_ticks`, `at`. A claim is stale when its claimant fails the liveness test, judged from these fields as for a run index header.
 
 ### `plan --serve` protocol (`sls-plan-request`, `sls-plan-reply`)
-JSON lines; every request has an `id` and gets exactly one reply with the same `id` (tag `op`). The first request and its reply are `hello` and carry `format`/`version`.
+JSON lines; every request has an `id` and gets exactly one reply with the same `id` (tag `op`). The first line of each stream is `hello` (types `HelloRequest`/`HelloReply`, the stream header) and carries `format`/`version`. A stream whose first line is not `hello` is a `format` error; `hello` is not a valid later line (`schema`).
 
 | request | contents | reply |
 |---|---|---|
@@ -91,16 +93,17 @@ JSON lines; every request has an `id` and gets exactly one reply with the same `
 | `update` | `task_id`, `flags`, `not_before?`, `escalated?` (replaces them) | `ack` |
 | `remove` | `task_ids` | `ack` |
 | `observe` | `records[]` (history records) | `ack` |
-| `calibration` | `groups[] {rule, version_hash, factor_group?, state, sample, started_at}` (replay) | `ack` |
+| `calibration` | `groups[] {rule, version_hash, factor_group?, state, sample, outstanding, started_at}` (replay; `outstanding` ⊆ `sample` are the sample tasks not collected yet) | `ack` |
 | `pack` | `now`, `running {pending, running}`, `inbox_quiet` | `pack {workers[] {cores, mem_bytes, admission_cores, admission_mem_bytes, walltime_s, reason, tasks[] {task_id, time_limit_s, mem_limit_bytes, admission_mem_bytes, planned_time_s, order}}, changed_predictions[], model_token, state_changes[]}` |
 | `submitted` | `task_ids` | `ack` |
+| `collected` | `task_ids`: collected tasks, whatever their outcome; sent for every collected task of **this run** (rule 5 counts collected sample tasks). Orphans of dead runs are reported only through `observe`, because task ids are not unique across runs | `ack` |
 | `release` | `task_ids`, `not_before?` | `release {unknown}` |
 | `predict` | `features`, `escalated?` | `predict {prediction}` |
 | `shutdown` | | `ack` |
 
-`state_changes` (tag `change`) let the plugin keep its replay mirror without re-implementing the holding rules: `calibration_sampled {rule, version_hash, factor_group?, sample, started_at}`, `calibration_done {rule, version_hash, factor_group?, at}`, `packable_since {task_id, packable_since?}` (absent: no longer packable). The Python `ReplayMirror` applies them and rebuilds the `calibration` replay request.
+`state_changes` (tag `change`) let the plugin keep its replay mirror without re-implementing the holding rules: `calibration_sampled {rule, version_hash, factor_group?, sample, started_at}`, `calibration_done {rule, version_hash, factor_group?, at}`, `packable_since {task_id, packable_since?}` (absent: no longer packable). The Python `ReplayMirror` applies them, tracks `outstanding` from the plugin's `collected` sends (`ReplayMirror.collected`), and rebuilds the `calibration` replay request.
 
-A failed request gets `error {id?, message}` (`id` absent if the line was unreadable). A `prediction` has `time_limit_s`, `mem_limit_bytes`, `planned_time_s`, `admission_mem_bytes`, `time` and `mem` (`{mean, median, sd_log}`), `cold_start`.
+After the `hello` exchange, a failed request gets `error {id?, message}` (`id` absent if the line was unreadable). A failed `hello` gets no reply line: the server reports it on stderr and exits non-zero. So the plugin validates its settings (with the same rules as the server) before it sends them. The memory settings (`shapes[].mem_bytes`, `max_worker_mem_bytes`, `mem_floor_bytes`, `default_mem_bytes`) are whole MiB. A `prediction` has `time_limit_s`, `mem_limit_bytes`, `planned_time_s`, `admission_mem_bytes`, `time` and `mem` (`{mean, median, sd_log}`), `cold_start`.
 
 ## Changing a format
 

@@ -16,7 +16,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 repository = "https://github.com/sebschmi/slurm-lustre-scheduler"
-# No license field yet: the repository has no LICENSE (question for the owner).
+license = "BSD-2-Clause"
 
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }

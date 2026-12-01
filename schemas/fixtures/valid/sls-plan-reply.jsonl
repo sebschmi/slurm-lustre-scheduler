@@ -10,3 +10,4 @@
 {"op":"error","message":"line 12: not JSON"}
 {"op":"error","id":9,"message":"unknown task 13-1"}
 {"op":"ack","id":10}
+{"op":"ack","id":11}

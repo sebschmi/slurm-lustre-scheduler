@@ -11,6 +11,7 @@ mod outcome;
 mod procfs;
 mod sys;
 mod task;
+mod track;
 mod worker;
 
 use std::time::Duration;
@@ -23,7 +24,14 @@ pub const BATCH_FILE_NAME: &str = "batch.json";
 /// Name of the append-only result manifest, inside the worker directory.
 pub const MANIFEST_FILE_NAME: &str = "manifest.jsonl";
 
-/// The directory of the per-task stdout/stderr files (`<task_id>.out|.err`).
+/// The worker's stdout stream, shared by all its tasks (Q8 (ii)).
+pub const OUTPUT_OUT_NAME: &str = "output.out";
+
+/// The worker's stderr stream, shared by all its tasks.
+pub const OUTPUT_ERR_NAME: &str = "output.err";
+
+/// The directory of the per-task stdout/stderr files (`<task_id>.out|.err`),
+/// copied from the streams for failed tasks (or all, `task_output_files`).
 pub const TASKS_DIR_NAME: &str = "tasks";
 
 /// The worker's temporary directory (one per task inside it with
@@ -40,6 +48,18 @@ pub const INTERRUPT_WINDOW: Duration = Duration::from_secs(2);
 /// Test hook: milliseconds the output writer sleeps after each write,
 /// emulating a slow file system.
 pub const TEST_WRITE_DELAY_ENV: &str = "SLS_WORKER_TEST_WRITE_DELAY_MS";
+
+/// Test hook: milliseconds the PSS helper sleeps before each
+/// `smaps_rollup` read, emulating a large process (R1).
+pub const TEST_PSS_DELAY_ENV: &str = "SLS_WORKER_TEST_PSS_DELAY_MS";
+
+/// Test hook: the hard deadline, in seconds after the worker's start,
+/// instead of the walltime's end (a walltime cannot be shorter than the
+/// 60 s admission margin).
+pub const TEST_HARD_DEADLINE_ENV: &str = "SLS_WORKER_TEST_HARD_DEADLINE_S";
+
+/// Test hook: the n-th chunk write (1-based) to the output streams fails.
+pub const TEST_FAIL_WRITE_ENV: &str = "SLS_WORKER_TEST_FAIL_WRITE";
 
 /// The current Unix time in seconds.
 pub(crate) fn now_unix() -> f64 {

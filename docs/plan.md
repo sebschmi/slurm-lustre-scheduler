@@ -1,10 +1,10 @@
 # Implementation plan: slurm-lustre-scheduler
 
-Status: **v9** = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
+Status: **v12** = v9 + Sebastian's answers to Q1–Q10, A1 and I1–I3 (Q9: the worker does not retry tasks itself; retries stay in `plan`, revisit after the pilot) (#3, 2026-12-01). v9 = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
 
 The plan does not change any agreed decision:
 - Where the design is silent, the plan makes a choice, marked **[plan choice]**.
-- Where a design question to Sebastian is pending (#3 Q1–Q9, #5 Q10), the plan uses the recommended option as a provisional default, implemented as a setting, marked **[Qn provisional]**. Parts whose behaviour depends on an open question are implemented and reviewed, but their PR says which defaults are provisional. Sebastian's answer may change a default, not the structure.
+- Where a design question to Sebastian is pending (all answered by 2026-12-01), the plan uses the recommended option as a provisional default, implemented as a setting, marked **[Qn provisional]**. Parts whose behaviour depends on an open question are implemented and reviewed, but their PR says which defaults are provisional. Sebastian's answer may change a default, not the structure.
 - Interpretations of ambiguous design sentences are marked **[interpretation]** and listed in #4/#5.
 
 ## 0. Names and repo layout
@@ -86,14 +86,14 @@ Only then is the inbox drained.
    - Every other job enters the conflict map (§4.3) and the held set, and `plan` gets an `add`.
 2. **Slurm poll**, at most every `slurm_poll_interval` (default 60 s). Run one `squeue --me --noheader -o '%i|%j|%T|%r'` and filter in the plugin on the name prefix `sls-<run-id>-` and on adopted workers' names (R1).
    - A submitted worker that is not listed has ended.
-   - A pending reason in `fatal_pending_reasons` (default `BadConstraints`, `PartitionConfig`, `QOSMax*PerJob*`; these can never resolve) → tombstone the worker, `scancel` it, and report its jobs as errors only once the worker has left squeue [owner acknowledgement requested in #6, since D19 said "never a failure"] (U1, U6).
+   - A pending reason in `fatal_pending_reasons` (default `BadConstraints`, `PartitionConfig`, `QOSMax*PerJob*`; these can never resolve) is fatal [A1 answered 2026-12-01: fatal "for now"], but only after it was seen on at least 2 consecutive polls spanning at least `fatal_pending_min_s` (default 300 s), because Slurm may show such reasons only temporarily. Then the plugin tombstones the worker, `scancel`s it, and reports its jobs as errors once the worker has left squeue. It logs the cancellation at error level in the Snakemake log AND as a `cancelled` event in the run index: the exact pending reason as squeue reported it (and sacct's, if queried), the Slurm job id, the worker name, how long the job had been pending (first and last time the reason was seen), and the affected Snakemake jobs (rule + wildcards / job ids), so that a wrong cancel can be traced.
    - Any other pending reason only means the worker is waiting. That includes `ReqNodeNotAvail`, which appears for maintenance reservations and drained nodes (S5). A reason that persists for more than 1 h is logged once as a warning.
 3. **Collect** each ended worker once (§3.4).
    - Run one batched `sacct --jobs=<ids> -X` for diagnostics.
    - Re-check the jobs blocked by an adopted orphan against the orphan match map (R4).
 4. **Holding decision:** `pack` (§3.5, §4).
 5. **Submit** each planned worker:
-   1. `mkdir` the worker dir and the output/log parent dirs [Q1 provisional];
+   1. `mkdir` the worker dir and the output/log parent dirs, in the main process [Q1 answered 2026-12-01: option (i)];
    2. write `batch.json`;
    3. write `runs/<run-id>/<seq>.tasks.json` (output, log and input paths and `sha256(shellcmd)` per task; kept out of the index, R18);
    4. append `submitting <seq>` to the index and fsync;
@@ -181,7 +181,7 @@ Only then is the inbox drained.
   - event lines: `submitting`, `submitted`, `abandoned`, `collected`, `cancelled`, `adopted <run>/<seq>`, `alive` (heartbeat fallback only), `ended`;
   - each event is one `write()` plus `fsync`.
 - **`runs/<run-id>/<seq>.tasks.json`**: per-task paths and command hash, written before `sbatch`.
-- **`workers/<run-id>/<seq>/`**: `batch.json`, `manifest.jsonl`, `slurm-<id>.out`, the lazily created `tasks/<task_id>.out|.err` [Q8 provisional], and `tmp/`.
+- **`workers/<run-id>/<seq>/`**: `batch.json`, `manifest.jsonl`, `slurm-<id>.out`, `output.out` and `output.err` (one append-only stdout and one stderr stream per worker, shared by all its tasks), `tasks/<task_id>.out|.err` only for failed tasks (or for all tasks with `task_output_files = all`), and `tmp/` [Q8 answered 2026-12-01: option (ii)]. `tmp/` is the worker's TMPDIR [I3 answered 2026-12-01: one per worker]. While the worker runs, only processes on the worker's node write into it (one Lustre client, so its directory lock never moves between nodes). The main process creates the worker dir before `sbatch`, but never creates, reads or deletes anything in `tmp/` while the worker is in squeue; it removes `tmp/` only after collection (retention). Jobs that need their stdout/stderr redirect them into explicit output files in their shell command; the streams are for debugging. No file is ever deleted because it is empty.
   - `tmp/` is one TMPDIR per worker [I3]; the setting `per_task_tmpdir` switches to one per task. The worker empties `tmp/` at exit.
 - **`history/<rule>/<run-id>.jsonl`** and **`history/<rule>/compacted.json`**. The latter is a pointer file naming the current compacted file(s).
 
@@ -221,10 +221,10 @@ Only then is the inbox drained.
    2. `ended recovered_by=<run-id>` in the dead run's index (we hold its claim, so we are its only writer);
    3. `end <dead-id>` in `active.jsonl`.
 7. **History:** observations from orphans collected during recovery are queued and sent to `plan` once it has started (T10). The escalation state of orphan tasks that did not succeed is not recovered; their jobs start from fresh predictions.
-8. **`--rerun-incomplete` is required** [I2]. Orphaned outputs carry incomplete markers, and without the flag Snakemake stops before the plugin starts. The docs say so.
+8. **`--rerun-incomplete` is required** [I2 answered 2026-12-01: avoid it only if cheap; it is not, see #4]. Snakemake checks its incomplete markers in `dag.init()` before any executor exists, and its `incomplete_external_jobid` API is unused, so the plugin cannot act first without editing Snakemake's internal marker files during CLI parsing. The docs and the TSE profile set `rerun-incomplete: true`; at start-up the plugin logs a warning when `dag_settings.force_incomplete` is false, explaining that a restart after a crash needs it.
 
 **Retention.**
-- After collection, and only once the `collected` line is fsynced (T6), the main process unlinks the known files (task files as recorded in the manifest), then rmdirs the known dirs, unless a task failed. If an rmdir fails (for example `tmp/` is not empty because the worker was killed during clean-up), the dir is left in place. Such dirs are counted, and their number is reported at shutdown (S22).
+- After collection, and only once the `collected` line is fsynced (T6), the main process unlinks the known files (batch, manifest, slurm out, the two output streams, and the per-task files recorded in the manifest), then rmdirs the known dirs, unless a task failed. If an rmdir fails (for example `tmp/` is not empty because the worker was killed during clean-up), the dir is left in place. Such dirs are counted, and their number is reported at shutdown (S22).
 - Setting `keep_worker_dirs = never|failed|always`, default `failed`.
 
 **Go-dark.**
@@ -243,8 +243,8 @@ Every JSON document, and the first line of every JSONL file, carries `"format"` 
 - watchdog_interval_s;
 - `memory_events_path` (override for tests);
 - `fsync_interval_s`;
-- `worker_creates_dirs` (Q1, R21);
-- `io_buffer_bytes`.
+- `io_buffer_bytes`;
+- `task_output_files` = `failed` (default) | `all` (Q8).
 
 **`tasks[]`:**
 - `task_id`, `rule`, `kind`, `workdir`;
@@ -275,7 +275,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
 
 **`fallback` kind.**
 - The task is `bash -c <format_job_exec(job)>`, with `--cores <threads>` through an overridden `get_job_args`/`cores`.
-- Each fallback job runs in its own worker [Q6 provisional: sequential batching optional, default off].
+- Each fallback job runs in its own worker by default [Q6 answered 2026-12-01]. The setting `fallback_tasks_per_worker` (default 1 = off) lets one worker run several fallback tasks one after another. For TSE, `compare_ts` should become a local rule or a `shell:` rule (a TSE change for Sebastian).
 - One info message per rule.
 
 **Rules that render `{resources.*}` or `{attempt}` into the command** (D8):
@@ -294,7 +294,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
 2. **Prepare.**
    - `cd workdir`.
    - Delete the old outputs (`rm -rf` for directory outputs) and logs.
-   - Parent dirs exist already [Q1 provisional]. With `worker_creates_dirs`, the worker runs `mkdir -p`.
+   - Parent dirs exist already: the plugin created them [Q1 answered]. The worker only deletes old outputs inside them and never creates directories outside its own worker dir.
    - The time this takes is measured as the task's **overhead**, separately from the task's wall time (R19).
 3. **Spawn.**
    - The worker is a `PR_SET_CHILD_SUBREAPER`.
@@ -302,14 +302,14 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
    - stdin is `/dev/null`.
    - stdout and stderr are pipes created with blocking `pipe2`. Only the **read end** is set to `O_NONBLOCK`; the task's write end stays blocking, so backpressure blocks the task instead of making its writes fail with EAGAIN (S7). A test checks the child's stdout flags.
    - One I/O thread (epoll) reads into bounded per-task buffers (`io_buffer_bytes`, default 1 MiB). A separate writer thread does the file writes. A slow Lustre write never blocks the reader unless a buffer is full (R17).
-   - The files are created on the first byte.
+   - **Output streams** (Q8 (ii)): the writer appends each task's stdout data to the worker's `output.out` and its stderr data to `output.err`, in chunks of up to `io_buffer_bytes`, and records every written chunk as an extent `[offset, length]` of that task. The manifest's `finished`/`interrupted` line lists the task's `stdout_extents` and `stderr_extents` (adjacent extents merged). For a failed task (any outcome other than `ok`), and for every task with `task_output_files = all`, the worker afterwards copies the task's extents into `tasks/<task_id>.out|.err` (created even if empty).
 4. **Process tracking.** One `/proc` scan per watchdog tick (0.5 s) updates the pid→task map:
    - by ppid;
    - a pid reparented to the worker is identified by `SLS_TASK_ID` from `/proc/<pid>/environ`;
    - keyed by (pid, starttime).
 
    An untagged reparented process (environment cleared or unreadable) belongs to no task. It is counted as worker-level memory, which reduces the free memory for admission, logged once, and killed at worker exit.
-5. **Memory:** per task, the sum of `RssAnon + RssShmem + VmSwap` from `/proc/<pid>/status`. Above `mem_limit_bytes`, SIGKILL all pids of the task.
+5. **Memory:** per task, the sum of `RssAnon + RssShmem + VmSwap` from `/proc/<pid>/status` as a cheap first check (an upper bound of PSS); only when that sum exceeds the task's limit, before any kill, the proportional `Pss_Anon + Pss_Shmem + SwapPss` from `/proc/<pid>/smaps_rollup` is used instead, read off the main thread, so copy-on-write pages after fork() are not counted once per process (#13 K1, Q3). The peak is sampled from PSS only occasionally. Above `mem_limit_bytes`, SIGKILL all pids of the task.
 6. **Time:** at `time_limit_s`, SIGTERM all pids of the task, then SIGKILL 10 s later.
 7. **End.**
    - Leftover pids of the task are killed.
@@ -337,7 +337,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
 | `time_limit`, `mem_limit` | Censored observation; re-hold with only that limit ×2 (§5.4). |
 | `oom_killed` | Re-hold without escalation. Censored observation only if peak ≥ the task's own limit. After 2 kernel kills, escalate memory anyway. |
 | `interrupted`, `not_started`, missing | Re-hold unchanged. A censored time observation if it was interrupted (D3). After 2 interruptions the task gets its own worker sized to its kill limit; after `max_interruptions` (default 3), error. |
-| `error*` | `report_job_error(job_info, aux_logs=[existing task files])`. |
+| `error*` | `report_job_error(job_info, aux_logs=[the task's per-task files])`. |
 | torn or unparseable manifest | Tasks without a valid end line count as interrupted. |
 
 ### 3.5 `plan` protocol (JSON lines, request ids, incremental)
@@ -378,15 +378,15 @@ Records are deduplicated on read by (run_id, worker, task_id).
 | 2 | Hold time | the oldest packable age ≥ `hold_time` (30 s) |
 | 3 | Nothing more can arrive (D12) | no worker of ours is queued or running, and `inbox_quiet` |
 | 4 | Long run | planned × slack + 360 s > `target_worker_time` → its own worker; it bypasses calibration |
-| 5 | Calibration [Q3 provisional] | see below |
+| 5 | Calibration [Q3 answered 2026-12-01: adopted] | see below |
 
 **Rule 5 in detail.** Setting `calibration_runs`, default 20; 0 disables the rule.
 - When a (rule, factor group) of the current version has fewer than `calibration_runs` observations, the plugin draws one sample of `calibration_runs` packable jobs of the group, once per run, after its first `hold_time`.
-- The sample goes into short workers.
+- The sample goes into **one** short worker (Q3 answer), split only if it cannot fit into one worker's capacity.
 - The rest of the group waits until the sample is collected (censored, failed or interrupted results count as collected) or until `calibration_max_wait` (20 min) has passed.
 - When calibration completes, the plugin logs one info message.
 
-**What is packed** [I1]: rules 1–3 pack all packable jobs; rule 4 submits the long run only; rule 5 submits the sample only.
+**What is packed** [I1 confirmed 2026-12-01]: rules 1–3 pack all packable jobs; rule 4 submits the long run only; rule 5 submits the sample only. Rule 1 is judged per pool (shell tasks and fallback tasks separately) [plan choice, #16].
 
 **Logging:**
 - one info message per worker (Slurm id, runs, cores, memory, time limit, triggering rule);
@@ -395,10 +395,10 @@ Records are deduplicated on read by (run_id, worker, task_id).
 - otherwise only the messages the design lists.
 
 ### 4.2 Packing (sls-pack)
-- **Planned time:** the predicted mean exp(mu + sd²/2) [Q4 provisional] plus the rule's mean overhead (§5.1).
-- **Admission memory:** the kill limit [Q5 provisional].
+- **Planned time** (packing and walltime): the predicted mean exp(mu + sd²/2) [Q4 answered 2026-12-01; default `plan_time_statistic = mean`] plus the rule's mean overhead (§5.1).
+- **Admission memory:** the kill limit (the 0.8 memory quantile); `--mem` is sized to the kill limits of the tasks planned to run at the same time [Q5 answered 2026-12-01: option (i)].
 - **Fill.**
-  - Tasks are taken in planned core-seconds, largest first.
+  - Tasks are taken in median core-seconds, largest first (the median is used only for ordering, Q4); sizes and walltimes use the mean.
   - The worker's admission is simulated with the shared `admission` function (R5, S3). Its capacity:
     - cores = max(the shape's cores, the largest threads in the worker);
     - memory = C, as defined under memory accounting below (W5).
@@ -406,7 +406,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
   - Every task that is not a long run fits into an empty worker.
   - **Cost** (S20): the simulation is not re-run after each added task. While the core-seconds lower bound of the makespan is below 90 % of the target, tasks are added without simulating. After that, the plugin bisects on the number of tasks. Each worker therefore needs O(n log n) simulations at most.
 - **Worker size.**
-  - Cores: the capacity for full workers. A partial last worker shrinks to max(largest threads, the simulated peak of concurrent cores).
+  - Cores: max(largest threads, the simulated peak of concurrent cores) for every worker; cores that admission can never use are not requested (#16 P5-3).
   - **Memory accounting** (S15, T4):
     - `worker_overhead` = 512 MiB + min(tasks, cores) × 2 × `io_buffer_bytes` + 3 % of the admission memory, at most `max_worker_overhead` (4 GiB + 3 % of 500 GiB = 19 GiB).
     - Every per-task kill limit `mem_limit_bytes` and `admission_mem_bytes` is rounded **up** to whole MiB, then clamped to the cap (#12 H1).
@@ -414,10 +414,10 @@ Records are deduplicated on read by (run_id, worker, task_id).
     - The worker-level `admission_mem_bytes` = the simulated peak P ≤ C, a whole number of MiB. P is exact for first-fit. `admission_cores` likewise. Both are returned by `pack` (U7) and written into `batch.json`.
     - The actual `worker_overhead` is computed from P and the task count, and is used only for `--mem`.
     - `--mem` = P + `worker_overhead`, emitted in MiB (Slurm's G is GiB), at most 500 GiB (U9).
-- **`max_tasks_per_worker`** [Q10 provisional, default 2000] (R18).
+- **`max_tasks_per_worker`** default 2000 [Q10 answered 2026-12-01] (R18).
 - **Walltime.**
   - Normal workers: makespan × slack + 360 s, rounded up to whole minutes.
-  - Long runs: kill limit + grace + 60 s, capped at `max_walltime` (11 h 30 min) [Q7 provisional].
+  - Long runs: kill limit + grace + 60 s, capped at `max_walltime` (11 h 30 min) [Q7 answered 2026-12-01: option (i)]; a run that hits the cap is reported as an error with a clear message.
 - **Caps.**
   - Initial limits are clamped to 500 GiB minus `max_worker_overhead` (T4), and to the **task time cap** = `max_walltime` − grace − 60 s − `term_lead` (S4). A task at the cap therefore hits its own limit (`time_limit`) before the worker's walltime ends.
   - Only an escalated limit beyond a cap, or a hit at the cap, produces an error. Such runs are never moved to other nodes.
@@ -434,7 +434,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
   - Read dirs: the parents of inputs, plus `directory()` inputs as subtrees.
   - Paths are made absolute and normalized lexically, never with `realpath`.
 - **Index:** sorted sets of dirs and of subtree roots, with range queries.
-- **What conflicts:** write–write and read–write. A job never conflicts with itself. Rules listed in `shared_dirs_ok` are exempt [Q2 provisional].
+- **What conflicts:** write–write and read–write. A job never conflicts with itself. There is no per-rule opt-out [Q2 answered 2026-12-01: keep the rule strictly]. The docs state that layouts such as `logs/{rule}/{sample}.log` or a flat `results/{sample}.x` must not be used on Lustre: the conflict rule serializes them.
 - **Bookkeeping.**
   - A job enters the map when it is drained and leaves when it is collected, or when it is reported as an error.
   - Adopted orphans enter the map first.
@@ -474,6 +474,9 @@ Records are deduplicated on read by (run_id, worker, task_id).
   2. mu = mean residual;
   3. the param-set blocks in a fixed order (mains in column order, then pairs in lexicographic order, then `u`), each effect_l = Σ(partial resid)_l / (n_l + σ²/τ²_block);
   4. `b`, `c`, `d`, `v` (cell level).
+  5. Recentring (#15 O4): each block's mean effect over its seen levels is moved into mu. This changes no fitted value and no τ², and it has the same fixed point; it only speeds up convergence.
+- **E-step second moment** (#15 O3): imputed censored values add var·Var[Z | Z > a] to the second moment, so they enter σ² (correct EM).
+- **Missing values** (#15 O2): a kernel OOM kill below the run's own limit is a missing memory value. Counts are kept per target. A target with no observations at all falls back to the cold-start values.
 - **τ²_block** = max(var(m_l) − mean_l(σ²/n_l), 1e-4), re-estimated each sweep (T3).
   - m_l is the raw (unshrunk) mean **partial** residual of level l, with the block's own current effect added back.
   - var is the unweighted variance over the levels with ddof = 1. A block with a single level uses τ² = 1e-2 (as models.py) (U8).
@@ -481,6 +484,8 @@ Records are deduplicated on read by (run_id, worker, task_id).
 - **Noise σ²** = max(0.05, the pooled within-cell variance when the cells provide ≥ 100 within-cell degrees of freedom, else the variance of the final residuals) (S17).
 - **Convergence:** max |Δ| < 1e-8, or 200 sweeps.
 - **Versions** are ordered by first-seen time. The `v` block is shrunk like the others; there is no reference level. Its prior is `tau2_v = max(mean squared consecutive difference of the version effects, 0.25)`, as in models.py:114.
+- **Young versions** (#15): while the newest version of a factor group has fewer than 200 runs, its runs are held out of the fit and only calibrate it against the model fitted without them (censored calibration runs are imputed Tobit-style). Without this, the cell blocks absorb the version shift and coverage drops.
+- **Convergence** is tested on the fitted values, tolerance 1e-6 (#15).
 - **Calibration** of a new version and its heterogeneity term follow eval report §6 exactly. The residuals are those of the new version's records against the model without v.
 
 **Prediction:**

@@ -1,13 +1,5 @@
 {
   "$defs": {
-    "AdmissionMemory": {
-      "description": "The memory per task used for admission (Q5).",
-      "enum": [
-        "limit",
-        "median"
-      ],
-      "type": "string"
-    },
     "CalibrationGroup": {
       "additionalProperties": false,
       "description": "Rule 5: the calibration state of one (rule, version, factor group).",
@@ -17,6 +9,13 @@
             "string",
             "null"
           ]
+        },
+        "outstanding": {
+          "description": "The sampled tasks not collected yet (see the `collected` request).",
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
         },
         "rule": {
           "type": "string"
@@ -45,6 +44,7 @@
         "version_hash",
         "state",
         "sample",
+        "outstanding",
         "started_at"
       ],
       "type": "object"
@@ -388,172 +388,6 @@
       },
       "type": "object"
     },
-    "PlanSettings": {
-      "additionalProperties": false,
-      "description": "The packing and prediction settings `hello` passes (plan §3.5, §4, §5).",
-      "properties": {
-        "admission_memory": {
-          "$ref": "#/$defs/AdmissionMemory"
-        },
-        "calibration_max_wait_s": {
-          "format": "double",
-          "type": "number"
-        },
-        "calibration_runs": {
-          "description": "Rule 5 (Q3): 0 disables calibration.",
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "cold_start_runtime_s": {
-          "format": "double",
-          "type": "number"
-        },
-        "default_mem_bytes": {
-          "description": "Snakemake's default `mem_mb`, for jobs without memory.",
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "fallback_tasks_per_worker": {
-          "description": "Q6: fallback tasks per worker; 1 (the default) gives every fallback\njob its own worker, more batches them sequentially.",
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "grace_s": {
-          "format": "double",
-          "type": "number"
-        },
-        "hold_time_s": {
-          "format": "double",
-          "type": "number"
-        },
-        "io_buffer_bytes": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_limit_retries": {
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_tasks_per_worker": {
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_walltime_s": {
-          "format": "double",
-          "type": "number"
-        },
-        "max_worker_cores": {
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_worker_mem_bytes": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "max_worker_overhead_bytes": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "mem_floor_bytes": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "mem_quantile": {
-          "format": "double",
-          "type": "number"
-        },
-        "plan_time_statistic": {
-          "$ref": "#/$defs/PlanTimeStatistic"
-        },
-        "shapes": {
-          "description": "At least one shape.",
-          "items": {
-            "$ref": "#/$defs/WorkerShape"
-          },
-          "type": "array"
-        },
-        "slack": {
-          "format": "double",
-          "type": "number"
-        },
-        "target_worker_time_s": {
-          "format": "double",
-          "type": "number"
-        },
-        "term_lead_s": {
-          "format": "double",
-          "type": "number"
-        },
-        "time_floor_s": {
-          "format": "double",
-          "type": "number"
-        },
-        "time_quantile": {
-          "format": "double",
-          "type": "number"
-        },
-        "walltime_extra_s": {
-          "description": "Added to the planned makespan (360 s = grace + 60 s).",
-          "format": "double",
-          "type": "number"
-        },
-        "worker_overhead_base_bytes": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "hold_time_s",
-        "target_worker_time_s",
-        "slack",
-        "walltime_extra_s",
-        "shapes",
-        "max_worker_cores",
-        "max_worker_mem_bytes",
-        "max_walltime_s",
-        "max_tasks_per_worker",
-        "fallback_tasks_per_worker",
-        "grace_s",
-        "term_lead_s",
-        "worker_overhead_base_bytes",
-        "max_worker_overhead_bytes",
-        "io_buffer_bytes",
-        "time_quantile",
-        "mem_quantile",
-        "time_floor_s",
-        "mem_floor_bytes",
-        "calibration_runs",
-        "calibration_max_wait_s",
-        "plan_time_statistic",
-        "admission_memory",
-        "cold_start_runtime_s",
-        "default_mem_bytes",
-        "max_limit_retries"
-      ],
-      "type": "object"
-    },
     "PlanTask": {
       "additionalProperties": false,
       "description": "A task as `add` hands it to the co-process.",
@@ -605,14 +439,6 @@
         "flags"
       ],
       "type": "object"
-    },
-    "PlanTimeStatistic": {
-      "description": "The statistic of the predicted runtime used to fill workers (Q4).",
-      "enum": [
-        "mean",
-        "median"
-      ],
-      "type": "string"
     },
     "RunId": {
       "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
@@ -681,83 +507,11 @@
       "description": "worker name (sls-<run-id>-<seq>)",
       "pattern": "^sls-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}-(0|[1-9][0-9]*)$",
       "type": "string"
-    },
-    "WorkerShape": {
-      "additionalProperties": false,
-      "description": "A worker shape: the default size of a full worker.",
-      "properties": {
-        "cores": {
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "mem_bytes": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "cores",
-        "mem_bytes"
-      ],
-      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "A request line (plugin → `plan --serve`).",
+  "description": "A request line after `hello` (plugin → `plan --serve`).",
   "oneOf": [
-    {
-      "additionalProperties": false,
-      "description": "The first request; answered with versions.",
-      "properties": {
-        "format": {
-          "const": "sls-plan-request",
-          "type": "string"
-        },
-        "id": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "op": {
-          "const": "hello",
-          "type": "string"
-        },
-        "plugin_version": {
-          "type": "string"
-        },
-        "run_id": {
-          "$ref": "#/$defs/RunId",
-          "description": "The current run."
-        },
-        "settings": {
-          "$ref": "#/$defs/PlanSettings"
-        },
-        "state_dir": {
-          "description": "The plugin's absolute state dir (`.snakemake/slurm-lustre/`),\nwhere the co-process finds `history/`.",
-          "type": "string"
-        },
-        "version": {
-          "const": 1,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "op",
-        "format",
-        "version",
-        "id",
-        "plugin_version",
-        "state_dir",
-        "run_id",
-        "settings"
-      ],
-      "type": "object"
-    },
     {
       "additionalProperties": false,
       "description": "New held tasks (or the replay of held and submitting tasks).",
@@ -981,6 +735,34 @@
     },
     {
       "additionalProperties": false,
+      "description": "These tasks were collected (whatever their outcome); rule 5 counts\ncollected sample tasks. Sent for every collected task of this run\nonly: orphans of dead runs are reported through `observe`, because\ntask ids are not unique across runs.",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "collected",
+          "type": "string"
+        },
+        "task_ids": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "task_ids"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
       "description": "Back to held (the worker was abandoned).",
       "properties": {
         "id": {
@@ -1070,5 +852,5 @@
       "type": "object"
     }
   ],
-  "title": "sls-plan-request: one request line"
+  "title": "sls-plan-request: a request line after hello"
 }

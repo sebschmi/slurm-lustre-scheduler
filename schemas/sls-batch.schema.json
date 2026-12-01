@@ -106,7 +106,7 @@
           "type": "array"
         },
         "mem_limit_bytes": {
-          "description": "The kill limit for the task's memory (RssAnon + RssShmem + VmSwap).",
+          "description": "The kill limit for the task's memory (RssAnon + RssShmem + VmSwap);\na whole number of MiB (producers round up).",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -194,6 +194,21 @@
         {
           "const": "fallback",
           "description": "A Snakemake call that runs this one job (`run:`, `script:`, …).",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskOutputFiles": {
+      "description": "Which tasks get per-task output files.",
+      "oneOf": [
+        {
+          "const": "failed",
+          "description": "Tasks with any outcome other than `ok`.",
+          "type": "string"
+        },
+        {
+          "const": "all",
+          "description": "Every task.",
           "type": "string"
         }
       ]
@@ -295,6 +310,17 @@
             "number",
             "null"
           ]
+        },
+        "task_output_files": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskOutputFiles"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Which tasks get `tasks/<task_id>.out|.err` copied from the worker's\noutput streams (Q8 (ii)); default `failed`."
         },
         "term_lead_kill_delay_s": {
           "description": "Delay between SIGTERM and SIGKILL at walltime − `term_lead_s`\n(default [`WorkerSpec::DEFAULT_TERM_LEAD_KILL_DELAY_S`]).",

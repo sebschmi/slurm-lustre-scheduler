@@ -306,42 +306,8 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "A reply line (`plan --serve` → plugin).",
+  "description": "A reply line after `hello` (`plan --serve` → plugin).",
   "oneOf": [
-    {
-      "additionalProperties": false,
-      "properties": {
-        "binary_version": {
-          "type": "string"
-        },
-        "format": {
-          "const": "sls-plan-reply",
-          "type": "string"
-        },
-        "id": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "op": {
-          "const": "hello",
-          "type": "string"
-        },
-        "version": {
-          "const": 1,
-          "type": "integer"
-        }
-      },
-      "required": [
-        "op",
-        "format",
-        "version",
-        "id",
-        "binary_version"
-      ],
-      "type": "object"
-    },
     {
       "additionalProperties": false,
       "description": "The predictions of the added tasks.",
@@ -518,5 +484,5 @@
       "type": "object"
     }
   ],
-  "title": "sls-plan-reply: one reply line"
+  "title": "sls-plan-reply: a reply line after hello"
 }
