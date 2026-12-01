@@ -500,12 +500,19 @@ dependencies = [
 [[package]]
 name = "sls-worker"
 version = "0.1.0"
+dependencies = [
+ "libc",
+ "sls-admission",
+ "sls-schema",
+ "tempfile",
+]
 
 [[package]]
 name = "slurm-lustre-scheduler"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "libc",
  "serde_json",
  "sls-pack",
  "sls-predict",

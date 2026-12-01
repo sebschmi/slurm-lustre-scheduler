@@ -378,6 +378,13 @@ class WorkerSpec(_Record):
     worker_creates_dirs: bool
     per_task_tmpdir: bool
     io_buffer_bytes: U64
+    kill_delay_s: float | None = None
+    term_lead_kill_delay_s: float | None = None
+    sigterm_wait_s: float | None = None
+
+    DEFAULT_KILL_DELAY_S: ClassVar[float] = 10.0
+    DEFAULT_TERM_LEAD_KILL_DELAY_S: ClassVar[float] = 15.0
+    DEFAULT_SIGTERM_WAIT_S: ClassVar[float] = 20.0
 
     def validate(self) -> None:
         expected = WorkerName.make(self.run_id, self.seq)
@@ -414,6 +421,9 @@ class WorkerSpec(_Record):
             _path("memory_events_path", self.memory_events_path)
         if self.io_buffer_bytes == 0:
             raise ValueError("io_buffer_bytes must be >= 1")
+        _opt_seconds("kill_delay_s", self.kill_delay_s)
+        _opt_seconds("term_lead_kill_delay_s", self.term_lead_kill_delay_s)
+        _opt_seconds("sigterm_wait_s", self.sigterm_wait_s)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -434,6 +444,7 @@ class Task(_Record):
     script_file: str | None = None
     env_set: dict[str, str]
     env_unset: list[str]
+    env_prepend: dict[str, str] | None = None
     outputs: list[Output]
     logs: list[str]
     threads: U32
@@ -442,6 +453,20 @@ class Task(_Record):
     time_limit_s: float
     planned_time_s: float
     order: U32
+
+    def _validate_env(self) -> None:
+        for key, value in self.env_set.items():
+            _env_name(key)
+            _no_nul("env_set value", value)
+        for key in self.env_unset:
+            _env_name(key)
+            if key in self.env_set:
+                raise ValueError(f"{key} is both in env_set and env_unset")
+        for key, value in (self.env_prepend or {}).items():
+            _env_name(key)
+            _no_nul("env_prepend value", value)
+            if key in self.env_set or key in self.env_unset:
+                raise ValueError(f"{key} is in env_prepend and in env_set or env_unset")
 
     def validate_in(self, worker: WorkerSpec) -> None:
         _nonempty("rule", self.rule)
@@ -455,13 +480,7 @@ class Task(_Record):
             _path("script_file", self.script_file)
         else:
             raise ValueError("exactly one of args and script_file must be given")
-        for key, value in self.env_set.items():
-            _env_name(key)
-            _no_nul("env_set value", value)
-        for key in self.env_unset:
-            _env_name(key)
-            if key in self.env_set:
-                raise ValueError(f"{key} is both in env_set and env_unset")
+        self._validate_env()
         for output in self.outputs:
             _path("outputs.path", output.path)
         for log in self.logs:

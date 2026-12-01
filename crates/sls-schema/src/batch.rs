@@ -7,9 +7,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
-    check_absolute_path, check_no_nul, check_nonempty, check_path, check_positive_seconds,
-    check_seconds, check_unique, check_whole_mib, check_whole_minutes, check_whole_seconds,
-    deserialize_unique_map, format_tag, Enveloped, Format, RunId, TaskId, Validate, WorkerName, V1,
+    check_absolute_path, check_no_nul, check_nonempty, check_opt_seconds, check_path,
+    check_positive_seconds, check_seconds, check_unique, check_whole_mib, check_whole_minutes,
+    check_whole_seconds, deserialize_unique_map, format_tag, Enveloped, Format, RunId, TaskId,
+    Validate, WorkerName, V1,
 };
 
 format_tag!(
@@ -70,6 +71,44 @@ pub struct WorkerSpec {
     pub per_task_tmpdir: bool,
     /// The bound of each per-task stdout/stderr buffer.
     pub io_buffer_bytes: u64,
+    /// Delay between SIGTERM and SIGKILL at a task's time limit (default
+    /// [`WorkerSpec::DEFAULT_KILL_DELAY_S`]; tests scale it down).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_delay_s: Option<f64>,
+    /// Delay between SIGTERM and SIGKILL at walltime − `term_lead_s`
+    /// (default [`WorkerSpec::DEFAULT_TERM_LEAD_KILL_DELAY_S`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term_lead_kill_delay_s: Option<f64>,
+    /// After a SIGTERM to the worker, how long it waits for its tasks before
+    /// SIGKILL (default [`WorkerSpec::DEFAULT_SIGTERM_WAIT_S`], below Slurm's
+    /// KillWait of 30 s).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sigterm_wait_s: Option<f64>,
+}
+
+impl WorkerSpec {
+    /// Plan §3.3 step 6.
+    pub const DEFAULT_KILL_DELAY_S: f64 = 10.0;
+    /// Plan §3.3 step 9.
+    pub const DEFAULT_TERM_LEAD_KILL_DELAY_S: f64 = 15.0;
+    /// Plan §3.3 step 9.
+    pub const DEFAULT_SIGTERM_WAIT_S: f64 = 20.0;
+
+    /// `kill_delay_s` or its default.
+    pub fn kill_delay(&self) -> f64 {
+        self.kill_delay_s.unwrap_or(Self::DEFAULT_KILL_DELAY_S)
+    }
+
+    /// `term_lead_kill_delay_s` or its default.
+    pub fn term_lead_kill_delay(&self) -> f64 {
+        self.term_lead_kill_delay_s
+            .unwrap_or(Self::DEFAULT_TERM_LEAD_KILL_DELAY_S)
+    }
+
+    /// `sigterm_wait_s` or its default.
+    pub fn sigterm_wait(&self) -> f64 {
+        self.sigterm_wait_s.unwrap_or(Self::DEFAULT_SIGTERM_WAIT_S)
+    }
 }
 
 /// How a task's command was built (plan §3.2).
@@ -118,6 +157,17 @@ pub struct Task {
     pub env_set: BTreeMap<String, String>,
     /// Variables to remove.
     pub env_unset: Vec<String>,
+    /// Variables to prefix, as a `:`-separated search path: the worker sets
+    /// `NAME=<value>:<inherited value>`, or `NAME=<value>` if the variable is
+    /// unset or empty in the worker's environment. Used for a conda env's
+    /// `PATH` (`{"PATH": "<env>/bin"}`), whose inherited value is known only
+    /// on the compute node. Values are literal.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_opt_unique_map",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub env_prepend: Option<BTreeMap<String, String>>,
     pub outputs: Vec<Output>,
     pub logs: Vec<String>,
     pub threads: u32,
@@ -184,6 +234,9 @@ impl Validate for WorkerSpec {
         if self.io_buffer_bytes == 0 {
             return Err("io_buffer_bytes must be >= 1".into());
         }
+        check_opt_seconds("kill_delay_s", self.kill_delay_s)?;
+        check_opt_seconds("term_lead_kill_delay_s", self.term_lead_kill_delay_s)?;
+        check_opt_seconds("sigterm_wait_s", self.sigterm_wait_s)?;
         Ok(())
     }
 }
@@ -211,6 +264,15 @@ impl Task {
             check_env_name(key)?;
             if self.env_set.contains_key(key) {
                 return Err(format!("{key} is both in env_set and env_unset"));
+            }
+        }
+        for (key, value) in self.env_prepend.iter().flatten() {
+            check_env_name(key)?;
+            check_no_nul("env_prepend value", value)?;
+            if self.env_set.contains_key(key) || self.env_unset.contains(key) {
+                return Err(format!(
+                    "{key} is in env_prepend and in env_set or env_unset"
+                ));
             }
         }
         for output in &self.outputs {
@@ -243,6 +305,15 @@ impl Task {
         check_seconds("planned_time_s", self.planned_time_s)?;
         Ok(())
     }
+}
+
+/// `deserialize_unique_map` for an optional map (`null` is `None`).
+fn deserialize_opt_unique_map<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Unique(#[serde(deserialize_with = "deserialize_unique_map")] BTreeMap<String, String>);
+    Ok(Option::<Unique>::deserialize(d)?.map(|u| u.0))
 }
 
 /// An environment variable name: not empty, no `=` and no NUL.

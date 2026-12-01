@@ -20,6 +20,7 @@ sls-predict.workspace = true
 sls-pack.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 

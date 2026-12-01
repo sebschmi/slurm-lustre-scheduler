@@ -101,6 +101,9 @@ fn main() -> ExitCode {
             dry_run,
             files,
         } => import_history(state_dir, *dry_run, files),
+        Command::Run { worker_dir } => {
+            ExitCode::from(u8::try_from(sls_worker::run(worker_dir)).unwrap_or(1))
+        }
         _ => {
             eprintln!(
                 "slurm-lustre-scheduler {}: not implemented yet",

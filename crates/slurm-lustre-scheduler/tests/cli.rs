@@ -25,7 +25,6 @@ fn stub_subcommands_exit_with_ex_unavailable() {
     for args in [
         &["plan", "--serve"][..],
         &["plan", "--serve", "--no-history"][..],
-        &["run", "worker-dir"][..],
     ] {
         let output = binary().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(EXIT_NOT_IMPLEMENTED), "{args:?}");

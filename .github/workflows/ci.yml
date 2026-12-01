@@ -64,6 +64,13 @@ jobs:
       - run: pytest
         env:
           PYTHONPATH: python
+      # The fake Slurm used by the integration tests (tests/fake-slurm,
+      # standard library only): type check and self-tests (about 100 s).
+      - name: Fake Slurm (mypy, self-tests)
+        working-directory: tests/fake-slurm
+        run: |
+          mypy --strict --python-version 3.11 fake_slurm conftest.py test_*.py
+          pytest -p no:cacheprovider .
 
   wheel-build:
     name: Wheel (manylinux_2_34)
