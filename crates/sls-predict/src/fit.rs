@@ -415,6 +415,15 @@ impl State {
             .sum()
     }
 
+    /// The fitted value of every cell: mu + param-set part + cell part.
+    fn fitted_cells(&self, st: &Structure) -> Vec<f64> {
+        self.g_cell
+            .iter()
+            .zip(&st.cell_ps)
+            .map(|(g, &p)| self.mu + self.f_ps[p as usize] + g)
+            .collect()
+    }
+
     /// One sweep; returns the largest change of mu or an effect.
     fn sweep(&mut self, st: &Structure) -> f64 {
         let np = st.ps_blocks.len();
@@ -659,9 +668,27 @@ fn fit_target(
     }
     let mut sweeps = 0;
     let mut converged = false;
+    let mut fitted = s.fitted_cells(st);
+    let trace = std::env::var_os("SLS_FIT_TRACE").is_some();
     while sweeps < opts.max_sweeps {
-        let delta = s.sweep(st);
+        let param_delta = s.sweep(st);
         sweeps += 1;
+        // Convergence is judged on the fitted values (what predictions use):
+        // the effects of nested blocks can trade a constant between each
+        // other for hundreds of sweeps without changing any fitted value.
+        let now = s.fitted_cells(st);
+        let delta = now
+            .iter()
+            .zip(&fitted)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        fitted = now;
+        if trace {
+            eprintln!(
+                "{target:?} sweep {sweeps}: max |change| fitted {delta:e}, parameters {param_delta:e}, sigma2 {}",
+                s.sigma2
+            );
+        }
         if !opts.fixed_sweeps && delta < opts.tol {
             converged = true;
             break;
