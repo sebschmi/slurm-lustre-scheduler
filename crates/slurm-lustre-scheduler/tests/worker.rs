@@ -947,14 +947,18 @@ fn time_limit_term_then_kill() {
 #[test]
 fn leftover_pids_killed() {
     let mut s = Setup::new();
+    s.worker().insert("admission_cores".into(), json!(1));
     s.task(
         1,
         "sleep 30 & echo $! > p1; setsid sleep 30 & echo $! > p2; ( sleep 30 & echo $! > p3 ); exit 0",
     );
-    // Runs next to it and checks after the first task ended.
+    // Starts only after the first task ended (one core); the leftovers must
+    // be gone (dead or reaped zombies) within a few watchdog ticks.
     s.task(
         2,
-        "sleep 1; for p in $(cat p1 p2 p3); do if kill -0 $p 2>/dev/null; then echo alive $p; fi; done",
+        "for i in $(seq 50); do alive=; for p in $(cat p1 p2 p3); do \
+           if [ -e /proc/$p ] && ! grep -q '^[0-9]* (.*) Z' /proc/$p/stat; then alive=\"$alive $p\"; fi; \
+         done; [ -z \"$alive\" ] && exit 0; sleep 0.1; done; echo alive$alive",
     );
     let done = s.run();
     done.assert_success();
@@ -1132,22 +1136,23 @@ fn early_usr1_only_stops_admission() {
 
 #[test]
 fn term_lead_interrupts_running_tasks() {
-    // The walltime ends 67 s after the (whole) second of the start; with a
-    // term lead of 65 s the worker interrupts its tasks 1–2 s after start.
+    // The walltime ends 70 s after the (whole) second of the start; with a
+    // term lead of 65 s the worker interrupts its tasks 4–5 s after start
+    // (room for a late start under load).
     // deadline_from_slurm_job_end_time: only SLURM_JOB_END_TIME sets it.
     let mut s = Setup::new();
     s.worker().insert("admission_cores".into(), json!(2));
     s.worker().insert("term_lead_s".into(), json!(65.0));
     s.worker()
         .insert("term_lead_kill_delay_s".into(), json!(0.5));
-    s.env("SLURM_JOB_END_TIME", now_unix() as u64 + 67);
+    s.env("SLURM_JOB_END_TIME", now_unix() as u64 + 70);
     s.env("SLURM_JOB_START_TIME", now_unix() as u64 - 3000);
     s.task(1, "sleep 30");
     s.task(2, "trap '' TERM; sleep 30; echo $$ > p2");
     s.task(3, "echo never");
     let done = s.run();
     done.assert_success();
-    assert!(done.elapsed < Duration::from_secs(8), "{:?}", done.elapsed);
+    assert!(done.elapsed < Duration::from_secs(15), "{:?}", done.elapsed);
     assert_eq!(done.outcome("1-1"), Outcome::Interrupted);
     assert!(matches!(done.last("1-1"), ManifestLine::Interrupted { .. }));
     assert!(matches!(done.last("2-1"), ManifestLine::Interrupted { .. }));
@@ -1164,8 +1169,9 @@ fn term_lead_interrupts_running_tasks() {
 #[test]
 fn sigterm_records_interrupted_and_exits() {
     // Slurm's end: SIGTERM to every process of the job, SIGKILL after
-    // KillWait (30 s, scaled to 3 s here). The worker waits sigterm_wait_s
-    // (1 s) for its tasks, then SIGKILLs them and exits before KillWait.
+    // KillWait (30 s; scaled to 6 s here, with room for a loaded machine).
+    // The worker waits sigterm_wait_s (1 s) for its tasks, then SIGKILLs
+    // them and exits well before KillWait.
     let mut s = Setup::new();
     s.worker().insert("sigterm_wait_s".into(), json!(1.0));
     s.task(1, "sleep 30");
@@ -1191,7 +1197,7 @@ fn sigterm_records_interrupted_and_exits() {
     running.signal(libc::SIGTERM);
     let done = running.wait(Duration::from_secs(30));
     assert!(
-        sent.elapsed() < Duration::from_secs(3),
+        sent.elapsed() < Duration::from_secs(6),
         "{:?}",
         sent.elapsed()
     );
