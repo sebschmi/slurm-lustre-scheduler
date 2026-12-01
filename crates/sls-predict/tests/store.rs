@@ -1,0 +1,231 @@
+//! History store (plan §5.3), import-history and the multi-rule predictor.
+
+mod common;
+
+use std::fs;
+use std::io::Write;
+
+use common::{record, run_id, Rng};
+use sls_predict::import::{records_from_csv, write_imported};
+use sls_predict::store::{
+    compact, read_pointer, read_rule_history, run_file_name, COMPACTED_POINTER,
+};
+use sls_predict::{FitOptions, PredictSettings, Predictor};
+use sls_schema::history::HistoryRecord;
+use sls_schema::jsonl::to_line;
+use sls_schema::protocol::{ColdStartResources, Features};
+use sls_schema::{RunId, TaskId, WorkerName};
+
+fn write_records(path: &std::path::Path, records: &[HistoryRecord], torn_tail: bool) {
+    let mut f = fs::File::create(path).unwrap();
+    for r in records {
+        f.write_all(&to_line(r)).unwrap();
+    }
+    if torn_tail {
+        f.write_all(b"{\"format\":\"sls-hist").unwrap();
+    }
+}
+
+fn of_run(r: &HistoryRecord, run: &RunId, task: u64) -> HistoryRecord {
+    let mut r = r.clone();
+    r.run_id = run.clone();
+    r.worker = WorkerName::new(run, 0);
+    r.task_id = TaskId::new(task, 1);
+    r
+}
+
+#[test]
+fn reading_is_tolerant_and_deduplicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_a = RunId::from_parts(1_800_000_000, 1);
+    let run_b = RunId::from_parts(1_800_000_100, 2);
+    let missing = RunId::from_parts(1_800_000_200, 3);
+    let base = record(1, &[("a", "x")], None, "v1", 1.0, 2.0, 1 << 20);
+    let a: Vec<_> = (0..3).map(|i| of_run(&base, &run_a, i)).collect();
+    let b: Vec<_> = (0..2).map(|i| of_run(&base, &run_b, i)).collect();
+    write_records(&dir.path().join(run_file_name(&run_a)), &a, true);
+    write_records(&dir.path().join(run_file_name(&run_b)), &b, false);
+    // run_b's records are also in a compacted file (as after a crash
+    // between rename and unlink): read once.
+    let writer = RunId::from_parts(1_800_000_300, 4);
+    sls_predict::store::add_compacted_file(dir.path(), "r", "compacted-x", &b, &writer, 9.0)
+        .unwrap();
+    let (records, report) = read_rule_history(dir.path(), &[run_a.clone(), run_b, missing]);
+    assert_eq!(records.len(), 5);
+    assert_eq!(report.files, 3);
+    assert_eq!(report.missing, 1);
+    assert_eq!(report.torn_lines, 1);
+    assert_eq!(report.duplicates, 2);
+    assert!(report.bad_files.is_empty());
+    // Run files first: their records come before the compacted ones.
+    assert_eq!(records[0].run_id, run_a);
+}
+
+#[test]
+fn compaction_merges_drops_old_versions_and_retires() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let runs: Vec<RunId> = (0..4)
+        .map(|i| RunId::from_parts(1_800_000_000 + i, i))
+        .collect();
+    // Four versions, one run each.
+    for (i, run) in runs.iter().enumerate() {
+        let r = record(
+            0,
+            &[("a", "x")],
+            None,
+            &format!("v{i}"),
+            i as f64,
+            2.0,
+            1 << 20,
+        );
+        write_records(
+            &d.join(run_file_name(run)),
+            &[of_run(&r, run, 0), of_run(&r, run, 1)],
+            false,
+        );
+    }
+    let w1 = RunId::from_parts(1_900_000_000, 9);
+    let rep = compact(d, "r", &runs[..2], &w1, 10.0).unwrap();
+    assert_eq!(rep.records, 4);
+    let first = rep.written.clone().unwrap();
+    assert!(!d.join(run_file_name(&runs[0])).exists());
+    let p = read_pointer(d).unwrap().unwrap();
+    assert_eq!(p.files, vec![first.clone()]);
+    assert_eq!(p.retired, None);
+    // Second compaction: 4 versions → the 3 newest are kept; the first
+    // compacted file is retired but still there.
+    let w2 = RunId::from_parts(1_900_000_100, 10);
+    let rep = compact(d, "r", &runs[2..], &w2, 20.0).unwrap();
+    assert_eq!(rep.dropped_old_versions, 2);
+    assert_eq!(rep.records, 6);
+    let p = read_pointer(d).unwrap().unwrap();
+    assert_eq!(p.retired, Some(vec![first.clone()]));
+    assert!(d.join(&first).exists());
+    let (records, _) = read_rule_history(d, &[]);
+    assert_eq!(records.len(), 6);
+    assert!(records.iter().all(|r| r.version_hash != "v0"));
+    // Third compaction (nothing new but a run ended without records):
+    // the retired file is deleted now.
+    let w3 = RunId::from_parts(1_900_000_200, 11);
+    let rep = compact(d, "r", &[RunId::from_parts(1_800_000_009, 99)], &w3, 30.0).unwrap();
+    assert!(rep.deleted.contains(&first));
+    assert!(!d.join(&first).exists());
+    assert!(d.join(COMPACTED_POINTER).exists());
+    assert_eq!(read_rule_history(d, &[]).0.len(), 6);
+    // No ended run: nothing happens.
+    assert_eq!(compact(d, "r", &[], &w3, 40.0).unwrap().written, None);
+}
+
+#[test]
+fn import_history_round_trip() {
+    let csv = "rule,version_hash,version_first_seen,input_key,factor_group,wall_s,peak_rss_bytes,outcome,wildcard:k,wildcard:method,param:mode,threads\n\
+               align,v1,100,in1,astar,2.5,1048576,ok,3,astar,fast,2\n\
+               align,v1,100,in2,,7.0,2097152,time_limit,4,chain,fast,1\n\
+               count,v9,50,,,0.1,4096,,,,,\n";
+    let run = run_id();
+    let records = records_from_csv(csv.as_bytes(), &run, 1000.0).unwrap();
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records[0].wildcards,
+        vec![("k".into(), "3".into()), ("method".into(), "astar".into())]
+    );
+    assert_eq!(records[0].params, vec![("mode".into(), "fast".into())]);
+    assert_eq!(records[0].threads, 2);
+    assert_eq!(records[1].factor_group, None);
+    assert_eq!(
+        records[1].outcome,
+        sls_schema::history::HistoryOutcome::TimeLimit
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let written = write_imported(dir.path(), &records, &run, 1000.0).unwrap();
+    assert_eq!(written.len(), 2);
+    let (back, report) = read_rule_history(&dir.path().join("align"), &[]);
+    assert_eq!(report.files, 1);
+    assert_eq!(back, records[..2].to_vec());
+    // A second import adds a file next to the first.
+    let run2 = RunId::from_parts(1_800_000_500, 5);
+    let more = records_from_csv(csv.as_bytes(), &run2, 2000.0).unwrap();
+    write_imported(dir.path(), &more, &run2, 2000.0).unwrap();
+    assert_eq!(read_rule_history(&dir.path().join("align"), &[]).0.len(), 4);
+    // Errors name the row.
+    let bad = "rule,version_hash,wall_s,peak_rss_bytes\nalign,v1,abc,1\n";
+    let e = records_from_csv(bad.as_bytes(), &run, 0.0).unwrap_err();
+    assert_eq!(e.row, 1);
+    let bad = "rule,version_hash,wall_s,peak_rss_bytes,colour\n";
+    assert_eq!(
+        records_from_csv(bad.as_bytes(), &run, 0.0).unwrap_err().row,
+        0
+    );
+    let bad = "rule,version_hash,wall_s,peak_rss_bytes\n../x,v1,1,1\n";
+    assert!(records_from_csv(bad.as_bytes(), &run, 0.0).is_err());
+}
+
+fn features(r: &HistoryRecord) -> Features {
+    Features {
+        rule: r.rule.clone(),
+        version_hash: r.version_hash.clone(),
+        version_first_seen: r.version_first_seen,
+        factor_group: r.factor_group.clone(),
+        wildcards: r.wildcards.clone(),
+        params: r.params.clone(),
+        threads: r.threads,
+        input_key: r.input_key.clone(),
+        resources: ColdStartResources::default(),
+    }
+}
+
+#[test]
+fn predictor_background_fit_and_observe() {
+    let mut rng = Rng(21);
+    let recs: Vec<HistoryRecord> = (0..300)
+        .map(|i| {
+            let a = rng.below(3);
+            record(
+                i,
+                &[("a", &format!("a{a}"))],
+                None,
+                "v1",
+                1.0,
+                (2.0 + a as f64 + 0.2 * rng.normal()).exp(),
+                1 << 22,
+            )
+        })
+        .collect();
+    let mut p = Predictor::new(PredictSettings::default());
+    let q = features(&recs[0]);
+    assert!(p.predict(&q).cold_start);
+    assert_eq!(p.add_history(&recs)["r"], 300);
+    p.fit_all(FitOptions::default());
+    let warm = p.predict(&q);
+    assert!(!warm.cold_start);
+    let token = p.token();
+    // A background fit while new records arrive.
+    let job = p.fit_job("r", FitOptions::default()).unwrap();
+    let handle = std::thread::spawn(move || job.run());
+    let new: Vec<HistoryRecord> = (0..30)
+        .map(|i| {
+            let mut r = record(1000 + i, &[("a", "a0")], None, "v2", 2.0, 1.0, 1 << 22);
+            r.wall_s = (2.0 - 1.0 + 0.2 * rng.normal()).exp();
+            r
+        })
+        .collect();
+    assert_eq!(p.observe(&new), vec!["r".to_owned()]);
+    assert_ne!(p.token(), token);
+    let calibrated = p.model("r").unwrap().predict(&new[0]).time.mu;
+    let stale = p.install(handle.join().unwrap());
+    assert!(stale, "data changed during the fit");
+    // The observed records were replayed onto the installed model.
+    let replayed = p.model("r").unwrap().predict(&new[0]).time.mu;
+    assert!(
+        (replayed - calibrated).abs() < 0.05,
+        "{replayed} vs {calibrated}"
+    );
+    // A refit includes them; the snapshot restores the model.
+    p.fit_all(FitOptions::default());
+    let snap = p.snapshot("r", 3.0).unwrap();
+    let mut p2 = Predictor::new(PredictSettings::default());
+    p2.load_snapshot(&snap).unwrap();
+    assert_eq!(p2.predict(&q), p.predict(&q));
+    assert_eq!(p2.token(), p.token());
+}
