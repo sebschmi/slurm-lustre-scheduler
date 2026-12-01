@@ -1,0 +1,251 @@
+"""The ``plan --serve`` co-process (plan §1.2, §3.5), seen from the plugin.
+
+JSON lines with request ids on stdin/stdout; the first line of each
+stream is ``hello``. The process runs in its own session (R2). Its stderr
+lines are forwarded to the log; they are read whenever the plugin waits for
+a reply and at every cycle, so no extra thread is needed.
+
+A dead process, a broken pipe, an unreadable reply or a reply timeout is a
+:class:`PlanCrash`. The plugin then restarts it and replays its mirror
+(R14); after 3 crashes in 10 min it restarts it with ``--no-history``
+(:class:`CrashCounter`).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import select
+import signal
+import subprocess
+import time
+from collections import deque
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, TypeVar
+
+from .formats import (
+    AckReply,
+    ErrorReply,
+    FormatError,
+    HelloReply,
+    HelloRequest,
+    PlanReply,
+    PlanSettings,
+    RunId,
+    _Request,
+    parse_document,
+    parse_line,
+    to_line,
+)
+
+#: Seconds to wait for one reply (a pack of 50k tasks takes ~0.2 s).
+REPLY_TIMEOUT_S = 120.0
+CRASH_WINDOW_S = 600.0
+CRASHES_BEFORE_NO_HISTORY = 3
+
+R = TypeVar("R")
+
+
+class PlanCrash(Exception):
+    """The co-process died or misbehaved; restart and replay."""
+
+
+class PlanError(Exception):
+    """The co-process refused a request (an ``error`` reply)."""
+
+
+class CrashCounter:
+    """Crash times; ``no_history`` once 3 crashes fell into 10 min."""
+
+    def __init__(self, now: Callable[[], float] = time.monotonic) -> None:
+        self.now = now
+        self.times: deque[float] = deque()
+        self.no_history = False
+
+    def record(self) -> None:
+        t = self.now()
+        self.times.append(t)
+        while self.times and t - self.times[0] > CRASH_WINDOW_S:
+            self.times.popleft()
+        if len(self.times) >= CRASHES_BEFORE_NO_HISTORY:
+            self.no_history = True
+
+
+class PlanProcess:
+    """One running ``plan --serve``."""
+
+    def __init__(
+        self,
+        binary: Path,
+        *,
+        no_history: bool,
+        log: Callable[[str], None],
+        timeout: float = REPLY_TIMEOUT_S,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        self.binary = binary
+        self.no_history = no_history
+        self.log = log
+        self.timeout = timeout
+        self._next_id = 1
+        self._out_buf = b""
+        self._err_buf = b""
+        argv = [str(binary), "plan", "--serve"] + (
+            ["--no-history"] if no_history else []
+        )
+        try:
+            self.proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                close_fds=True,
+                env=env,
+            )
+        except OSError as e:
+            raise PlanCrash(f"cannot start {binary} plan --serve: {e}") from e
+        assert self.proc.stdout is not None
+        assert self.proc.stderr is not None
+        self._out = self.proc.stdout.fileno()
+        self._err = self.proc.stderr.fileno()
+        os.set_blocking(self._out, False)
+        os.set_blocking(self._err, False)
+
+    @property
+    def pid(self) -> int:
+        return self.proc.pid
+
+    def hello(
+        self,
+        plugin_version: str,
+        state_dir: Path,
+        run_id: RunId,
+        settings: PlanSettings,
+    ) -> HelloReply:
+        request = HelloRequest(
+            id=self._take_id(),
+            plugin_version=plugin_version,
+            state_dir=str(state_dir),
+            run_id=run_id,
+            settings=settings,
+        )
+        self._write(to_line(request))
+        text = self._read_line()
+        try:
+            reply = parse_document(HelloReply, text)
+        except FormatError as e:
+            raise PlanCrash(f"invalid hello reply: {e}") from e
+        return reply
+
+    def _take_id(self) -> int:
+        i = self._next_id
+        self._next_id += 1
+        return i
+
+    def request(self, make: Callable[[int], _Request], expect: type[R]) -> R:
+        """Sends ``make(id)`` and returns its reply, which must be ``expect``."""
+        request = make(self._take_id())
+        self._write(to_line(request))
+        text = self._read_line()
+        try:
+            reply: Any = parse_line(PlanReply, text)
+        except FormatError as e:
+            raise PlanCrash(f"invalid reply: {e}: {text[:200]}") from e
+        if isinstance(reply, ErrorReply):
+            raise PlanError(reply.message)
+        if reply.id != request.id:
+            raise PlanCrash(f"reply id {reply.id} for request {request.id}")
+        if not isinstance(reply, expect):
+            raise PlanCrash(f"unexpected reply {type(reply).__name__}")
+        return reply
+
+    def ack(self, make: Callable[[int], _Request]) -> None:
+        self.request(make, AckReply)
+
+    def _write(self, data: bytes) -> None:
+        assert self.proc.stdin is not None
+        try:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError) as e:
+            raise PlanCrash(f"cannot write to plan --serve: {e}") from e
+
+    def _read_line(self) -> str:
+        deadline = time.monotonic() + self.timeout
+        while True:
+            nl = self._out_buf.find(b"\n")
+            if nl >= 0:
+                line = self._out_buf[:nl]
+                self._out_buf = self._out_buf[nl + 1 :]
+                return line.decode("utf-8", errors="replace")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise PlanCrash(f"no reply from plan --serve within {self.timeout} s")
+            try:
+                ready, _, _ = select.select([self._out, self._err], [], [], left)
+            except (OSError, ValueError) as e:
+                raise PlanCrash(f"cannot read from plan --serve: {e}") from e
+            if self._err in ready:
+                self.drain_stderr()
+            if self._out in ready:
+                try:
+                    chunk = os.read(self._out, 1 << 20)
+                except BlockingIOError:
+                    continue
+                except OSError as e:
+                    raise PlanCrash(f"cannot read from plan --serve: {e}") from e
+                if not chunk:
+                    self.drain_stderr()
+                    code = self.proc.poll()
+                    raise PlanCrash(
+                        "plan --serve exited"
+                        + (f" with status {code}" if code is not None else "")
+                    )
+                self._out_buf += chunk
+
+    def drain_stderr(self) -> None:
+        """Forwards complete stderr lines to the log (non-blocking)."""
+        while True:
+            try:
+                chunk = os.read(self._err, 1 << 16)
+            except (BlockingIOError, OSError, ValueError):
+                break
+            if not chunk:
+                break
+            self._err_buf += chunk
+        *lines, self._err_buf = self._err_buf.split(b"\n")
+        for line in lines:
+            text = line.decode("utf-8", errors="replace").strip()
+            if text:
+                self.log(text)
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def kill(self) -> None:
+        with contextlib.suppress(OSError):
+            os.killpg(self.proc.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            self.proc.wait(timeout=5)
+        self._close_pipes()
+
+    def close(self, timeout: float = 10.0) -> None:
+        """Closes stdin (EOF ends the server), waits, kills if needed."""
+        assert self.proc.stdin is not None
+        with contextlib.suppress(OSError, ValueError):
+            self.proc.stdin.close()
+        try:
+            self.proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.kill()
+        with contextlib.suppress(OSError, ValueError):
+            self.drain_stderr()
+        self._close_pipes()
+
+    def _close_pipes(self) -> None:
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    stream.close()
