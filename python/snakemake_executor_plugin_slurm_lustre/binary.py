@@ -1,9 +1,17 @@
 """Locate the ``slurm-lustre-scheduler`` binary shipped in this plugin's wheel.
 
 maturin (``bindings = "bin"``) installs the binary into the scripts directory
-of the environment the wheel is installed into. The plugin looks there first,
-then on ``PATH``, checks that the binary's version equals the plugin's, and
-passes the absolute path on (to ``sbatch`` job scripts and the planner).
+of the environment the wheel is installed into. The plugin looks for it, in
+this order:
+
+1. the ``binary`` setting;
+2. the file list of the installed distribution (``RECORD``), which names
+   exactly the binary installed with this plugin, wherever pip put it;
+3. the environment's scripts directory, then the user scheme's;
+4. ``PATH``.
+
+It checks that the binary's version equals the plugin's and passes the
+absolute path on (to ``sbatch`` job scripts and the planner).
 """
 
 import os
@@ -11,12 +19,14 @@ import shutil
 import subprocess
 import sysconfig
 from collections.abc import Iterable, Sequence
+from importlib.metadata import Distribution, PackageNotFoundError, distribution
 from pathlib import Path
+from typing import Any
 
 from packaging.version import InvalidVersion, Version
 from snakemake_interface_common.exceptions import WorkflowError
 
-from ._version import __version__
+from ._version import DIST_NAME, __version__
 
 BINARY_NAME = "slurm-lustre-scheduler"
 VERSION_TIMEOUT_S = 30.0
@@ -47,15 +57,37 @@ def _is_executable_file(path: Path) -> bool:
     return path.is_file() and os.access(path, os.X_OK)
 
 
+def installed_distribution() -> Distribution | None:
+    """The installed distribution of this plugin, or None (source tree)."""
+    try:
+        return distribution(DIST_NAME)
+    except PackageNotFoundError:
+        return None
+
+
+def binary_from_distribution(dist: Any) -> Path | None:
+    """The binary listed in a distribution's file list, if it is there and
+    executable. ``dist`` needs ``files`` and ``locate_file`` (as
+    :class:`importlib.metadata.Distribution`)."""
+    for entry in dist.files or ():
+        if Path(str(entry)).name == BINARY_NAME:
+            path = Path(os.path.abspath(str(dist.locate_file(entry))))
+            if _is_executable_file(path):
+                return path
+    return None
+
+
 def find_binary(
     override: Path | None = None,
     scripts_dirs: Iterable[Path] | None = None,
     search_path: bool = True,
+    dist: Any = None,
 ) -> Path:
     """Return the absolute path of the binary.
 
-    Order: ``override`` (the ``binary`` setting) if given, else the scripts
-    directories, else ``PATH`` (if ``search_path``).
+    Order: ``override`` (the ``binary`` setting) if given, else the file list
+    of ``dist`` (if given), else the scripts directories, else ``PATH`` (if
+    ``search_path``).
     """
     if override is not None:
         if not _is_executable_file(override):
@@ -64,6 +96,10 @@ def find_binary(
                 "exist or is not executable."
             )
         return Path(os.path.abspath(override))
+    if dist is not None:
+        from_dist = binary_from_distribution(dist)
+        if from_dist is not None:
+            return from_dist
     dirs = list(default_scripts_dirs() if scripts_dirs is None else scripts_dirs)
     for directory in dirs:
         candidate = directory / BINARY_NAME
@@ -129,7 +165,11 @@ def locate_binary(
     scripts_dirs: Sequence[Path] | None = None,
     plugin_version: str = __version__,
 ) -> Path:
-    """Find the binary and check its version; return its absolute path."""
-    binary = find_binary(override, scripts_dirs)
+    """Find the binary and check its version; return its absolute path.
+
+    The installed distribution's file list is used unless ``scripts_dirs`` is
+    given (tests)."""
+    dist = installed_distribution() if scripts_dirs is None else None
+    binary = find_binary(override, scripts_dirs, dist=dist)
     check_binary(binary, plugin_version)
     return binary

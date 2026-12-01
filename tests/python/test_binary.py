@@ -1,6 +1,7 @@
 """Tests of locating and checking the slurm-lustre-scheduler binary."""
 
 import os
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -10,10 +11,12 @@ from conftest import write_fake_binary
 from snakemake_executor_plugin_slurm_lustre._version import __version__
 from snakemake_executor_plugin_slurm_lustre.binary import (
     BINARY_NAME,
+    binary_from_distribution,
     binary_version,
     check_binary,
     default_scripts_dirs,
     find_binary,
+    installed_distribution,
     locate_binary,
     versions_match,
 )
@@ -57,8 +60,6 @@ def test_override(fake_binary: Path, tmp_path: Path) -> None:
 
 
 def test_default_scripts_dirs_include_the_environment() -> None:
-    import sysconfig
-
     dirs = default_scripts_dirs()
     assert dirs[0] == Path(sysconfig.get_path("scripts"))
 
@@ -91,7 +92,55 @@ def test_versions_match_across_cargo_and_python_spelling() -> None:
     assert not versions_match("0.1.0", "0.1.1")
 
 
+class FakeDistribution:
+    def __init__(self, root: Path, files: list[str] | None) -> None:
+        self.root = root
+        self.files = files
+
+    def locate_file(self, entry: str) -> Path:
+        return self.root / entry
+
+
+def test_binary_from_the_distribution_file_list(
+    fake_binary: Path, tmp_path: Path
+) -> None:
+    site = tmp_path / "lib" / "site-packages"
+    site.mkdir(parents=True)
+    relative = os.path.relpath(fake_binary, site)
+    dist = FakeDistribution(site, ["pkg/__init__.py", relative])
+    assert binary_from_distribution(dist) == fake_binary
+    assert binary_from_distribution(FakeDistribution(site, None)) is None
+    assert binary_from_distribution(FakeDistribution(site, ["pkg/x.py"])) is None
+    # A listed file that is missing (deleted after install) is skipped.
+    missing = FakeDistribution(site, [f"../bin/{BINARY_NAME}"])
+    assert binary_from_distribution(missing) is None
+
+
+def test_distribution_comes_before_scripts_dirs(
+    fake_binary: Path, tmp_path: Path
+) -> None:
+    other = write_fake_binary(tmp_path / "other", f"{BINARY_NAME} {__version__}")
+    dist = FakeDistribution(tmp_path, [os.path.relpath(fake_binary, tmp_path)])
+    found = find_binary(scripts_dirs=[other.parent], search_path=False, dist=dist)
+    assert found == fake_binary
+    # Falls back to the scripts dirs when the distribution lists no binary.
+    empty = FakeDistribution(tmp_path, [])
+    found = find_binary(scripts_dirs=[other.parent], search_path=False, dist=empty)
+    assert found == other
+
+
 def test_installed_binary_matches_the_plugin(require_wheel: None) -> None:
+    import snakemake_executor_plugin_slurm_lustre as plugin
+
+    # The plugin under test is the installed one, not the source tree.
+    assert "site-packages" in Path(plugin.__file__).resolve().parts
+    dist = installed_distribution()
+    assert dist is not None
+    from_dist = binary_from_distribution(dist)
+    assert from_dist is not None
     binary = locate_binary()
+    assert binary == from_dist
     assert binary.name == BINARY_NAME
     assert os.access(binary, os.X_OK)
+    # pip put it into the environment's scripts directory.
+    assert binary.parent == Path(sysconfig.get_path("scripts")).absolute()
