@@ -70,6 +70,24 @@ enum Command {
         #[arg(required = true)]
         files: Vec<PathBuf>,
     },
+    /// Compact the history of rules (plan §5.3; internal, used by the
+    /// plugin at start-up). The caller must hold each rule's compaction
+    /// lock (`flock` on `history/<rule>/.compacting`, or the heartbeat-mode
+    /// claim): this command takes no lock itself. The ended runs are the
+    /// runs with an `end` line in `runs/active.jsonl`.
+    #[command(hide = true)]
+    Compact {
+        /// The plugin's state directory.
+        #[arg(long)]
+        state_dir: PathBuf,
+        /// The run id of the compacting run (named in `compacted.json`).
+        #[arg(long)]
+        writer: String,
+        /// The rules to compact (rules without a history directory are
+        /// skipped).
+        #[arg(required = true)]
+        rules: Vec<String>,
+    },
 }
 
 #[cfg(test)]
@@ -80,6 +98,7 @@ impl Command {
             Command::Run { .. } => "run",
             Command::Check { .. } => "check",
             Command::ImportHistory { .. } => "import-history",
+            Command::Compact { .. } => "compact",
         }
     }
 }
@@ -103,6 +122,11 @@ fn main() -> ExitCode {
             dry_run,
             files,
         } => import_history(state_dir, *dry_run, files),
+        Command::Compact {
+            state_dir,
+            writer,
+            rules,
+        } => compact(state_dir, writer, rules),
         Command::Run { worker_dir } => {
             ExitCode::from(u8::try_from(sls_worker::run(worker_dir)).unwrap_or(1))
         }
@@ -196,6 +220,85 @@ fn import_history(state_dir: &Path, dry_run: bool, files: &[PathBuf]) -> ExitCod
     ExitCode::SUCCESS
 }
 
+/// The runs with an `end` line in `runs/active.jsonl`.
+fn ended_runs(state_dir: &Path) -> std::io::Result<Vec<sls_schema::RunId>> {
+    use sls_schema::index::{ActiveEvent, ActiveLine};
+    let bytes = match std::fs::read(state_dir.join("runs").join("active.jsonl")) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut ended = Vec::new();
+    for line in sls_schema::jsonl::read_self_describing::<ActiveLine>(&bytes).lines {
+        if line.event == ActiveEvent::End && !ended.contains(&line.run_id) {
+            ended.push(line.run_id);
+        }
+    }
+    Ok(ended)
+}
+
+/// `compact`: compacts each rule's history (the caller holds the locks).
+/// Prints one line per rule where something changed; errors go to stderr
+/// (exit status 1), the other rules are still compacted.
+fn compact(state_dir: &Path, writer: &str, rules: &[String]) -> ExitCode {
+    let writer: sls_schema::RunId = match writer.parse() {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("compact: invalid --writer: {e}");
+            return ExitCode::from(EXIT_USAGE);
+        }
+    };
+    let ended = match ended_runs(state_dir) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("compact: cannot read runs/active.jsonl: {e}");
+            return ExitCode::from(EXIT_INVALID);
+        }
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let mut ok = true;
+    for rule in rules {
+        if !sls_predict::import::is_rule_dir_name(rule) {
+            eprintln!("compact: {rule:?} is not a valid rule directory name");
+            ok = false;
+            continue;
+        }
+        let dir = state_dir.join("history").join(rule);
+        if !dir.is_dir() {
+            continue;
+        }
+        match sls_predict::store::compact(&dir, rule, &ended, &writer, now) {
+            Ok(report) => {
+                if let Some(name) = &report.written {
+                    println!(
+                        "rule {rule}: compacted {} records into {name} ({} dropped as older versions, {} files deleted)",
+                        report.records,
+                        report.dropped_old_versions,
+                        report.deleted.len()
+                    );
+                } else if !report.deleted.is_empty() {
+                    println!(
+                        "rule {rule}: deleted {} obsolete files",
+                        report.deleted.len()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("compact: rule {rule}: {e}");
+                ok = false;
+            }
+        }
+    }
+    if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_INVALID)
+    }
+}
+
 /// `check <file>`: prints a summary to stdout if the file is valid, else
 /// the error to stderr; with `--json`, one JSON object to stdout. Returns
 /// whether the file is valid.
@@ -281,5 +384,20 @@ mod tests {
         assert_eq!(cli.command.name(), "run");
         let cli = Cli::try_parse_from(["slurm-lustre-scheduler", "check", "batch.json"]).unwrap();
         assert_eq!(cli.command.name(), "check");
+        let cli = Cli::try_parse_from([
+            "slurm-lustre-scheduler",
+            "compact",
+            "--state-dir",
+            "s",
+            "--writer",
+            "20261201T143005Z-0123456789abcdef",
+            "r1",
+            "r2",
+        ])
+        .unwrap();
+        assert_eq!(cli.command.name(), "compact");
+        assert!(
+            Cli::try_parse_from(["slurm-lustre-scheduler", "compact", "--state-dir", "s"]).is_err()
+        );
     }
 }

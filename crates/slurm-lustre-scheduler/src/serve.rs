@@ -40,7 +40,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sls_pack::{CalibrationOracle, GroupKey, Level, Planner};
-use sls_predict::store::{read_history_file, read_pointer, run_file_name};
+use sls_predict::store::{model_tmp_name, read_history_file, read_pointer, run_file_name};
 use sls_predict::{
     FitJob, FitOptions, FitResult, HistoryData, PredictSettings, Predictor, RuleModel,
 };
@@ -630,13 +630,16 @@ fn read_history(rule_dir: &Path, runs: &[RunId], stop: &AtomicBool) -> Vec<Histo
 }
 
 /// Writes `model.json` by write + rename; the temporary file is named by
-/// the run and the pid, so no two co-processes share it, and is removed if
-/// the write fails. (Stale temporary files of crashed co-processes are not
-/// searched for: that would list the directory, which plan §5.3 forbids.)
+/// the run ([`model_tmp_name`]): the plugin runs one co-process per run at
+/// a time (it waits for a crashed one to be gone before it starts the
+/// next), so no two co-processes share it. It is removed if the write
+/// fails. A co-process killed during the write leaves it behind; the next
+/// compaction after the run ended deletes it by name (P7; the directory is
+/// never listed, plan §5.3).
 fn write_snapshot(rule_dir: &Path, run_id: &RunId, snapshot: &ModelSnapshot) -> io::Result<()> {
     let text = to_canonical(snapshot).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     fs::create_dir_all(rule_dir)?;
-    let tmp = rule_dir.join(format!(".model.json.{run_id}.{}.tmp", std::process::id()));
+    let tmp = rule_dir.join(model_tmp_name(run_id));
     let result = (|| {
         let mut f = fs::File::create(&tmp)?;
         f.write_all(text.as_bytes())?;

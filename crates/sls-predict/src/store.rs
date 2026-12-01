@@ -221,9 +221,69 @@ fn fresh_name(dir: &Path, stem: &str) -> String {
     name
 }
 
+/// The temporary file of [`write_atomic`] for `name`.
+fn tmp_name(name: &str) -> String {
+    format!(".{name}.tmp")
+}
+
+/// Unlinks `dir/name`; `Ok(false)` if it did not exist.
+fn unlink(dir: &Path, name: &str) -> io::Result<bool> {
+    match fs::remove_file(dir.join(name)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The temporary `model.json` file that `plan --serve` of a run writes
+/// (`write + rename`); a crashed co-process may leave it behind.
+pub fn model_tmp_name(run_id: &RunId) -> String {
+    format!(".model.json.{run_id}.tmp")
+}
+
+/// Announces a compacted file before it is written (docs/formats.md, P1
+/// H6): the pointer lists `name` under `obsolete`, so if the writer
+/// crashes before the file is in `files`, the next compaction deletes it
+/// (and its temporary file).
+fn announce(
+    rule_dir: &Path,
+    rule: &str,
+    files: &[String],
+    name: &str,
+    writer: &RunId,
+    now: f64,
+) -> io::Result<()> {
+    write_pointer(
+        rule_dir,
+        &HistoryCompacted {
+            format: HistoryCompactedFormat,
+            version: V1::default(),
+            rule: rule.to_owned(),
+            files: files.to_vec(),
+            obsolete: vec![name.to_owned()],
+            written_at: now,
+            written_by: writer.clone(),
+        },
+    )
+}
+
+/// Deletes the files the pointer lists as obsolete (and their temporary
+/// files); returns the deleted names.
+fn delete_obsolete(rule_dir: &Path, pointer: &HistoryCompacted) -> io::Result<Vec<String>> {
+    let mut deleted = Vec::new();
+    for name in &pointer.obsolete {
+        if unlink(rule_dir, name)? {
+            deleted.push(name.clone());
+        }
+        unlink(rule_dir, &tmp_name(name))?;
+    }
+    Ok(deleted)
+}
+
 /// Writes `records` as a new history file in `rule_dir` and adds it to
 /// `compacted.json` (creating it if needed). Used by `import-history`.
-/// The caller holds the compaction lock.
+/// The caller holds the compaction lock. The new file is announced in the
+/// pointer before it is written ([`announce`]).
 pub fn add_compacted_file(
     rule_dir: &Path,
     rule: &str,
@@ -235,20 +295,26 @@ pub fn add_compacted_file(
     fs::create_dir_all(rule_dir)?;
     let name = fresh_name(rule_dir, stem);
     let bytes = lines(records)?;
+    let old = read_pointer(rule_dir)?;
+    if let Some(old) = &old {
+        delete_obsolete(rule_dir, old)?;
+    }
+    let mut files = old.map(|o| o.files).unwrap_or_default();
+    announce(rule_dir, rule, &files, &name, writer, now)?;
     write_atomic(rule_dir, &name, &bytes)?;
-    let mut pointer = read_pointer(rule_dir)?.unwrap_or_else(|| HistoryCompacted {
-        format: HistoryCompactedFormat,
-        version: V1::default(),
-        rule: rule.to_owned(),
-        files: Vec::new(),
-        obsolete: Vec::new(),
-        written_at: now,
-        written_by: writer.clone(),
-    });
-    pointer.files.push(name.clone());
-    pointer.written_at = now;
-    pointer.written_by = writer.clone();
-    write_pointer(rule_dir, &pointer)?;
+    files.push(name.clone());
+    write_pointer(
+        rule_dir,
+        &HistoryCompacted {
+            format: HistoryCompactedFormat,
+            version: V1::default(),
+            rule: rule.to_owned(),
+            files,
+            obsolete: Vec::new(),
+            written_at: now,
+            written_by: writer.clone(),
+        },
+    )?;
     Ok(name)
 }
 
@@ -293,17 +359,20 @@ pub struct CompactionReport {
 
 /// Compacts the history of a rule (plan §5.3), as the holder of the
 /// compaction lock:
-/// 1. merges the current compacted files and the run files of the ended
-///    runs `ended` (deduplicated);
-/// 2. drops the versions older than the latest [`KEEP_VERSIONS`];
-/// 3. writes the result to a new file (write, fsync, rename);
-/// 4. points `compacted.json` at it (write + rename); the previous
+/// 1. deletes the files the current pointer lists as obsolete (the
+///    compacted files replaced by the previous compaction, so a reader that
+///    still held the previous pointer found them until now, and files of a
+///    crashed compactor), and the stale `model.json` temporary files of the
+///    ended runs ([`model_tmp_name`]);
+/// 2. if no run file of the ended runs `ended` exists, stops here (no
+///    rewrite: `ended` is every run that ever ended);
+/// 3. announces the new file in the pointer under `obsolete` (H6);
+/// 4. merges the current compacted files and the existing run files
+///    (deduplicated), drops the versions older than the latest
+///    [`KEEP_VERSIONS`], writes the result (write, fsync, rename);
+/// 5. points `compacted.json` at it (write + rename); the previous
 ///    compacted files become `obsolete`;
-/// 5. unlinks the merged run files.
-///
-/// The files obsolete by the previous compaction are deleted first: a
-/// reader that still holds the previous pointer finds its files until the
-/// next compaction. Nothing happens if no run ended.
+/// 6. unlinks the merged run files.
 pub fn compact(
     rule_dir: &Path,
     rule: &str,
@@ -312,20 +381,44 @@ pub fn compact(
     now: f64,
 ) -> io::Result<CompactionReport> {
     let mut report = CompactionReport::default();
-    if ended.is_empty() {
-        return Ok(report);
-    }
     let old = read_pointer(rule_dir)?;
     if let Some(old) = &old {
-        for name in &old.obsolete {
-            match fs::remove_file(rule_dir.join(name)) {
-                Ok(()) => report.deleted.push(name.clone()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            }
+        report.deleted = delete_obsolete(rule_dir, old)?;
+    }
+    for run in ended {
+        if unlink(rule_dir, &model_tmp_name(run))? {
+            report.deleted.push(model_tmp_name(run));
         }
     }
-    let (mut records, read) = read_rule_history(rule_dir, ended);
+    let mut present = Vec::new();
+    for run in ended {
+        match fs::metadata(rule_dir.join(run_file_name(run))) {
+            Ok(_) => present.push(run.clone()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let old_files = old.as_ref().map(|o| o.files.clone()).unwrap_or_default();
+    if present.is_empty() {
+        if old.as_ref().is_some_and(|o| !o.obsolete.is_empty()) {
+            write_pointer(
+                rule_dir,
+                &HistoryCompacted {
+                    format: HistoryCompactedFormat,
+                    version: V1::default(),
+                    rule: rule.to_owned(),
+                    files: old_files,
+                    obsolete: Vec::new(),
+                    written_at: now,
+                    written_by: writer.clone(),
+                },
+            )?;
+        }
+        return Ok(report);
+    }
+    let name = fresh_name(rule_dir, &format!("compacted-{writer}"));
+    announce(rule_dir, rule, &old_files, &name, writer, now)?;
+    let (mut records, read) = read_rule_history(rule_dir, &present);
     if let Some((path, e)) = read.bad_files.first() {
         // Never drop records we could not read.
         return Err(io::Error::new(
@@ -336,7 +429,6 @@ pub fn compact(
     report.read = read;
     report.dropped_old_versions = drop_old_versions(&mut records, KEEP_VERSIONS);
     report.records = records.len();
-    let name = fresh_name(rule_dir, &format!("compacted-{writer}"));
     let mut bytes = lines(&records)?;
     // Lines this build cannot read (say, of a newer format version) are
     // carried over verbatim, once each, so that they are never lost.
@@ -354,17 +446,15 @@ pub fn compact(
         version: V1::default(),
         rule: rule.to_owned(),
         files: vec![name.clone()],
-        obsolete: old.map(|o| o.files).unwrap_or_default(),
+        obsolete: old_files,
         written_at: now,
         written_by: writer.clone(),
     };
     write_pointer(rule_dir, &pointer)?;
-    for run in ended {
+    for run in &present {
         let f = run_file_name(run);
-        match fs::remove_file(rule_dir.join(&f)) {
-            Ok(()) => report.deleted.push(f),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if unlink(rule_dir, &f)? {
+            report.deleted.push(f);
         }
     }
     fsync_dir(rule_dir)?;

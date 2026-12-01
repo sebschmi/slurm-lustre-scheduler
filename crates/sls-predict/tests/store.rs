@@ -349,3 +349,100 @@ fn history_and_snapshot_built_off_thread() {
         "{a:?} vs {b:?}"
     );
 }
+
+/// P1 H6: a compactor announces its new file in the pointer (under
+/// `obsolete`) before writing it, so a crash cannot leak the file: the next
+/// compaction deletes it and its temporary file.
+#[test]
+fn compaction_announces_its_file_and_cleans_up_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let run = RunId::from_parts(1_800_000_000, 1);
+    let r = record(0, &[("a", "x")], None, "v1", 1.0, 2.0, 1 << 20);
+    write_records(&d.join(run_file_name(&run)), &[of_run(&r, &run, 0)], false);
+    let w = RunId::from_parts(1_900_000_000, 1);
+    compact(d, "r", std::slice::from_ref(&run), &w, 1.0).unwrap();
+    let good = read_pointer(d).unwrap().unwrap();
+    // A crashed compactor: it announced `compacted-crash.jsonl`, wrote its
+    // temporary file and maybe the file itself, then died.
+    let crashed = "compacted-crash.jsonl".to_owned();
+    let p = sls_schema::history::HistoryCompacted {
+        obsolete: vec![crashed.clone()],
+        ..good.clone()
+    };
+    fs::write(
+        d.join(COMPACTED_POINTER),
+        sls_schema::to_canonical(&p).unwrap(),
+    )
+    .unwrap();
+    fs::write(d.join(&crashed), b"partial").unwrap();
+    fs::write(d.join(format!(".{crashed}.tmp")), b"partial").unwrap();
+    // Readers ignore it (not in `files`).
+    assert_eq!(read_rule_history(d, &[]).0.len(), 1);
+    // The next compaction (even without new data) deletes both.
+    let w2 = RunId::from_parts(1_900_000_100, 2);
+    let rep = compact(d, "r", std::slice::from_ref(&run), &w2, 2.0).unwrap();
+    assert_eq!(rep.written, None);
+    assert!(rep.deleted.contains(&crashed));
+    assert!(!d.join(&crashed).exists());
+    assert!(!d.join(format!(".{crashed}.tmp")).exists());
+    let p = read_pointer(d).unwrap().unwrap();
+    assert_eq!(p.files, good.files);
+    assert!(p.obsolete.is_empty());
+    assert_eq!(read_rule_history(d, &[]).0.len(), 1);
+}
+
+/// Every pointer a compaction writes names the file it is about to write
+/// before the file exists (observed by stopping after the announcement).
+#[test]
+fn compaction_pointer_lists_new_file_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let run = RunId::from_parts(1_800_000_000, 1);
+    let r = record(0, &[("a", "x")], None, "v1", 1.0, 2.0, 1 << 20);
+    write_records(&d.join(run_file_name(&run)), &[of_run(&r, &run, 0)], false);
+    // Make the write of the compacted file fail: its temporary file name is
+    // a directory, so the announcement is the last thing that happens.
+    let w = RunId::from_parts(1_900_000_000, 1);
+    let name = format!("compacted-{w}.jsonl");
+    fs::create_dir(d.join(format!(".{name}.tmp"))).unwrap();
+    assert!(compact(d, "r", std::slice::from_ref(&run), &w, 1.0).is_err());
+    let p = read_pointer(d).unwrap().unwrap();
+    assert!(p.files.is_empty());
+    assert_eq!(p.obsolete, vec![name.clone()]);
+    // The run file is still there: nothing was lost.
+    assert_eq!(read_rule_history(d, std::slice::from_ref(&run)).0.len(), 1);
+    fs::remove_dir(d.join(format!(".{name}.tmp"))).unwrap();
+    let w2 = RunId::from_parts(1_900_000_100, 2);
+    let rep = compact(d, "r", std::slice::from_ref(&run), &w2, 2.0).unwrap();
+    assert!(rep.written.is_some());
+    assert_eq!(read_rule_history(d, &[]).0.len(), 1);
+    assert!(!d.join(run_file_name(&run)).exists());
+}
+
+/// Without a run file of an ended run, compaction rewrites nothing (the
+/// ended runs are every run that ever ended), but deletes the stale
+/// `model.json` temporary files of ended runs.
+#[test]
+fn compaction_without_new_runs_only_cleans_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let run = RunId::from_parts(1_800_000_000, 1);
+    let r = record(0, &[("a", "x")], None, "v1", 1.0, 2.0, 1 << 20);
+    write_records(&d.join(run_file_name(&run)), &[of_run(&r, &run, 0)], false);
+    let w = RunId::from_parts(1_900_000_000, 1);
+    compact(d, "r", std::slice::from_ref(&run), &w, 1.0).unwrap();
+    let before = fs::read(d.join(COMPACTED_POINTER)).unwrap();
+    let stale = sls_predict::store::model_tmp_name(&run);
+    fs::write(d.join(&stale), b"{").unwrap();
+    let live = RunId::from_parts(1_800_000_500, 5);
+    fs::write(d.join(sls_predict::store::model_tmp_name(&live)), b"{").unwrap();
+    let w2 = RunId::from_parts(1_900_000_100, 2);
+    let rep = compact(d, "r", std::slice::from_ref(&run), &w2, 2.0).unwrap();
+    assert_eq!(rep.written, None);
+    assert_eq!(rep.deleted, vec![stale.clone()]);
+    assert!(!d.join(&stale).exists());
+    // A run that has not ended keeps its temporary file.
+    assert!(d.join(sls_predict::store::model_tmp_name(&live)).exists());
+    assert_eq!(fs::read(d.join(COMPACTED_POINTER)).unwrap(), before);
+}
