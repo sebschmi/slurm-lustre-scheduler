@@ -12,6 +12,7 @@ sls-admission.workspace = true
 sls-schema.workspace = true
 
 [dev-dependencies]
+sls-predict.workspace = true
 proptest = { version = "1.5", default-features = false, features = ["std"] }
 
 [lints]
