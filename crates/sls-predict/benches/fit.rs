@@ -135,7 +135,7 @@ fn main() {
 
     let t = Instant::now();
     let snap = warm.to_snapshot("align", 0.0);
-    let text = sls_schema::to_canonical(&snap);
+    let text = sls_schema::to_canonical(&snap).unwrap();
     let snap_write = secs(t);
     let t = Instant::now();
     let back: sls_schema::history::ModelSnapshot = sls_schema::parse_enveloped(&text).unwrap();

@@ -20,7 +20,8 @@ fn fixture_dir(name: &str) -> PathBuf {
 
 fn records(name: &str, file: &str) -> Vec<HistoryRecord> {
     let bytes = std::fs::read(fixture_dir(name).join(file)).unwrap();
-    let read = read_self_describing::<HistoryRecord>(&bytes).unwrap();
+    let read = read_self_describing::<HistoryRecord>(&bytes);
+    assert!(read.errors.is_empty());
     assert!(read.torn.is_empty());
     read.lines
 }
@@ -122,7 +123,7 @@ fn parity(name: &str) {
     check_predictions(name, &model, &expected);
     // model.json round trip: the restored model predicts exactly the same.
     let snap = model.to_snapshot("tsalign", 1.0);
-    let text = sls_schema::to_canonical(&snap);
+    let text = sls_schema::to_canonical(&snap).unwrap();
     let back: ModelSnapshot = sls_schema::parse_enveloped(&text).unwrap();
     let restored = RuleModel::from_snapshot(&back).unwrap();
     assert_eq!(restored.token(), model.token());

@@ -36,23 +36,29 @@ pub struct ReadReport {
     pub missing: usize,
     /// Torn lines skipped.
     pub torn_lines: usize,
-    /// Files skipped because a line is not a valid record (path, error).
+    /// Files that could not be read (path, error).
     pub bad_files: Vec<(PathBuf, String)>,
+    /// Lines that are JSON but not valid records, e.g. of an unknown
+    /// version (path, error); skipped.
+    pub bad_lines: Vec<(PathBuf, String)>,
     /// Records dropped as duplicates.
     pub duplicates: usize,
 }
 
-/// Reads one history file. `Ok(None)`: it does not exist. Torn lines are
-/// skipped and counted.
-pub fn read_history_file(path: &Path) -> io::Result<Option<(Vec<HistoryRecord>, usize)>> {
+/// One history file as read: the valid records, the number of torn lines,
+/// and the errors of invalid lines (skipped).
+pub type FileRead = (Vec<HistoryRecord>, usize, Vec<sls_schema::Error>);
+
+/// Reads one history file. `Ok(None)`: it does not exist. Torn and invalid
+/// lines are skipped.
+pub fn read_history_file(path: &Path) -> io::Result<Option<FileRead>> {
     let bytes = match fs::read(path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let read = read_self_describing::<HistoryRecord>(&bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    Ok(Some((read.lines, read.torn.len())))
+    let read = read_self_describing::<HistoryRecord>(&bytes);
+    Ok(Some((read.lines, read.torn.len(), read.errors)))
 }
 
 /// Reads `compacted.json`; `Ok(None)` if there is none.
@@ -76,9 +82,12 @@ pub fn read_pointer(rule_dir: &Path) -> io::Result<Option<HistoryCompacted>> {
 fn read_into(path: &Path, out: &mut Vec<HistoryRecord>, report: &mut ReadReport) {
     match read_history_file(path) {
         Ok(None) => report.missing += 1,
-        Ok(Some((records, torn))) => {
+        Ok(Some((records, torn, errors))) => {
             report.files += 1;
             report.torn_lines += torn;
+            report
+                .bad_lines
+                .extend(errors.into_iter().map(|e| (path.to_owned(), e.to_string())));
             out.extend(records);
         }
         Err(e) => report.bad_files.push((path.to_owned(), e.to_string())),
@@ -165,6 +174,24 @@ fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     fsync_dir(dir)
 }
 
+fn invalid(e: sls_schema::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+}
+
+/// The JSONL bytes of records (validated).
+fn lines(records: &[HistoryRecord]) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for r in records {
+        bytes.extend(to_line(r).map_err(invalid)?);
+    }
+    Ok(bytes)
+}
+
+fn write_pointer(rule_dir: &Path, pointer: &HistoryCompacted) -> io::Result<()> {
+    let text = to_canonical(pointer).map_err(invalid)?;
+    write_atomic(rule_dir, COMPACTED_POINTER, text.as_bytes())
+}
+
 /// A file name in `dir` that does not exist yet: `<stem>.jsonl`, else
 /// `<stem>-<n>.jsonl`.
 fn fresh_name(dir: &Path, stem: &str) -> String {
@@ -190,28 +217,21 @@ pub fn add_compacted_file(
 ) -> io::Result<String> {
     fs::create_dir_all(rule_dir)?;
     let name = fresh_name(rule_dir, stem);
-    let mut bytes = Vec::new();
-    for r in records {
-        bytes.extend(to_line(r));
-    }
+    let bytes = lines(records)?;
     write_atomic(rule_dir, &name, &bytes)?;
     let mut pointer = read_pointer(rule_dir)?.unwrap_or_else(|| HistoryCompacted {
         format: HistoryCompactedFormat,
         version: V1::default(),
         rule: rule.to_owned(),
         files: Vec::new(),
-        retired: None,
+        obsolete: Vec::new(),
         written_at: now,
         written_by: writer.clone(),
     });
     pointer.files.push(name.clone());
     pointer.written_at = now;
     pointer.written_by = writer.clone();
-    write_atomic(
-        rule_dir,
-        COMPACTED_POINTER,
-        to_canonical(&pointer).as_bytes(),
-    )?;
+    write_pointer(rule_dir, &pointer)?;
     Ok(name)
 }
 
@@ -223,7 +243,7 @@ pub struct CompactionReport {
     pub written: Option<String>,
     pub records: usize,
     pub dropped_old_versions: usize,
-    /// Files deleted: retired compacted files and merged run files.
+    /// Files deleted: obsolete compacted files and merged run files.
     pub deleted: Vec<String>,
 }
 
@@ -234,10 +254,10 @@ pub struct CompactionReport {
 /// 2. drops the versions older than the latest [`KEEP_VERSIONS`];
 /// 3. writes the result to a new file (write, fsync, rename);
 /// 4. points `compacted.json` at it (write + rename); the previous
-///    compacted files become `retired`;
+///    compacted files become `obsolete`;
 /// 5. unlinks the merged run files.
 ///
-/// The files retired by the previous compaction are deleted first: a
+/// The files obsolete by the previous compaction are deleted first: a
 /// reader that still holds the previous pointer finds its files until the
 /// next compaction. Nothing happens if no run ended.
 pub fn compact(
@@ -253,10 +273,7 @@ pub fn compact(
     }
     let old = read_pointer(rule_dir)?;
     if let Some(old) = &old {
-        for name in old.retired.iter().flatten() {
-            if old.files.contains(name) {
-                continue;
-            }
+        for name in &old.obsolete {
             match fs::remove_file(rule_dir.join(name)) {
                 Ok(()) => report.deleted.push(name.clone()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -265,7 +282,7 @@ pub fn compact(
         }
     }
     let (mut records, read) = read_rule_history(rule_dir, ended);
-    if let Some((path, e)) = read.bad_files.first() {
+    if let Some((path, e)) = read.bad_files.first().or(read.bad_lines.first()) {
         // Never drop records we could not read.
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -276,25 +293,18 @@ pub fn compact(
     report.dropped_old_versions = drop_old_versions(&mut records, KEEP_VERSIONS);
     report.records = records.len();
     let name = fresh_name(rule_dir, &format!("compacted-{writer}"));
-    let mut bytes = Vec::new();
-    for r in &records {
-        bytes.extend(to_line(r));
-    }
+    let bytes = lines(&records)?;
     write_atomic(rule_dir, &name, &bytes)?;
     let pointer = HistoryCompacted {
         format: HistoryCompactedFormat,
         version: V1::default(),
         rule: rule.to_owned(),
         files: vec![name.clone()],
-        retired: old.map(|o| o.files).filter(|f| !f.is_empty()),
+        obsolete: old.map(|o| o.files).unwrap_or_default(),
         written_at: now,
         written_by: writer.clone(),
     };
-    write_atomic(
-        rule_dir,
-        COMPACTED_POINTER,
-        to_canonical(&pointer).as_bytes(),
-    )?;
+    write_pointer(rule_dir, &pointer)?;
     for run in ended {
         let f = run_file_name(run);
         match fs::remove_file(rule_dir.join(&f)) {

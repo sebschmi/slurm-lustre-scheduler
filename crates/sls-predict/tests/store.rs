@@ -19,7 +19,7 @@ use sls_schema::{RunId, TaskId, WorkerName};
 fn write_records(path: &std::path::Path, records: &[HistoryRecord], torn_tail: bool) {
     let mut f = fs::File::create(path).unwrap();
     for r in records {
-        f.write_all(&to_line(r)).unwrap();
+        f.write_all(&to_line(r).unwrap()).unwrap();
     }
     if torn_tail {
         f.write_all(b"{\"format\":\"sls-hist").unwrap();
@@ -92,21 +92,21 @@ fn compaction_merges_drops_old_versions_and_retires() {
     assert!(!d.join(run_file_name(&runs[0])).exists());
     let p = read_pointer(d).unwrap().unwrap();
     assert_eq!(p.files, vec![first.clone()]);
-    assert_eq!(p.retired, None);
+    assert!(p.obsolete.is_empty());
     // Second compaction: 4 versions → the 3 newest are kept; the first
-    // compacted file is retired but still there.
+    // compacted file is obsolete but still there.
     let w2 = RunId::from_parts(1_900_000_100, 10);
     let rep = compact(d, "r", &runs[2..], &w2, 20.0).unwrap();
     assert_eq!(rep.dropped_old_versions, 2);
     assert_eq!(rep.records, 6);
     let p = read_pointer(d).unwrap().unwrap();
-    assert_eq!(p.retired, Some(vec![first.clone()]));
+    assert_eq!(p.obsolete, vec![first.clone()]);
     assert!(d.join(&first).exists());
     let (records, _) = read_rule_history(d, &[]);
     assert_eq!(records.len(), 6);
     assert!(records.iter().all(|r| r.version_hash != "v0"));
     // Third compaction (nothing new but a run ended without records):
-    // the retired file is deleted now.
+    // the obsolete file is deleted now.
     let w3 = RunId::from_parts(1_900_000_200, 11);
     let rep = compact(d, "r", &[RunId::from_parts(1_800_000_009, 99)], &w3, 30.0).unwrap();
     assert!(rep.deleted.contains(&first));
