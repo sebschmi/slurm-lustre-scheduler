@@ -70,6 +70,13 @@ pub struct Limits {
     pub time_limit_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_limit_bytes: Option<u64>,
+    /// The bound the run is known to exceed after its last time-limit hit:
+    /// max(the limit it hit, its wall time). Raises the planned time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_exceeded_s: Option<f64>,
+    /// Likewise for memory: max(the limit it hit, its peak).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_exceeded_bytes: Option<u64>,
 }
 
 /// Flags of a held task, kept by the plugin.
@@ -640,6 +647,12 @@ impl Validate for Limits {
         }
         if let Some(m) = self.mem_limit_bytes {
             check_whole_mib("mem_limit_bytes", m)?;
+        }
+        if let Some(t) = self.time_exceeded_s {
+            check_positive_seconds("time_exceeded_s", t)?;
+        }
+        if self.mem_exceeded_bytes == Some(0) {
+            return Err("mem_exceeded_bytes must be > 0".into());
         }
         Ok(())
     }

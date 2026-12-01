@@ -31,6 +31,15 @@ pub const MAX_SWEEPS: u32 = 200;
 /// calibrated (eval §6) while it has fewer runs than this [plan choice].
 pub const YOUNG_VERSION_RUNS: usize = 200;
 
+/// When every run of a target is censored the likelihood keeps growing as
+/// the level rises, and EM drifts for as many sweeps as it is given. Then
+/// each imputed value is capped at this multiple of its bound (one
+/// escalation step): the fit converges in a few sweeps and does not depend
+/// on the sweep cap [plan choice]. A cap of 16 was tried and still drifted
+/// past 200 sweeps. With at least one exact run the fit is anchored and no
+/// cap applies.
+pub const ALL_CENSORED_CAP: f64 = 2.0;
+
 /// `run_cell` of a held-out run.
 const HELD_OUT: u32 = u32::MAX;
 
@@ -301,6 +310,9 @@ struct State {
     /// Censored runs: (run, cell, bound) and the current imputed value.
     censored: Vec<(u32, u32, f64)>,
     imputed: Vec<f64>,
+    /// No exact run in this target: imputations are capped (see
+    /// [`ALL_CENSORED_CAP`]).
+    all_censored: bool,
 }
 
 /// The τ² of a block from the sums of its partial residuals (method of
@@ -348,6 +360,7 @@ impl State {
             }
         }
         let imputed = censored.iter().map(|&(_, _, b)| b).collect();
+        let all_censored = censored.len() as f64 == st.n;
         // Cold initialisation: mu = mean y (bounds for censored runs),
         // effects 0, σ² = max(floor, var y), τ² = 0.
         let n = st.n;
@@ -376,6 +389,7 @@ impl State {
             a_exact,
             q_exact,
             censored,
+            all_censored,
             imputed,
         }
     }
@@ -472,7 +486,10 @@ impl State {
                 let fitted = self.mu + self.f_ps[p] + self.g_cell[c];
                 let var = self.sigma2 + pv_ps[p] + self.cell_variance(st, c, true);
                 let sd = var.sqrt();
-                let y = fitted + sd * inverse_mills((bound - fitted) / sd);
+                let mut y = fitted + sd * inverse_mills((bound - fitted) / sd);
+                if self.all_censored {
+                    y = y.min(bound + ALL_CENSORED_CAP.ln());
+                }
                 self.imputed[k] = y;
                 let dy = y - self.shift[c];
                 self.a[c] += dy;
@@ -711,16 +728,14 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
     Some(model)
 }
 
-/// The largest censoring bounds per fitted cell with censored runs.
+/// Per fitted cell with censored runs: the largest *unresolved* censoring
+/// bound per target. A bound is resolved when a later exact run of the same
+/// cell (by `at`) exceeded it: the kill was then a matter of that attempt's
+/// limit, and the floor would only ratchet limits up (review 2, N1).
 fn censored_cells(data: &HistoryData, st: &Structure) -> HashMap<(u32, u32, u32), CensoredCell> {
-    let mut out: HashMap<(u32, u32, u32), CensoredCell> = HashMap::new();
     let nb = st.cell_blocks.len();
-    for (run, &cell) in data.runs.iter().zip(&st.run_cell) {
-        if cell == HELD_OUT || !(run.obs[0].censored || run.obs[1].censored) {
-            continue;
-        }
-        let c = cell as usize;
-        let key = (
+    let key_of = |c: usize| {
+        (
             st.cell_ps[c],
             if st.levels.has_input {
                 st.cell_blocks[0][c]
@@ -728,23 +743,63 @@ fn censored_cells(data: &HistoryData, st: &Structure) -> HashMap<(u32, u32, u32)
                 u32::MAX
             },
             st.cell_blocks[nb - 1][c],
-        );
-        let e = out.entry(key).or_insert(CensoredCell {
-            param_set: key.0,
-            input: key.1,
-            version: key.2,
-            time: None,
-            mem: None,
-        });
-        let max = |old: Option<f64>, o: crate::data::Obs| {
-            if o.censored {
-                Some(old.map_or(o.y.exp(), |v: f64| v.max(o.y.exp())))
-            } else {
-                old
+        )
+    };
+    // (at, log bound) of the censored runs, (at, log value) of the exact
+    // runs, per cell and target.
+    type Points = [Vec<(f64, f64)>; 2];
+    let mut cens: HashMap<u32, Points> = HashMap::new();
+    for (run, &cell) in data.runs.iter().zip(&st.run_cell) {
+        if cell == HELD_OUT {
+            continue;
+        }
+        for t in 0..2 {
+            // A bound at the memory floor carries no information (an OOM
+            // kill below the run's own limit).
+            let informative = t == 0 || run.obs[t].y > crate::data::MEM_FLOOR_BYTES.ln();
+            if run.obs[t].censored && informative {
+                cens.entry(cell).or_default()[t].push((run.at, run.obs[t].y));
             }
+        }
+    }
+    let mut exact: HashMap<u32, Points> = HashMap::new();
+    for (run, &cell) in data.runs.iter().zip(&st.run_cell) {
+        if cell == HELD_OUT || !cens.contains_key(&cell) {
+            continue;
+        }
+        for t in 0..2 {
+            if !run.obs[t].censored {
+                exact.entry(cell).or_default()[t].push((run.at, run.obs[t].y));
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for (cell, points) in &cens {
+        let ex = exact.get(cell);
+        let unresolved = |t: usize| -> Option<f64> {
+            points[t]
+                .iter()
+                .filter(|(at, bound)| {
+                    !ex.is_some_and(|e| e[t].iter().any(|(a2, y)| a2 > at && y > bound))
+                })
+                .map(|&(_, bound)| bound.exp())
+                .reduce(f64::max)
         };
-        e.time = max(e.time, run.obs[0]);
-        e.mem = max(e.mem, run.obs[1]);
+        let (time, mem) = (unresolved(0), unresolved(1));
+        if time.is_none() && mem.is_none() {
+            continue;
+        }
+        let key = key_of(*cell as usize);
+        out.insert(
+            key,
+            CensoredCell {
+                param_set: key.0,
+                input: key.1,
+                version: key.2,
+                time,
+                mem,
+            },
+        );
     }
     out
 }

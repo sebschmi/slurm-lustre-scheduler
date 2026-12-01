@@ -20,7 +20,7 @@
 //! | `wildcard:<name>` | no | a (non-input) wildcard, in rule order |
 //! | `param:<name>` | no | a param |
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -90,6 +90,65 @@ pub fn records_from_csv(
     run_id: &RunId,
     now: f64,
 ) -> Result<Vec<HistoryRecord>, ImportError> {
+    let (records, undated) = read_csv(input, run_id, now)?;
+    check_undated(&records, &undated, &BTreeMap::new())
+        .map_err(|message| ImportError { row: 0, message })?;
+    Ok(records)
+}
+
+/// (rule, version) pairs whose rows had no `version_first_seen`.
+pub type Undated = BTreeSet<(String, String)>;
+
+/// Versions are ordered by first seen: without it, the order of several
+/// versions of a rule would be made up. Fails if an undated version's rule
+/// has another version among `records` or in `existing` (rule → versions
+/// already in the history).
+pub fn check_undated(
+    records: &[HistoryRecord],
+    undated: &Undated,
+    existing: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), String> {
+    for (rule, version) in undated {
+        let mut versions: BTreeSet<&str> = records
+            .iter()
+            .filter(|r| &r.rule == rule)
+            .map(|r| r.version_hash.as_str())
+            .collect();
+        versions.extend(existing.get(rule).into_iter().flatten().map(String::as_str));
+        if versions.len() > 1 {
+            return Err(format!(
+                "rule {rule:?} has {} versions (with the history) but version {version:?} has \
+                 rows without version_first_seen; give it for every row",
+                versions.len()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The versions of each given rule already in `history_dir/<rule>/`
+/// (compacted files).
+pub fn history_versions(
+    history_dir: &Path,
+    rules: impl IntoIterator<Item = String>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    rules
+        .into_iter()
+        .map(|rule| {
+            let (records, _) = crate::store::read_rule_history(&history_dir.join(&rule), &[]);
+            let versions = records.into_iter().map(|r| r.version_hash).collect();
+            (rule, versions)
+        })
+        .collect()
+}
+
+/// Reads the CSV like [`records_from_csv`], without the version check;
+/// returns the records and the undated (rule, version) pairs.
+pub fn read_csv(
+    input: impl Read,
+    run_id: &RunId,
+    now: f64,
+) -> Result<(Vec<HistoryRecord>, Undated), ImportError> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(true)
         .from_reader(input);
@@ -126,7 +185,7 @@ pub fn records_from_csv(
     }
     let worker = WorkerName::new(run_id, 0);
     let mut out = Vec::new();
-    let mut undated: std::collections::BTreeSet<(String, String)> = Default::default();
+    let mut undated = Undated::new();
     for (i, row) in reader.records().enumerate() {
         let row_no = i + 1;
         let err = |message: String| ImportError {
@@ -208,26 +267,7 @@ pub fn records_from_csv(
         }
         out.push(record);
     }
-    // Versions are ordered by first seen: without it, the order of several
-    // versions of a rule would be made up.
-    for (rule, version) in &undated {
-        let versions: std::collections::BTreeSet<&str> = out
-            .iter()
-            .filter(|r| &r.rule == rule)
-            .map(|r| r.version_hash.as_str())
-            .collect();
-        if versions.len() > 1 {
-            return Err(ImportError {
-                row: 0,
-                message: format!(
-                    "rule {rule:?} has {} versions but version {version:?} has rows without \
-                     version_first_seen; give it for every row",
-                    versions.len()
-                ),
-            });
-        }
-    }
-    Ok(out)
+    Ok((out, undated))
 }
 
 /// FNV-1a of the imported bytes: the random part of the import's run id,

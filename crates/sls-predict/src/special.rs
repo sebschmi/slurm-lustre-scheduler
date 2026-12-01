@@ -33,6 +33,17 @@ pub fn inverse_mills(a: f64) -> f64 {
     }
 }
 
+/// Var[Z | Z > a] for Z ~ N(0, 1): 1 + aλ − λ² with λ the inverse Mills
+/// ratio (1/a² in the far tail), never negative.
+pub fn truncated_variance(a: f64) -> f64 {
+    if a < MILLS_ASYMPTOTIC_FROM {
+        let l = inverse_mills(a);
+        (1.0 + a * l - l * l).max(0.0)
+    } else {
+        1.0 / (a * a)
+    }
+}
+
 /// Φ⁻¹(p) for 0 < p < 1: Acklam's rational approximation refined by one
 /// Halley step (relative error about 1e-15).
 pub fn quantile(p: f64) -> f64 {

@@ -369,12 +369,30 @@
       "additionalProperties": false,
       "description": "Escalated kill limits (plan §5.4); each is absent if not escalated.",
       "properties": {
+        "mem_exceeded_bytes": {
+          "description": "Likewise for memory: max(the limit it hit, its peak).",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "mem_limit_bytes": {
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "time_exceeded_s": {
+          "description": "The bound the run is known to exceed after its last time-limit hit:\nmax(the limit it hit, its wall time). Raises the planned time.",
+          "format": "double",
+          "type": [
+            "number",
             "null"
           ]
         },

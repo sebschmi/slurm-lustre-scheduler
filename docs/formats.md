@@ -72,6 +72,8 @@ Header: `run_id`, `host`, optional `boot_id`, `pid`, `pid_start_ticks` (field 22
 ### History record (`sls-history`)
 One observation per line, every line enveloped, so files merge by concatenation. `at`, `run_id` (the worker's run), `worker`, `task_id`, `rule`, `version_hash`, `version_first_seen`, optional `factor_group`, `wildcards` and `params` (required, possibly empty, ordered `[name, value]` pairs), `threads`, optional `input_key`, `attempt` (≥ 1), `outcome` (`ok`, `time_limit`, `mem_limit`, `oom_killed`, `interrupted`, `error`), `wall_s`, `overhead_s`, `peak_rss_bytes`, `time_limit_s`, `mem_limit_bytes`, optional `slurm_job_id`, `host`. Readers deduplicate by (`run_id`, `worker`, `task_id`), keeping the first record (`dedup_history`).
 
+How `sls-predict` reads the measurements (writers, P6, must record them so): `ok` — both exact; `time_limit` — time > max(`wall_s`, `time_limit_s`), memory > `peak_rss_bytes`; `mem_limit` — memory > max(`peak_rss_bytes`, `mem_limit_bytes`), time > `wall_s`; `oom_killed` (kernel kill, plan §3.4) — memory > max(peak, limit) only if `peak_rss_bytes` ≥ the run's own `mem_limit_bytes`, otherwise no memory information, and time > `wall_s`; `interrupted` — both above the measured values; `error` — not used (only `overhead_s` counts). So `mem_limit_bytes` must be the limit the run actually had, and `at` must be the time the run ended (a kill is resolved by a later successful run of the same cell).
+
 ### `compacted.json` (`sls-history-compacted`)
 `rule`, `files` (names in `history/<rule>/`, no `/`), `obsolete` (earlier compacted files the next compaction deletes; disjoint from `files`), `written_at`, `written_by`.
 
@@ -100,6 +102,8 @@ JSON lines; every request has an `id` and gets exactly one reply with the same `
 | `release` | `task_ids`, `not_before?` | `release {unknown}` |
 | `predict` | `features`, `escalated?` | `predict {prediction}` |
 | `shutdown` | | `ack` |
+
+`escalated` (`Limits`): optional `time_limit_s`, `mem_limit_bytes` (whole MiB), and the bounds the run is known to exceed after its last limit hit, `time_exceeded_s` and `mem_exceeded_bytes` = max(the limit it hit, its wall time / peak); `sls_predict::Escalation` fills them. After a time escalation the planned time uses `time_exceeded_s` (else `time_limit_s` / 2).
 
 `state_changes` (tag `change`) let the plugin keep its replay mirror without re-implementing the holding rules: `calibration_sampled {rule, version_hash, factor_group?, sample, started_at}`, `calibration_done {rule, version_hash, factor_group?, at}`, `packable_since {task_id, packable_since?}` (absent: no longer packable). The Python `ReplayMirror` applies them, tracks `outstanding` from the plugin's `collected` sends (`ReplayMirror.collected`), and rebuilds the `calibration` replay request.
 
