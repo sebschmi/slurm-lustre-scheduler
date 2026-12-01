@@ -122,8 +122,26 @@ jobs:
           snakemake --executor slurm-lustre --help | grep -- --slurm-lustre-hold-time
           # Against the installed wheel (not the source tree), with its binary.
           SLS_REQUIRE_WHEEL=1 pytest
+
+  e2e:
+    name: End-to-end tests (Python 3.14)
+    needs: wheel-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
+      - name: Install the wheel into a fresh venv together with Snakemake
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install dist/*.whl snakemake==9.27.1 pytest==9.2.0
       # Real Snakemake against the fake Slurm and the wheel's binary (P6;
-      # about 8 min, the walltime test alone takes 2 min).
+      # about 7 min, the walltime test alone takes 2 min).
       - name: End-to-end tests
         run: |
           export PATH="$RUNNER_TEMP/wheel-venv/bin:$PATH"

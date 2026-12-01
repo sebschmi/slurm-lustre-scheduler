@@ -229,6 +229,10 @@ def test_job_processes_tracked(fake: FakeSlurm, workdir: Path) -> None:
     log = workdir / "term.log"
     script = write_script(
         workdir / "s.sh",
+        # The batch shell must outlive the SIGTERM until KillWait: a shell
+        # that dies at once gets its leftovers SIGKILLed (like slurmstepd)
+        # before the helpers' traps can log their SIGTERM.
+        "trap ':' TERM\n"
         f"{helper} plain {log} {workdir}/plain.pid &\n"
         f"setsid {helper} setsid {log} {workdir}/setsid.pid &\n"
         # Double fork with a cleared environment: no tag, reparented to the
