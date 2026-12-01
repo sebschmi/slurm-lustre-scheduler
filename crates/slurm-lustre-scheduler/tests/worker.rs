@@ -560,9 +560,14 @@ fn maxrss_is_recorded_without_samples() {
 /// pages. RssAnon summed over the 4 processes is about 240 MB; the
 /// proportional set size about 60 MB.
 fn cow_fork_script() -> String {
+    cow_fork_script_for(1.5)
+}
+
+/// [`cow_fork_script`] with children that live `seconds`.
+fn cow_fork_script_for(seconds: f64) -> String {
     format!(
         "{} -c 'import os, time\nx = b\"x\" * (60 * 1000 * 1000)\npids = []\n\
-         for _ in range(3):\n    pid = os.fork()\n    if pid == 0:\n        time.sleep(1.5)\n        os._exit(0)\n    pids.append(pid)\n\
+         for _ in range(3):\n    pid = os.fork()\n    if pid == 0:\n        time.sleep({seconds})\n        os._exit(0)\n    pids.append(pid)\n\
          for pid in pids: os.waitpid(pid, 0)'",
         python()
     )
@@ -588,6 +593,73 @@ fn cow_after_fork_is_counted_once() {
     let (_, _, _, _, peak, _) = done.finished("1-1");
     assert!((50_000_000..150 * MIB).contains(&peak), "peak {peak}");
     assert!(pss_reads(&s.log()) > 0);
+}
+
+#[test]
+fn slow_pss_read_is_not_a_hang() {
+    // R1: each smaps_rollup read takes 1.5 s (as for a process of about
+    // 100 GiB). The status sum is over the 150 MiB limit, so the worker asks
+    // for PSS and waits for the answer (about 6 s for 4 processes) without
+    // excluding anyone or killing on the status sum.
+    let mut s = Setup::new();
+    s.env("SLS_WORKER_TEST_PSS_DELAY_MS", "1500");
+    s.task(1, &cow_fork_script_for(8.0))
+        .insert("mem_limit_bytes".into(), json!(150 * MIB));
+    let done = s.run();
+    done.assert_success();
+    let log = s.log();
+    assert_eq!(done.outcome("1-1"), Outcome::Ok, "{log}");
+    assert!(!log.contains("hangs"), "{log}");
+    assert!(pss_reads(&log) >= 4, "{log}");
+}
+
+#[test]
+fn non_dumpable_hog_is_killed() {
+    // R2: smaps_rollup of a non-dumpable process is unreadable (EACCES);
+    // its status memory counts instead of 0.
+    let mut s = Setup::new();
+    let script = format!(
+        "{} -c 'import ctypes, time\nctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n\
+         x = b\"x\" * (80 * 1000 * 1000)\ntime.sleep(30)'",
+        python()
+    );
+    s.task(1, &script)
+        .insert("mem_limit_bytes".into(), json!(48 * MIB));
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(done.outcome("1-1"), Outcome::MemLimit, "{}", s.log());
+}
+
+#[test]
+fn every_task_ends_with_a_line_at_the_hard_deadline() {
+    // R4: the hard deadline (4 s, a test hook; room for a late start under
+    // load) cuts tasks short: one in its
+    // time-limit kill delay gets `finished {time_limit}`, a held zombie's
+    // task its normal `finished` line, any other `interrupted`.
+    let mut s = Setup::new();
+    s.env("SLS_WORKER_TEST_HARD_DEADLINE_S", "4");
+    s.worker().insert("kill_delay_s".into(), json!(30.0));
+    s.task(1, "trap '' TERM; sleep 30")
+        .insert("time_limit_s".into(), json!(0.5));
+    s.task(2, "sleep 30");
+    let held = "trap 'sleep 30' TERM; while :; do sleep 0.1; done";
+    s.task(
+        3,
+        &format!("set -euo pipefail; sh -c \"{held}\"; echo after"),
+    )
+    .insert("time_limit_s".into(), json!(0.5));
+    let done = s.run();
+    done.assert_success();
+    assert!(done.elapsed < Duration::from_secs(10), "{:?}", done.elapsed);
+    assert_eq!(done.outcome("1-1"), Outcome::TimeLimit);
+    assert_eq!(done.finished("1-1").1, None);
+    assert!(matches!(done.last("2-1"), ManifestLine::Interrupted { .. }));
+    assert_eq!(done.outcome("3-1"), Outcome::TimeLimit);
+    assert_eq!(done.finished("3-1").1, Some(libc::SIGTERM));
+    assert!(matches!(
+        done.manifest.lines.last(),
+        Some(ManifestLine::WorkerDone { .. })
+    ));
 }
 
 #[test]

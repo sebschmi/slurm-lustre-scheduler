@@ -118,9 +118,10 @@ pub enum ManifestLine {
         cpu_s: f64,
         /// The sampled peak of an estimate of the memory the worker enforces
         /// the limit on: the proportional `Pss_Anon + Pss_Shmem + SwapPss`
-        /// sum when read, else the status sum `RssAnon + RssShmem + VmSwap`
-        /// scaled by the last PSS/status ratio (never above the status
-        /// sum). 0 if the task ended before the first sample.
+        /// sum of the last read plus the growth of the status sum
+        /// `RssAnon + RssShmem + VmSwap` since then (never above the status
+        /// sum; the status sum before any read). 0 if the task ended before
+        /// the first sample.
         peak_rss_bytes: u64,
         /// The largest `ru_maxrss` of the task's processes the worker reaped
         /// (its main process includes its waited-for descendants): resident

@@ -277,6 +277,10 @@ impl Worker {
             .and_then(|v| v.parse::<f64>().ok())
             .map(|ms| dur(ms / 1000.0));
         let wake = Arc::new(EventFd::new().map_err(|e| format!("eventfd: {e}"))?);
+        let pss_delay = std::env::var(crate::TEST_PSS_DELAY_ENV)
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .map(|ms| dur(ms / 1000.0));
         let buffer = usize::try_from(spec.io_buffer_bytes).unwrap_or(usize::MAX);
         let io = IoHub::start(buffer, write_delay, wake.clone())
             .map_err(|e| format!("I/O threads: {e}"))?;
@@ -308,7 +312,7 @@ impl Worker {
             order,
             tags,
             leaders: HashMap::new(),
-            tracker: Tracker::new(),
+            tracker: Tracker::new(wake.clone(), pss_delay),
             snapshot: Snapshot::default(),
             manifest,
             io,
@@ -330,7 +334,11 @@ impl Worker {
             watchdog: dur(spec.watchdog_interval_s),
             next_tick: started,
             finish_deadline: started,
-            hard_deadline: started + dur(end_at_unix - started_unix),
+            hard_deadline: started
+                + std::env::var(crate::TEST_HARD_DEADLINE_ENV)
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .map_or(dur(end_at_unix - started_unix), dur),
             batch,
         })
     }
@@ -386,6 +394,11 @@ impl Worker {
             // Reap first (K6): an exit that happened before a signal is
             // seen as such.
             self.reap_all();
+            if self.tracker.poll_readers() {
+                // New tags: assign the processes (and count orphans) now.
+                self.next_tick = Instant::now();
+            }
+            self.apply_pss_answers();
             for signal in sys::read_signals(&self.signals) {
                 match signal {
                     libc::SIGUSR1 => self.on_usr1(),
@@ -518,15 +531,48 @@ impl Worker {
                 .unwrap_or_default();
             run.cpu_live_s =
                 self.snapshot.task_cpu_ticks.get(&idx).copied().unwrap_or(0) as f64 / ticks;
-            run.peak_sampled = run.peak_sampled.max(mem.estimate_bytes);
-            let Some(measure) = mem.kill_measure(task.mem_limit_bytes) else {
-                continue;
-            };
-            if measure > task.mem_limit_bytes && !run.mem_killed && !run.interrupted {
+            if let Some(estimate) = mem.estimate_bytes {
+                run.peak_sampled = run.peak_sampled.max(estimate);
+            }
+            // A status sum over the limit asks for PSS (the tracker started
+            // the read); the kill waits for its answer. Only after slow
+            // reads stopped does the status sum decide.
+            if self.snapshot.status_decides
+                && mem.status_bytes > task.mem_limit_bytes
+                && !run.mem_killed
+                && !run.interrupted
+            {
                 run.mem_killed = true;
                 log(&format!(
-                    "task {}: memory {measure} bytes above its limit {}: SIGKILL",
-                    task.task_id, task.mem_limit_bytes
+                    "task {}: memory {} bytes (status sum) above its limit {}: SIGKILL",
+                    task.task_id, mem.status_bytes, task.mem_limit_bytes
+                ));
+                to_kill.push(idx);
+            }
+        }
+        for idx in to_kill {
+            self.signal_task(idx, libc::SIGKILL);
+        }
+        self.apply_pss_answers();
+    }
+
+    /// Kill decisions on the PSS answers that arrived (R1): above its limit
+    /// the task gets SIGKILL. An answer also updates the peak.
+    fn apply_pss_answers(&mut self) {
+        let mut to_kill = Vec::new();
+        for (idx, answer) in self.tracker.take_answers() {
+            let task = &self.batch.tasks[idx];
+            let State::Running(run) = &mut self.states[idx] else {
+                continue;
+            };
+            run.peak_sampled = run
+                .peak_sampled
+                .max(crate::track::peak_estimate(answer.status, Some(answer)));
+            if answer.pss > task.mem_limit_bytes && !run.mem_killed && !run.interrupted {
+                run.mem_killed = true;
+                log(&format!(
+                    "task {}: memory {} bytes (PSS) above its limit {}: SIGKILL",
+                    task.task_id, answer.pss, task.mem_limit_bytes
                 ));
                 to_kill.push(idx);
             }
@@ -1228,7 +1274,80 @@ impl Worker {
         (Instant::now() + wait).min(self.hard_deadline)
     }
 
+    /// At the hard deadline with tasks left (R4): every task gets an end
+    /// line. A held main process is reaped (its normal `finished` line); a
+    /// task the worker was killing for its own limit gets a `finished` line
+    /// with that outcome and the measurements so far; any other running
+    /// task `interrupted`; a preparing one `not_started {stopping}`.
+    fn end_unfinished(&mut self) {
+        self.stop_admission(true);
+        let held: Vec<(usize, i32)> = self
+            .running()
+            .filter(|(_, run)| run.held_since_scan.is_some())
+            .map(|(idx, run)| (idx, run.pid))
+            .collect();
+        for (idx, pid) in held {
+            self.finish_leader(idx, pid);
+        }
+        self.write_interrupted();
+        for idx in 0..self.states.len() {
+            let State::Running(run) = &self.states[idx] else {
+                continue;
+            };
+            let (pid, out, err) = (run.pid, run.out, run.err);
+            let outcome = if run.mem_killed {
+                Some(Outcome::MemLimit)
+            } else if run.term_sent.is_some() {
+                Some(Outcome::TimeLimit)
+            } else {
+                None
+            };
+            if let Some(outcome) = outcome {
+                let (stdout_bytes, stderr_bytes) = (self.bytes(out), self.bytes(err));
+                let task_id = self.task(idx).task_id.clone();
+                let State::Running(run) = &self.states[idx] else {
+                    continue;
+                };
+                let wall_s = run.started.elapsed().as_secs_f64();
+                let at = now_unix();
+                let line = ManifestLine::Finished {
+                    task_id,
+                    at,
+                    started_at: (at - wall_s).max(0.0),
+                    outcome,
+                    exit_code: None,
+                    signal: None,
+                    wall_s,
+                    cpu_s: run.cpu_live_s + run.cpu_reaped_s,
+                    peak_rss_bytes: run.peak_sampled,
+                    maxrss_bytes: Some(run.maxrss_reaped).filter(|&m| m > 0),
+                    overhead_s: run.overhead_s,
+                    stdout_bytes,
+                    stderr_bytes,
+                };
+                self.manifest.write(&line);
+            }
+            log(&format!(
+                "task {} still running at the deadline: SIGKILL",
+                self.task(idx).task_id
+            ));
+            self.signal_task(idx, libc::SIGKILL);
+            // From now on an ordinary child: reaped without a task.
+            self.leaders.remove(&pid);
+            self.states[idx] = State::Done;
+        }
+        self.flush_pending(true);
+        self.manifest.sync();
+    }
+
     fn finish(&mut self) -> ExitStatus {
+        if self
+            .states
+            .iter()
+            .any(|s| matches!(s, State::Running(_) | State::Preparing))
+        {
+            self.end_unfinished();
+        }
         // Untagged orphans and leftovers: kill and reap (no slow reads).
         self.finish_deadline = self.bounded(KILL_LEFTOVERS);
         let all_gone = self.finish_wait(|w| {

@@ -96,10 +96,25 @@ pub fn parse_pss(text: &str) -> Option<u64> {
     Some(kib * 1024)
 }
 
+/// The result of reading a process's proportional memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pss {
+    Bytes(u64),
+    /// The process is gone (ENOENT, ESRCH) or has no PSS (a zombie): 0.
+    Gone,
+    /// Any other error (EACCES for a non-dumpable process, …): the caller
+    /// uses the process's status memory instead (R2).
+    Unreadable,
+}
+
 /// The proportional memory of a process ([`parse_pss`]). It takes the
 /// target's mmap lock, so it may block: never call it on the main thread.
-pub fn pss_bytes(pid: i32) -> Option<u64> {
-    parse_pss(&fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?)
+pub fn pss_bytes(pid: i32) -> Pss {
+    match fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+        Ok(text) => parse_pss(&text).map_or(Pss::Gone, Pss::Bytes),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => Pss::Gone,
+        Err(_) => Pss::Unreadable,
+    }
 }
 
 /// The direct children of a process, from `/proc/<pid>/task/*/children`
@@ -289,7 +304,8 @@ mod tests {
             Some(604 * 1024)
         );
         assert_eq!(parse_pss(""), None);
-        assert!(pss_bytes(std::process::id() as i32).unwrap() > 0);
+        assert!(matches!(pss_bytes(std::process::id() as i32), Pss::Bytes(b) if b > 0));
+        assert_eq!(pss_bytes(i32::MAX), Pss::Gone);
     }
 
     #[test]

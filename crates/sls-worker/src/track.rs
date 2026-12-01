@@ -9,37 +9,50 @@
 //!   (K7): a task's main process; a known process; a direct child of the
 //!   worker (reparented) by its `SLS_TASK_ID`, else an untagged orphan;
 //!   deeper processes inherit their parent's owner.
-//! - **Memory** (plan v9 §3.3 step 5, K1, Q3): the status sum
+//! - **Memory** (plan §3.3 step 5, K1, Q3): the status sum
 //!   `RssAnon + RssShmem + VmSwap` over a task's processes is read every
 //!   tick; it is an upper bound of the proportional sum
-//!   `Pss_Anon + Pss_Shmem + SwapPss`. `smaps_rollup` (about 9 ms per GiB,
-//!   under the target's mmap lock) is read only for a task whose status sum
-//!   exceeds its limit, before the kill decision, and for the peak at most
-//!   every [`PEAK_PSS_INTERVAL`] when the status sum has grown beyond what
-//!   it was at the last read.
-//! - **Slow reads** (`environ`, `cmdline`, `smaps_rollup` can block on a
-//!   process in D state) run on a helper thread with a timeout. The helper
-//!   publishes the pid it is reading; after a timeout that pid is excluded
-//!   from later slow reads (its status memory and an unreadable tag are
-//!   used instead). After [`MAX_STUCK_HELPERS`] hanging helpers, slow reads
-//!   stop altogether: the status sum then decides (safe: an upper bound).
+//!   `Pss_Anon + Pss_Shmem + SwapPss`. `smaps_rollup` is read only for a
+//!   task whose status sum exceeds its limit (the kill is decided on that
+//!   answer), and for the peak of a large task with several processes every
+//!   [`PEAK_PSS_INTERVAL`].
+//! - **Slow reads** (`environ`/`cmdline` for new reparented processes,
+//!   `smaps_rollup`) run on helper threads that may take as long as they
+//!   need (about 10–18 ms per GiB of each process's RSS for
+//!   `smaps_rollup`, R1): the tick never waits for them; their answers are
+//!   taken when they arrive (the helper wakes the main loop). A task over
+//!   its status-sum limit gets no kill decision until its PSS answer is in.
+//!   Only a **stall** on one process (30 s, or 2 s while that process is in
+//!   state D) excludes it, by (pid, starttime): it is not read again (its
+//!   status memory counts, it has no tag), and the helper is abandoned.
+//!   After [`MAX_ABANDONED`] abandoned helpers no slow reads are made and
+//!   the status sum decides (an upper bound).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::log;
-use crate::procfs::{self, Stat};
+use crate::procfs::{self, Pss, Stat};
+use crate::sys::EventFd;
 
-/// How long a scan waits for its slow reads.
-const SLOW_READ_TIMEOUT: Duration = Duration::from_secs(1);
-/// At most this many helper threads may hang (D state) before slow reads
-/// are skipped altogether.
-const MAX_STUCK_HELPERS: usize = 4;
-/// The peak of a task with several processes is sampled from PSS at most
-/// this often (a kill decision reads it whenever needed).
+/// A read that has not finished after this long is a hang.
+const STALL: Duration = Duration::from_secs(30);
+/// … or after this long while the process read is in state D.
+const STALL_IN_D: Duration = Duration::from_secs(2);
+/// After this many abandoned helpers, no slow reads are made at all.
+const MAX_ABANDONED: usize = 4;
+/// The peak of a large task with several processes is sampled from PSS
+/// this often (R3).
 pub const PEAK_PSS_INTERVAL: Duration = Duration::from_secs(60);
+/// "Large" for the peak samples: a status sum of at least this, or of half
+/// the task's limit.
+const PEAK_SAMPLE_BYTES: u64 = 1 << 30;
+
+/// A process: (pid, starttime).
+type Key = (i32, u64);
 
 /// Who a process belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,31 +67,31 @@ pub enum Owner {
 pub struct TaskMem {
     /// Σ `RssAnon + RssShmem + VmSwap`: an upper bound of the PSS sum.
     pub status_bytes: u64,
-    /// Σ PSS, if it was read this tick for every process of the task (a
-    /// process excluded after a hanging read counts with its status
-    /// memory; after slow reads stopped, this is the status sum).
-    pub pss_bytes: Option<u64>,
-    /// The best estimate of the enforced measure for the peak: the PSS sum
-    /// when read, else the status sum scaled by the task's last PSS/status
-    /// ratio (1 before the first read), never above the status sum.
-    pub estimate_bytes: u64,
+    /// The estimate of the enforced measure for the peak ([`peak_estimate`]);
+    /// `None` for a task with several processes over its limit before its
+    /// first PSS answer (the status sum would overstate it; the answer
+    /// sets the peak).
+    pub estimate_bytes: Option<u64>,
     pub processes: usize,
 }
 
-impl TaskMem {
-    /// The measure a kill is decided on, if it may be decided this tick:
-    /// the status sum when it is within the limit (then so is PSS); else
-    /// the PSS sum; for a single process without an answer, its status.
-    pub fn kill_measure(&self, limit: u64) -> Option<u64> {
-        if self.status_bytes <= limit {
-            Some(self.status_bytes)
-        } else if let Some(pss) = self.pss_bytes {
-            Some(pss)
-        } else if self.processes == 1 {
-            Some(self.status_bytes)
-        } else {
-            None
-        }
+/// A PSS answer for one task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PssAnswer {
+    /// Σ PSS over the task's processes (a gone process 0; an unreadable or
+    /// excluded one its status memory).
+    pub pss: u64,
+    /// Σ status memory, read at the same time.
+    pub status: u64,
+}
+
+/// The peak estimate (R3): the PSS of the last read, plus any growth of the
+/// status sum since then counted as private; never above the status sum.
+/// Without a PSS read: the status sum.
+pub fn peak_estimate(status: u64, last: Option<PssAnswer>) -> u64 {
+    match last {
+        Some(at) => status.min(at.pss + status.saturating_sub(at.status)),
+        None => status,
     }
 }
 
@@ -95,6 +108,8 @@ pub struct Snapshot {
     pub task_cpu_ticks: HashMap<usize, u64>,
     /// Σ status memory of untagged orphans.
     pub orphan_mem: u64,
+    /// Slow reads stopped: a status sum over the limit decides by itself.
+    pub status_decides: bool,
 }
 
 impl Snapshot {
@@ -106,58 +121,127 @@ impl Snapshot {
     }
 }
 
-#[derive(Default)]
-struct SlowRequest {
-    tags: Vec<i32>,
-    pss: Vec<i32>,
+/// What a helper is reading now, and since when (one slot per helper).
+type Slot = Arc<Mutex<Option<(Key, Instant)>>>;
+
+struct Inflight<T> {
+    rx: Receiver<T>,
+    slot: Slot,
 }
 
-#[derive(Default)]
-struct SlowResult {
-    /// pid → its `SLS_TASK_ID` (`None`: none, or unreadable) and command.
-    tags: HashMap<i32, (Option<String>, String)>,
-    /// pid → PSS (0 if the process is gone or a zombie, Q4).
-    pss: HashMap<i32, u64>,
+enum Polled<T> {
+    Idle,
+    Waiting,
+    Answer(T),
+    /// The helper stalls on this process: abandoned.
+    Stalled(Key),
 }
 
-/// Per task, for the occasional PSS samples of the peak.
+/// One helper thread at a time for one kind of slow read.
+struct AsyncReader<T> {
+    inflight: Option<Inflight<T>>,
+}
+
+impl<T: Send + 'static> AsyncReader<T> {
+    fn new() -> Self {
+        AsyncReader { inflight: None }
+    }
+
+    fn busy(&self) -> bool {
+        self.inflight.is_some()
+    }
+
+    /// Starts `job` on a helper thread. The job calls its argument before
+    /// each read with the process it reads.
+    fn start(&mut self, wake: &Arc<EventFd>, job: impl FnOnce(&dyn Fn(Key)) -> T + Send + 'static) {
+        let slot: Slot = Arc::default();
+        let (tx, rx) = mpsc::channel();
+        let (marks, wake) = (slot.clone(), wake.clone());
+        let spawned = std::thread::Builder::new()
+            .name("sls-proc-reader".into())
+            .spawn(move || {
+                let mark = |key: Key| *marks.lock().unwrap() = Some((key, Instant::now()));
+                let result = job(&mark);
+                let _ = tx.send(result);
+                wake.notify();
+            });
+        if spawned.is_ok() {
+            self.inflight = Some(Inflight { rx, slot });
+        }
+    }
+
+    fn poll(&mut self) -> Polled<T> {
+        let Some(inflight) = &self.inflight else {
+            return Polled::Idle;
+        };
+        if let Ok(answer) = inflight.rx.try_recv() {
+            self.inflight = None;
+            return Polled::Answer(answer);
+        }
+        let current = *inflight.slot.lock().unwrap();
+        if let Some((key, since)) = current {
+            let stalled = since.elapsed();
+            let in_d = || {
+                procfs::read_stat(key.0).is_some_and(|s| s.starttime == key.1 && s.state == b'D')
+            };
+            if stalled >= STALL || (stalled >= STALL_IN_D && in_d()) {
+                self.inflight = None;
+                return Polled::Stalled(key);
+            }
+        }
+        Polled::Waiting
+    }
+}
+
+/// Per task, for the PSS reads.
 #[derive(Clone, Copy, Debug)]
-struct PeakState {
+struct PssState {
     /// When the task was first seen, or its PSS last read.
     last_read: Instant,
-    /// The status sum at the last PSS read (0: never read).
-    status_at_read: u64,
-    /// PSS / status at the last read.
-    ratio: f64,
+    last: Option<PssAnswer>,
 }
 
+type TagMap = HashMap<Key, (Option<String>, String)>;
+
 pub struct Tracker {
-    owners: HashMap<(i32, u64), Owner>,
-    logged_orphans: HashSet<(i32, u64)>,
+    owners: HashMap<Key, Owner>,
+    logged_orphans: HashSet<Key>,
     cgroup_procs: Option<String>,
-    stuck: Arc<AtomicUsize>,
-    /// The pid the current helper is reading (0: none).
-    reading: Arc<AtomicI32>,
-    /// Pids whose slow read hung: never read again.
-    excluded: HashSet<i32>,
+    wake: Arc<EventFd>,
+    tag_reader: AsyncReader<TagMap>,
+    /// Tags read, until the process is gone.
+    tag_results: TagMap,
+    pss_reader: AsyncReader<HashMap<usize, PssAnswer>>,
+    /// PSS answers not yet taken by the worker.
+    answers: Vec<(usize, PssAnswer)>,
+    /// Processes whose slow read stalled: never read again.
+    excluded: HashSet<Key>,
+    abandoned: usize,
     stopped: bool,
-    peak: HashMap<usize, PeakState>,
+    pss: HashMap<usize, PssState>,
     pss_reads: Arc<AtomicU64>,
+    /// Test hook: a sleep before each `smaps_rollup` read.
+    pss_delay: Option<Duration>,
     seq: u64,
 }
 
 impl Tracker {
-    pub fn new() -> Tracker {
+    pub fn new(wake: Arc<EventFd>, pss_delay: Option<Duration>) -> Tracker {
         Tracker {
             owners: HashMap::new(),
             logged_orphans: HashSet::new(),
             cgroup_procs: procfs::own_cgroup_procs_path(),
-            stuck: Arc::default(),
-            reading: Arc::default(),
+            wake,
+            tag_reader: AsyncReader::new(),
+            tag_results: HashMap::new(),
+            pss_reader: AsyncReader::new(),
+            answers: Vec::new(),
             excluded: HashSet::new(),
+            abandoned: 0,
             stopped: false,
-            peak: HashMap::new(),
+            pss: HashMap::new(),
             pss_reads: Arc::default(),
+            pss_delay,
             seq: 0,
         }
     }
@@ -172,75 +256,63 @@ impl Tracker {
         self.pss_reads.load(Ordering::SeqCst)
     }
 
-    /// Runs the slow reads on a helper thread, waiting at most
-    /// [`SLOW_READ_TIMEOUT`]. `None`: no answer (timeout, or slow reads
-    /// stopped).
-    fn slow_reads(&mut self, request: SlowRequest) -> Option<SlowResult> {
-        if request.tags.is_empty() && request.pss.is_empty() {
-            return Some(SlowResult::default());
+    fn stalled(&mut self, key: Key, what: &str) {
+        self.abandoned += 1;
+        if self.excluded.insert(key) {
+            log(&format!(
+                "reading /proc/{}/{what} hangs: the process is not read again (its status \
+                 memory counts, it has no tag)",
+                key.0
+            ));
         }
-        if self.stopped {
-            return None;
-        }
-        if self.stuck.load(Ordering::SeqCst) >= MAX_STUCK_HELPERS {
+        if self.abandoned >= MAX_ABANDONED && !self.stopped {
             self.stopped = true;
             log(&format!(
-                "{MAX_STUCK_HELPERS} /proc reads hang (processes in D state?): no more \
-                 smaps_rollup/environ reads; the status memory sum (an upper bound of PSS) \
-                 decides, reparented processes count as untagged"
+                "{MAX_ABANDONED} /proc reads hung: no more smaps_rollup/environ reads; the \
+                 status memory sum (an upper bound of PSS) decides, reparented processes \
+                 count as untagged"
             ));
-            return None;
         }
-        let (tx, rx) = mpsc::channel();
-        let (stuck, reading, reads) = (
-            self.stuck.clone(),
-            self.reading.clone(),
-            self.pss_reads.clone(),
-        );
-        stuck.fetch_add(1, Ordering::SeqCst);
-        let spawned = std::thread::Builder::new()
-            .name("sls-proc-reader".into())
-            .spawn(move || {
-                let mut result = SlowResult::default();
-                for pid in request.tags {
-                    reading.store(pid, Ordering::SeqCst);
-                    result
-                        .tags
-                        .insert(pid, (procfs::task_tag(pid), procfs::cmdline(pid)));
-                }
-                for pid in request.pss {
-                    reading.store(pid, Ordering::SeqCst);
-                    reads.fetch_add(1, Ordering::SeqCst);
-                    // Gone, or a zombie without memory: 0 (Q4).
-                    result.pss.insert(pid, procfs::pss_bytes(pid).unwrap_or(0));
-                }
-                reading.store(0, Ordering::SeqCst);
-                stuck.fetch_sub(1, Ordering::SeqCst);
-                let _ = tx.send(result);
-            });
-        if spawned.is_err() {
-            self.stuck.fetch_sub(1, Ordering::SeqCst);
-            return None;
-        }
-        match rx.recv_timeout(SLOW_READ_TIMEOUT) {
-            Ok(result) => Some(result),
-            Err(_) => {
-                let pid = self.reading.swap(0, Ordering::SeqCst);
-                if pid != 0 && self.excluded.insert(pid) {
-                    log(&format!(
-                        "reading /proc/{pid} hangs: it is not read again (its status memory \
-                         counts, it has no tag)"
-                    ));
-                }
-                None
+    }
+
+    /// Takes the answers of the helpers that finished, and abandons stalled
+    /// ones. Call it whenever the main loop wakes. Returns whether new tags
+    /// arrived (then a scan should follow at once, to assign them).
+    pub fn poll_readers(&mut self) -> bool {
+        let mut new_tags = false;
+        match self.tag_reader.poll() {
+            Polled::Answer(tags) => {
+                new_tags = !tags.is_empty();
+                self.tag_results.extend(tags);
             }
+            Polled::Stalled(key) => self.stalled(key, "environ"),
+            Polled::Idle | Polled::Waiting => {}
         }
+        match self.pss_reader.poll() {
+            Polled::Answer(answers) => {
+                let now = Instant::now();
+                for (idx, answer) in answers {
+                    if let Some(state) = self.pss.get_mut(&idx) {
+                        state.last_read = now;
+                        state.last = Some(answer);
+                    }
+                    self.answers.push((idx, answer));
+                }
+            }
+            Polled::Stalled(key) => self.stalled(key, "smaps_rollup"),
+            Polled::Idle | Polled::Waiting => {}
+        }
+        new_tags
+    }
+
+    /// The PSS answers that arrived since the last call.
+    pub fn take_answers(&mut self) -> Vec<(usize, PssAnswer)> {
+        std::mem::take(&mut self.answers)
     }
 
     /// One scan. `leaders` maps the running tasks' main processes to their
     /// task, `tags` the task ids to tasks, `limits[i]` is task i's memory
-    /// limit. Without `slow`, no slow reads are made (status memory only;
-    /// unknown reparented processes stay unassigned).
+    /// limit. Without `slow`, no slow reads are started.
     pub fn scan(
         &mut self,
         me: i32,
@@ -249,6 +321,7 @@ impl Tracker {
         limits: &[u64],
         slow: bool,
     ) -> Snapshot {
+        self.poll_readers();
         self.seq += 1;
         let now = Instant::now();
         let stats = procfs::enumerate(me, self.cgroup_procs.as_deref());
@@ -256,153 +329,104 @@ impl Tracker {
         for (i, stat) in stats.iter().enumerate() {
             children.entry(stat.ppid).or_default().push(i);
         }
-        // Owners from what is known; unknown direct children are `None`
-        // until their tag is read, and so are their descendants.
-        let walk = |owners: &HashMap<(i32, u64), Owner>,
-                    resolved: &HashMap<i32, Owner>|
-         -> Vec<(usize, Option<Owner>)> {
-            let mut result = Vec::new();
-            let mut visited = HashSet::new();
-            let mut stack: Vec<(usize, Option<Option<Owner>>)> = children
-                .get(&me)
-                .map(|c| c.iter().map(|&i| (i, None)).collect())
-                .unwrap_or_default();
-            while let Some((i, inherited)) = stack.pop() {
-                let stat = stats[i];
-                if !visited.insert(stat.pid) {
-                    continue;
-                }
-                let known = owners.get(&(stat.pid, stat.starttime)).copied();
-                let owner = match (known, inherited) {
-                    (Some(owner), _) => Some(owner),
-                    (None, Some(parent)) => parent,
-                    (None, None) => match leaders.get(&stat.pid) {
-                        Some(&idx) => Some(Owner::Task(idx)),
-                        None => resolved.get(&stat.pid).copied(),
-                    },
-                };
-                result.push((i, owner));
-                for &child in children.get(&stat.pid).into_iter().flatten() {
-                    stack.push((child, Some(owner)));
-                }
-            }
-            result
-        };
-        let first = walk(&self.owners, &HashMap::new());
-        // Unknown reparented processes; an excluded one (its read hung) is
-        // untagged without reading.
-        let mut resolved: HashMap<i32, Owner> = HashMap::new();
-        let mut need_tags = Vec::new();
-        for (i, owner) in &first {
-            let stat = stats[*i];
-            if owner.is_none() && stat.ppid == me && stat.state != b'Z' {
-                if self.excluded.contains(&stat.pid) || self.stopped {
-                    resolved.insert(stat.pid, Owner::Orphan);
-                } else if slow {
-                    need_tags.push(stat.pid);
-                }
-            }
-        }
-        // The status memory of every live process, summed per task.
-        let status_mem: HashMap<i32, u64> = first
-            .iter()
-            .filter(|(i, _)| stats[*i].state != b'Z')
-            .map(|(i, _)| (stats[*i].pid, procfs::mem_bytes(stats[*i].pid)))
-            .collect();
-        let mut status_sum: HashMap<usize, u64> = HashMap::new();
-        let mut members: HashMap<usize, Vec<i32>> = HashMap::new();
-        for (i, owner) in &first {
-            let pid = stats[*i].pid;
-            if let (Some(Owner::Task(idx)), Some(&mem)) = (owner, status_mem.get(&pid)) {
-                *status_sum.entry(*idx).or_default() += mem;
-                members.entry(*idx).or_default().push(pid);
-            }
-        }
-        // Which tasks get a PSS read: over their limit, or a due peak
-        // sample of a task with several processes.
-        let mut pss_tasks = HashSet::new();
-        for (&idx, &sum) in &status_sum {
-            let state = self.peak.entry(idx).or_insert(PeakState {
-                last_read: now,
-                status_at_read: 0,
-                ratio: 1.0,
-            });
-            let over = sum > limits.get(idx).copied().unwrap_or(0);
-            let peak_due = members[&idx].len() > 1
-                && sum > state.status_at_read
-                && now.duration_since(state.last_read) >= PEAK_PSS_INTERVAL;
-            if over || peak_due {
-                pss_tasks.insert(idx);
-            }
-        }
-        let pss_request: Vec<i32> = if slow && !self.stopped {
-            pss_tasks
-                .iter()
-                .flat_map(|idx| members[idx].iter().copied())
-                .filter(|pid| !self.excluded.contains(pid))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let answer = self.slow_reads(SlowRequest {
-            tags: need_tags,
-            pss: pss_request,
-        });
-        if let Some(answer) = &answer {
-            for (pid, (tag, _)) in &answer.tags {
+        // Reparented processes resolved by a tag read (or excluded:
+        // untagged).
+        let mut resolved: HashMap<Key, Owner> = HashMap::new();
+        for stat in &stats {
+            let key = (stat.pid, stat.starttime);
+            if let Some((tag, _)) = self.tag_results.get(&key) {
                 let owner = tag
                     .as_ref()
                     .and_then(|tag| tags.get(tag).copied())
                     .map_or(Owner::Orphan, Owner::Task);
-                resolved.insert(*pid, owner);
+                resolved.insert(key, owner);
+            } else if self.excluded.contains(&key) || self.stopped {
+                resolved.insert(key, Owner::Orphan);
             }
         }
-        // The PSS sum of each task that got one: every member read, or
-        // excluded (status), or slow reads stopped (status sum).
-        let mut pss_sum: HashMap<usize, u64> = HashMap::new();
-        for idx in &pss_tasks {
-            let mut sum = Some(0u64);
-            for pid in &members[idx] {
-                let value = if self.stopped || self.excluded.contains(pid) {
-                    status_mem.get(pid).copied()
-                } else {
-                    answer.as_ref().and_then(|a| a.pss.get(pid)).copied()
-                };
-                sum = sum.zip(value).map(|(s, v)| s + v);
+        let mut walk = Vec::new();
+        let mut visited = HashSet::new();
+        let mut stack: Vec<(usize, Option<Option<Owner>>)> = children
+            .get(&me)
+            .map(|c| c.iter().map(|&i| (i, None)).collect())
+            .unwrap_or_default();
+        while let Some((i, inherited)) = stack.pop() {
+            let stat = stats[i];
+            if !visited.insert(stat.pid) {
+                continue;
             }
-            if let Some(sum) = sum {
-                pss_sum.insert(*idx, sum);
+            let key = (stat.pid, stat.starttime);
+            let owner = match (self.owners.get(&key).copied(), inherited) {
+                (Some(owner), _) => Some(owner),
+                (None, Some(parent)) => parent,
+                (None, None) => match leaders.get(&stat.pid) {
+                    Some(&idx) => Some(Owner::Task(idx)),
+                    None => resolved.get(&key).copied(),
+                },
+            };
+            walk.push((i, owner));
+            for &child in children.get(&stat.pid).into_iter().flatten() {
+                stack.push((child, Some(owner)));
             }
         }
-        let second = walk(&self.owners, &resolved);
+        // Tags to read: unknown, live, direct children.
+        let need_tags: Vec<Key> = walk
+            .iter()
+            .map(|(i, owner)| (stats[*i], owner))
+            .filter(|(s, owner)| owner.is_none() && s.ppid == me && s.state != b'Z')
+            .map(|(s, _)| (s.pid, s.starttime))
+            .collect();
+        if slow && !self.stopped && !need_tags.is_empty() && !self.tag_reader.busy() {
+            self.tag_reader.start(&self.wake, move |mark| {
+                let mut result = TagMap::new();
+                for key in need_tags {
+                    mark(key);
+                    result.insert(key, (procfs::task_tag(key.0), procfs::cmdline(key.0)));
+                }
+                result
+            });
+        }
         // Keep the owners of processes that still exist, add the new ones.
-        let alive: HashSet<(i32, u64)> = stats.iter().map(|s| (s.pid, s.starttime)).collect();
+        let alive: HashSet<Key> = stats.iter().map(|s| (s.pid, s.starttime)).collect();
         self.owners.retain(|key, _| alive.contains(key));
         self.logged_orphans.retain(|key| alive.contains(key));
-        let alive_pids: HashSet<i32> = stats.iter().map(|s| s.pid).collect();
-        self.excluded.retain(|pid| alive_pids.contains(pid));
+        self.excluded.retain(|key| alive.contains(key));
+        self.tag_results.retain(|key, _| alive.contains(key));
         let mut snapshot = Snapshot {
             seq: self.seq,
+            status_decides: self.stopped,
             ..Snapshot::default()
         };
-        for (i, owner) in second {
+        let mut members: HashMap<usize, Vec<Key>> = HashMap::new();
+        for (i, owner) in walk {
             let Some(owner) = owner else {
                 continue;
             };
             let stat = stats[i];
-            self.owners.insert((stat.pid, stat.starttime), owner);
+            let key = (stat.pid, stat.starttime);
+            self.owners.insert(key, owner);
             snapshot.procs.push((stat, owner));
-            let status = status_mem.get(&stat.pid).copied().unwrap_or(0);
+            let status = if stat.state == b'Z' {
+                None
+            } else {
+                Some(procfs::mem_bytes(stat.pid))
+            };
             match owner {
                 Owner::Task(idx) => {
                     *snapshot.task_cpu_ticks.entry(idx).or_default() += stat.cpu_ticks;
+                    if let Some(status) = status {
+                        let mem = snapshot.task_mem.entry(idx).or_default();
+                        mem.status_bytes += status;
+                        mem.processes += 1;
+                        members.entry(idx).or_default().push(key);
+                    }
                 }
                 Owner::Orphan => {
-                    snapshot.orphan_mem += status;
-                    if self.logged_orphans.insert((stat.pid, stat.starttime)) {
-                        let command = answer
-                            .as_ref()
-                            .and_then(|s| s.tags.get(&stat.pid))
+                    snapshot.orphan_mem += status.unwrap_or(0);
+                    if self.logged_orphans.insert(key) {
+                        let command = self
+                            .tag_results
+                            .get(&key)
                             .map(|(_, c)| c.clone())
                             .unwrap_or_default();
                         log(&format!(
@@ -414,36 +438,61 @@ impl Tracker {
                 }
             }
         }
-        for (&idx, &status_bytes) in &status_sum {
-            let processes = members[&idx].len();
-            let pss_bytes = pss_sum.get(&idx).copied();
-            let state = self.peak.get_mut(&idx).expect("peak state");
-            let estimate_bytes = match pss_bytes {
-                Some(pss) => {
-                    state.last_read = now;
-                    state.status_at_read = status_bytes;
-                    state.ratio = if status_bytes > 0 {
-                        (pss as f64 / status_bytes as f64).min(1.0)
-                    } else {
-                        1.0
-                    };
-                    pss.min(status_bytes)
-                }
-                None if processes == 1 => status_bytes,
-                None => ((status_bytes as f64 * state.ratio).ceil() as u64).min(status_bytes),
+        // PSS: for tasks over their limit, and peak samples of large tasks
+        // with several processes.
+        let mut request: Vec<(usize, Vec<Key>)> = Vec::new();
+        for (&idx, mem) in snapshot.task_mem.iter_mut() {
+            let state = self.pss.entry(idx).or_insert(PssState {
+                last_read: now,
+                last: None,
+            });
+            let limit = limits.get(idx).copied().unwrap_or(0);
+            let over = mem.status_bytes > limit;
+            mem.estimate_bytes = if over && mem.processes > 1 && state.last.is_none() {
+                None
+            } else {
+                Some(peak_estimate(mem.status_bytes, state.last))
             };
-            snapshot.task_mem.insert(
-                idx,
-                TaskMem {
-                    status_bytes,
-                    pss_bytes,
-                    estimate_bytes,
-                    processes,
-                },
-            );
+            let large = mem.status_bytes >= PEAK_SAMPLE_BYTES.min(limit / 2);
+            let sample_due = mem.processes > 1
+                && large
+                && now.duration_since(state.last_read) >= PEAK_PSS_INTERVAL;
+            if over || sample_due {
+                request.push((idx, members[&idx].clone()));
+            }
         }
-        let live_tasks: HashSet<usize> = status_sum.keys().copied().collect();
-        self.peak.retain(|idx, _| live_tasks.contains(idx));
+        let live: HashSet<usize> = snapshot.task_mem.keys().copied().collect();
+        self.pss.retain(|idx, _| live.contains(idx));
+        if slow && !self.stopped && !request.is_empty() && !self.pss_reader.busy() {
+            let excluded = self.excluded.clone();
+            let (reads, delay) = (self.pss_reads.clone(), self.pss_delay);
+            self.pss_reader.start(&self.wake, move |mark| {
+                let mut answers = HashMap::new();
+                for (idx, keys) in request {
+                    let mut answer = PssAnswer { pss: 0, status: 0 };
+                    for key in keys {
+                        let status = procfs::mem_bytes(key.0);
+                        answer.status += status;
+                        if excluded.contains(&key) {
+                            answer.pss += status;
+                            continue;
+                        }
+                        mark(key);
+                        if let Some(delay) = delay {
+                            std::thread::sleep(delay);
+                        }
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        answer.pss += match procfs::pss_bytes(key.0) {
+                            Pss::Bytes(bytes) => bytes,
+                            Pss::Gone => 0,
+                            Pss::Unreadable => status,
+                        };
+                    }
+                    answers.insert(idx, answer);
+                }
+                answers
+            });
+        }
         snapshot
     }
 }
@@ -453,19 +502,57 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kill_measure_reads_pss_only_above_the_limit() {
-        let mem = |status, pss, processes| TaskMem {
-            status_bytes: status,
-            pss_bytes: pss,
-            estimate_bytes: 0,
-            processes,
+    fn peak_estimate_counts_growth_as_private() {
+        assert_eq!(peak_estimate(240, None), 240);
+        let at = PssAnswer {
+            pss: 60,
+            status: 240,
         };
-        // Within the limit: the status sum, an upper bound, decides.
-        assert_eq!(mem(90, None, 3).kill_measure(100), Some(90));
-        // Above: PSS decides; without an answer no decision for several
-        // processes, the status memory for one.
-        assert_eq!(mem(240, Some(60), 4).kill_measure(100), Some(60));
-        assert_eq!(mem(240, None, 4).kill_measure(100), None);
-        assert_eq!(mem(240, None, 1).kill_measure(100), Some(240));
+        // Unchanged: the PSS read.
+        assert_eq!(peak_estimate(240, Some(at)), 60);
+        // Grown by 30: private.
+        assert_eq!(peak_estimate(270, Some(at)), 90);
+        // Shrunk: still the PSS read, at most the status sum.
+        assert_eq!(peak_estimate(200, Some(at)), 60);
+        assert_eq!(peak_estimate(40, Some(at)), 40);
+    }
+
+    #[test]
+    fn a_slow_read_is_waited_for_and_a_stalled_one_abandoned() {
+        let wake = Arc::new(EventFd::new().unwrap());
+        let mut reader: AsyncReader<u32> = AsyncReader::new();
+        assert!(matches!(reader.poll(), Polled::Idle));
+        let (go, gate) = mpsc::channel::<()>();
+        reader.start(&wake, move |mark| {
+            mark((1, 1));
+            let _ = gate.recv();
+            7
+        });
+        assert!(matches!(reader.poll(), Polled::Waiting));
+        go.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match reader.poll() {
+                Polled::Answer(7) => break,
+                Polled::Waiting => assert!(Instant::now() < deadline),
+                _ => panic!("unexpected"),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // A read marked long ago counts as stalled.
+        let mut reader: AsyncReader<u32> = AsyncReader::new();
+        let (_keep, gate) = mpsc::channel::<()>();
+        reader.start(&wake, move |mark| {
+            mark((1, 1));
+            let _ = gate.recv();
+            0
+        });
+        let slot = reader.inflight.as_ref().unwrap().slot.clone();
+        while slot.lock().unwrap().is_none() {
+            std::thread::yield_now();
+        }
+        *slot.lock().unwrap() = Some(((1, 1), Instant::now() - STALL));
+        assert!(matches!(reader.poll(), Polled::Stalled((1, 1))));
+        assert!(!reader.busy());
     }
 }
