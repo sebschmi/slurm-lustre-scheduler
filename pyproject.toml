@@ -10,7 +10,8 @@ requires-python = ">=3.11"
 # The version comes from the Rust workspace (Cargo.toml), so the plugin and
 # the binary in the same wheel always have the same version.
 dynamic = ["version"]
-# No license metadata yet: the repository has no LICENSE (question for the owner).
+license = "BSD-2-Clause"
+license-files = ["LICENSE"]
 keywords = ["snakemake", "plugin", "executor", "slurm", "lustre", "cluster"]
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",

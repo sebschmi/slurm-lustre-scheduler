@@ -144,8 +144,22 @@
             "null"
           ]
         },
+        "maxrss_bytes": {
+          "description": "The largest `ru_maxrss` of the task's processes the worker reaped\n(its main process includes its waited-for descendants): resident\nmemory including file pages, of one process. Not sampled, so\nalso known for short tasks.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "outcome": {
           "$ref": "#/$defs/Outcome"
+        },
+        "output_complete": {
+          "description": "The extents cover all of the task's output. `false` only if the\nline had to be written before its output was flushed (a hard\ndeadline, a SIGTERM, a pipe held open by an escaped process);\nthe listed extents are exact either way.",
+          "type": "boolean"
         },
         "overhead_s": {
           "description": "Preparation time (deleting old outputs, creating dirs), not part\nof `wall_s`.",
@@ -153,6 +167,7 @@
           "type": "number"
         },
         "peak_rss_bytes": {
+          "description": "The sampled peak of an estimate of the memory the worker enforces\nthe limit on: the proportional `Pss_Anon + Pss_Shmem + SwapPss`\nsum of the last read plus the growth of the status sum\n`RssAnon + RssShmem + VmSwap` since then (never above the status\nsum; the status sum before any read). 0 if the task ended before\nthe first sample.",
           "format": "uint64",
           "maximum": 18446744073709551615,
           "minimum": 0,
@@ -172,25 +187,51 @@
           "format": "double",
           "type": "number"
         },
-        "stderr_bytes": {
-          "description": "Bytes written to `tasks/<task_id>.err`; absent or 0: no file.",
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "stderr_extents": {
+          "description": "Likewise in `output.err`.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
         },
-        "stdout_bytes": {
-          "description": "Bytes written to `tasks/<task_id>.out`; absent or 0: the lazily\ncreated file does not exist.",
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "stdout_extents": {
+          "description": "Where the task's stdout is in the worker's `output.out`:\n`[offset, length]` pairs, ascending, adjacent ones merged\n(Q8 (ii)).",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
         },
         "task_id": {
           "$ref": "#/$defs/TaskId"
@@ -209,7 +250,10 @@
         "wall_s",
         "cpu_s",
         "peak_rss_bytes",
-        "overhead_s"
+        "overhead_s",
+        "stdout_extents",
+        "stderr_extents",
+        "output_complete"
       ],
       "type": "object"
     },
@@ -256,6 +300,19 @@
           "const": "interrupted",
           "type": "string"
         },
+        "maxrss_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_complete": {
+          "description": "Always `false` for a running task's measurements so far, unless\nits output ended already.",
+          "type": "boolean"
+        },
         "overhead_s": {
           "format": "double",
           "type": "number"
@@ -270,23 +327,49 @@
           "format": "double",
           "type": "number"
         },
-        "stderr_bytes": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "stderr_extents": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
         },
-        "stdout_bytes": {
-          "format": "uint64",
-          "maximum": 18446744073709551615,
-          "minimum": 0,
-          "type": [
-            "integer",
-            "null"
-          ]
+        "stdout_extents": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
         },
         "task_id": {
           "$ref": "#/$defs/TaskId"
@@ -304,7 +387,10 @@
         "wall_s",
         "cpu_s",
         "peak_rss_bytes",
-        "overhead_s"
+        "overhead_s",
+        "stdout_extents",
+        "stderr_extents",
+        "output_complete"
       ],
       "type": "object"
     },

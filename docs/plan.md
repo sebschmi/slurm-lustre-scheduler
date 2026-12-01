@@ -1,10 +1,10 @@
 # Implementation plan: slurm-lustre-scheduler
 
-Status: **v11** = v9 + Sebastian's answers to Q1–Q8 (#3, 2026-12-01). v9 = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
+Status: **v12** = v9 + Sebastian's answers to Q1–Q10, A1 and I1–I3 (Q9: the worker does not retry tasks itself; retries stay in `plan`, revisit after the pilot) (#3, 2026-12-01). v9 = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
 
 The plan does not change any agreed decision:
 - Where the design is silent, the plan makes a choice, marked **[plan choice]**.
-- Where a design question to Sebastian is pending (#3 Q1–Q9, #5 Q10), the plan uses the recommended option as a provisional default, implemented as a setting, marked **[Qn provisional]**. Parts whose behaviour depends on an open question are implemented and reviewed, but their PR says which defaults are provisional. Sebastian's answer may change a default, not the structure.
+- Where a design question to Sebastian is pending (all answered by 2026-12-01), the plan uses the recommended option as a provisional default, implemented as a setting, marked **[Qn provisional]**. Parts whose behaviour depends on an open question are implemented and reviewed, but their PR says which defaults are provisional. Sebastian's answer may change a default, not the structure.
 - Interpretations of ambiguous design sentences are marked **[interpretation]** and listed in #4/#5.
 
 ## 0. Names and repo layout
@@ -86,7 +86,7 @@ Only then is the inbox drained.
    - Every other job enters the conflict map (§4.3) and the held set, and `plan` gets an `add`.
 2. **Slurm poll**, at most every `slurm_poll_interval` (default 60 s). Run one `squeue --me --noheader -o '%i|%j|%T|%r'` and filter in the plugin on the name prefix `sls-<run-id>-` and on adopted workers' names (R1).
    - A submitted worker that is not listed has ended.
-   - A pending reason in `fatal_pending_reasons` (default `BadConstraints`, `PartitionConfig`, `QOSMax*PerJob*`; these can never resolve) → tombstone the worker, `scancel` it, and report its jobs as errors only once the worker has left squeue [owner acknowledgement requested in #6, since D19 said "never a failure"] (U1, U6).
+   - A pending reason in `fatal_pending_reasons` (default `BadConstraints`, `PartitionConfig`, `QOSMax*PerJob*`; these can never resolve) is fatal [A1 answered 2026-12-01: fatal "for now"], but only after it was seen on at least 2 consecutive polls spanning at least `fatal_pending_min_s` (default 300 s), because Slurm may show such reasons only temporarily. Then the plugin tombstones the worker, `scancel`s it, and reports its jobs as errors once the worker has left squeue. It logs the cancellation at error level in the Snakemake log AND as a `cancelled` event in the run index: the exact pending reason as squeue reported it (and sacct's, if queried), the Slurm job id, the worker name, how long the job had been pending (first and last time the reason was seen), and the affected Snakemake jobs (rule + wildcards / job ids), so that a wrong cancel can be traced.
    - Any other pending reason only means the worker is waiting. That includes `ReqNodeNotAvail`, which appears for maintenance reservations and drained nodes (S5). A reason that persists for more than 1 h is logged once as a warning.
 3. **Collect** each ended worker once (§3.4).
    - Run one batched `sacct --jobs=<ids> -X` for diagnostics.
@@ -181,7 +181,7 @@ Only then is the inbox drained.
   - event lines: `submitting`, `submitted`, `abandoned`, `collected`, `cancelled`, `adopted <run>/<seq>`, `alive` (heartbeat fallback only), `ended`;
   - each event is one `write()` plus `fsync`.
 - **`runs/<run-id>/<seq>.tasks.json`**: per-task paths and command hash, written before `sbatch`.
-- **`workers/<run-id>/<seq>/`**: `batch.json`, `manifest.jsonl`, `slurm-<id>.out`, `output.out` and `output.err` (one append-only stdout and one stderr stream per worker, shared by all its tasks), `tasks/<task_id>.out|.err` only for failed tasks (or for all tasks with `task_output_files = all`), and `tmp/` [Q8 answered 2026-12-01: option (ii)]. Jobs that need their stdout/stderr redirect them into explicit output files in their shell command; the streams are for debugging. No file is ever deleted because it is empty.
+- **`workers/<run-id>/<seq>/`**: `batch.json`, `manifest.jsonl`, `slurm-<id>.out`, `output.out` and `output.err` (one append-only stdout and one stderr stream per worker, shared by all its tasks), `tasks/<task_id>.out|.err` only for failed tasks (or for all tasks with `task_output_files = all`), and `tmp/` [Q8 answered 2026-12-01: option (ii)]. `tmp/` is the worker's TMPDIR [I3 answered 2026-12-01: one per worker]. While the worker runs, only processes on the worker's node write into it (one Lustre client, so its directory lock never moves between nodes). The main process creates the worker dir before `sbatch`, but never creates, reads or deletes anything in `tmp/` while the worker is in squeue; it removes `tmp/` only after collection (retention). Jobs that need their stdout/stderr redirect them into explicit output files in their shell command; the streams are for debugging. No file is ever deleted because it is empty.
   - `tmp/` is one TMPDIR per worker [I3]; the setting `per_task_tmpdir` switches to one per task. The worker empties `tmp/` at exit.
 - **`history/<rule>/<run-id>.jsonl`** and **`history/<rule>/compacted.json`**. The latter is a pointer file naming the current compacted file(s).
 
@@ -221,7 +221,7 @@ Only then is the inbox drained.
    2. `ended recovered_by=<run-id>` in the dead run's index (we hold its claim, so we are its only writer);
    3. `end <dead-id>` in `active.jsonl`.
 7. **History:** observations from orphans collected during recovery are queued and sent to `plan` once it has started (T10). The escalation state of orphan tasks that did not succeed is not recovered; their jobs start from fresh predictions.
-8. **`--rerun-incomplete` is required** [I2]. Orphaned outputs carry incomplete markers, and without the flag Snakemake stops before the plugin starts. The docs say so.
+8. **`--rerun-incomplete` is required** [I2 answered 2026-12-01: avoid it only if cheap; it is not, see #4]. Snakemake checks its incomplete markers in `dag.init()` before any executor exists, and its `incomplete_external_jobid` API is unused, so the plugin cannot act first without editing Snakemake's internal marker files during CLI parsing. The docs and the TSE profile set `rerun-incomplete: true`; at start-up the plugin logs a warning when `dag_settings.force_incomplete` is false, explaining that a restart after a crash needs it.
 
 **Retention.**
 - After collection, and only once the `collected` line is fsynced (T6), the main process unlinks the known files (batch, manifest, slurm out, the two output streams, and the per-task files recorded in the manifest), then rmdirs the known dirs, unless a task failed. If an rmdir fails (for example `tmp/` is not empty because the worker was killed during clean-up), the dir is left in place. Such dirs are counted, and their number is reported at shutdown (S22).
@@ -386,7 +386,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
 - The rest of the group waits until the sample is collected (censored, failed or interrupted results count as collected) or until `calibration_max_wait` (20 min) has passed.
 - When calibration completes, the plugin logs one info message.
 
-**What is packed** [I1]: rules 1–3 pack all packable jobs; rule 4 submits the long run only; rule 5 submits the sample only.
+**What is packed** [I1 confirmed 2026-12-01]: rules 1–3 pack all packable jobs; rule 4 submits the long run only; rule 5 submits the sample only. Rule 1 is judged per pool (shell tasks and fallback tasks separately) [plan choice, #16].
 
 **Logging:**
 - one info message per worker (Slurm id, runs, cores, memory, time limit, triggering rule);
@@ -406,7 +406,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
   - Every task that is not a long run fits into an empty worker.
   - **Cost** (S20): the simulation is not re-run after each added task. While the core-seconds lower bound of the makespan is below 90 % of the target, tasks are added without simulating. After that, the plugin bisects on the number of tasks. Each worker therefore needs O(n log n) simulations at most.
 - **Worker size.**
-  - Cores: the capacity for full workers. A partial last worker shrinks to max(largest threads, the simulated peak of concurrent cores).
+  - Cores: max(largest threads, the simulated peak of concurrent cores) for every worker; cores that admission can never use are not requested (#16 P5-3).
   - **Memory accounting** (S15, T4):
     - `worker_overhead` = 512 MiB + min(tasks, cores) × 2 × `io_buffer_bytes` + 3 % of the admission memory, at most `max_worker_overhead` (4 GiB + 3 % of 500 GiB = 19 GiB).
     - Every per-task kill limit `mem_limit_bytes` and `admission_mem_bytes` is rounded **up** to whole MiB, then clamped to the cap (#12 H1).
@@ -414,7 +414,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
     - The worker-level `admission_mem_bytes` = the simulated peak P ≤ C, a whole number of MiB. P is exact for first-fit. `admission_cores` likewise. Both are returned by `pack` (U7) and written into `batch.json`.
     - The actual `worker_overhead` is computed from P and the task count, and is used only for `--mem`.
     - `--mem` = P + `worker_overhead`, emitted in MiB (Slurm's G is GiB), at most 500 GiB (U9).
-- **`max_tasks_per_worker`** [Q10 provisional, default 2000] (R18).
+- **`max_tasks_per_worker`** default 2000 [Q10 answered 2026-12-01] (R18).
 - **Walltime.**
   - Normal workers: makespan × slack + 360 s, rounded up to whole minutes.
   - Long runs: kill limit + grace + 60 s, capped at `max_walltime` (11 h 30 min) [Q7 answered 2026-12-01: option (i)]; a run that hits the cap is reported as an error with a clear message.

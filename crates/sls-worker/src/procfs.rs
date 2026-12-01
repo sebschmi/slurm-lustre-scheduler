@@ -73,6 +73,138 @@ pub fn mem_bytes(pid: i32) -> u64 {
         .unwrap_or(0)
 }
 
+/// The proportional memory of a process from a `/proc/<pid>/smaps_rollup`
+/// text: `Pss_Anon + Pss_Shmem + SwapPss`, in bytes (copy-on-write pages
+/// shared after fork() are split between the sharing processes). Kernels
+/// before 5.8 lack `Pss_Anon`; then `Pss` (which includes file pages) is
+/// used. `None` if the text has no PSS at all (a zombie, a kernel thread).
+pub fn parse_pss(text: &str) -> Option<u64> {
+    let field = |key: &str| {
+        text.lines().find_map(|line| {
+            line.strip_prefix(key)?
+                .split_ascii_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+    };
+    let swap = field("SwapPss:").unwrap_or(0);
+    let kib = match field("Pss_Anon:") {
+        Some(anon) => anon + field("Pss_Shmem:").unwrap_or(0) + swap,
+        None => field("Pss:")? + swap,
+    };
+    Some(kib * 1024)
+}
+
+/// The result of reading a process's proportional memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pss {
+    Bytes(u64),
+    /// The process is gone (ENOENT, ESRCH) or has no PSS (a zombie): 0.
+    Gone,
+    /// Any other error (EACCES for a non-dumpable process, …): the caller
+    /// uses the process's status memory instead (R2).
+    Unreadable,
+}
+
+/// The proportional memory of a process ([`parse_pss`]). It takes the
+/// target's mmap lock, so it may block: never call it on the main thread.
+pub fn pss_bytes(pid: i32) -> Pss {
+    match fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
+        Ok(text) => parse_pss(&text).map_or(Pss::Gone, Pss::Bytes),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => Pss::Gone,
+        Err(_) => Pss::Unreadable,
+    }
+}
+
+/// The direct children of a process, from `/proc/<pid>/task/*/children`
+/// (zombies included). `None` if the files are not available.
+pub fn children(pid: i32) -> Option<Vec<i32>> {
+    // The main thread's file must be readable (else: no support); other
+    // threads may exit meanwhile.
+    let main = fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")).ok()?;
+    let mut result: Vec<i32> = main
+        .split_ascii_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect();
+    for entry in fs::read_dir(format!("/proc/{pid}/task")).ok()?.flatten() {
+        if entry.file_name().to_str() == Some(&pid.to_string()) {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(entry.path().join("children")) {
+            result.extend(
+                text.split_ascii_whitespace()
+                    .filter_map(|p| p.parse::<i32>().ok()),
+            );
+        }
+    }
+    Some(result)
+}
+
+/// The `cgroup.procs` file of the worker's own (leaf) cgroup v2.
+pub fn own_cgroup_procs_path() -> Option<String> {
+    let text = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+    Some(format!(
+        "/sys/fs/cgroup{}/cgroup.procs",
+        path.trim_end_matches('/')
+    ))
+}
+
+/// The stats of every process that may be in the worker's subtree, from
+/// the cheapest source that works (K9):
+/// 1. the leaf cgroup's `cgroup.procs` (the Slurm job step's processes;
+///    the worker must be listed in it);
+/// 2. a walk of `/proc/<pid>/task/*/children` from the worker;
+/// 3. all of `/proc`.
+///
+/// The caller still selects the subtree by parent pid. Zombies are not in
+/// `cgroup.procs` (Q6), so they may or may not be returned; callers must
+/// not rely on seeing them (reaping uses [`children`] and `waitid`).
+pub fn enumerate(me: i32, cgroup_procs: Option<&str>) -> Vec<Stat> {
+    if let Some(path) = cgroup_procs {
+        if let Ok(text) = fs::read_to_string(path) {
+            let pids: Vec<i32> = text
+                .split_ascii_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect();
+            if pids.contains(&me) {
+                return pids.into_iter().filter_map(read_stat).collect();
+            }
+        }
+    }
+    let mut stats = Vec::new();
+    let mut stack = vec![me];
+    let mut seen = std::collections::HashSet::new();
+    let mut walk_ok = true;
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        match children(pid) {
+            Some(kids) => {
+                for kid in kids {
+                    if let Some(stat) = read_stat(kid) {
+                        stats.push(stat);
+                        stack.push(kid);
+                    }
+                }
+            }
+            // The process vanished meanwhile: fine; the worker itself
+            // without the file: no `children` support.
+            None if pid == me => {
+                walk_ok = false;
+                break;
+            }
+            None => {}
+        }
+    }
+    if walk_ok {
+        return stats;
+    }
+    list_pids().into_iter().filter_map(read_stat).collect()
+}
+
 /// The value of `name` in a `/proc/<pid>/environ` blob.
 pub fn environ_value<'a>(blob: &'a [u8], name: &str) -> Option<&'a [u8]> {
     blob.split(|&b| b == 0).find_map(|entry| {
@@ -159,6 +291,41 @@ mod tests {
         let text = "Name:\tx\nVmRSS:\t 999 kB\nRssAnon:\t 100 kB\nRssFile:\t 500 kB\nRssShmem:\t 20 kB\nVmSwap:\t 3 kB\n";
         assert_eq!(parse_mem(text), 123 * 1024);
         assert_eq!(parse_mem("State:\tZ (zombie)\n"), 0);
+    }
+
+    #[test]
+    fn pss_is_proportional_anon_shmem_and_swap() {
+        let text = "Rss:\t 1000 kB\nPss:\t 600 kB\nPss_Anon:\t 300 kB\nPss_File:\t 280 kB\n\
+                    Pss_Shmem:\t 20 kB\nSwap:\t 50 kB\nSwapPss:\t 25 kB\n";
+        assert_eq!(parse_pss(text), Some(345 * 1024));
+        // Old kernels: Pss (with file pages) instead of Pss_Anon.
+        assert_eq!(
+            parse_pss("Pss:\t 600 kB\nSwapPss:\t 4 kB\n"),
+            Some(604 * 1024)
+        );
+        assert_eq!(parse_pss(""), None);
+        assert!(matches!(pss_bytes(std::process::id() as i32), Pss::Bytes(b) if b > 0));
+        assert_eq!(pss_bytes(i32::MAX), Pss::Gone);
+    }
+
+    #[test]
+    fn enumeration_finds_own_children() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let me = std::process::id() as i32;
+        let kid = child.id() as i32;
+        assert!(children(me).unwrap().contains(&kid));
+        for source in [own_cgroup_procs_path(), None] {
+            let stats = enumerate(me, source.as_deref());
+            assert!(
+                stats.iter().any(|s| s.pid == kid && s.ppid == me),
+                "{source:?}"
+            );
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]
