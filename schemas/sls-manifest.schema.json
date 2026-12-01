@@ -168,7 +168,7 @@
           ]
         },
         "started_at": {
-          "description": "When the task was spawned (Unix seconds).",
+          "description": "When the task was spawned (Unix seconds), derived as\n`at − wall_s` (`wall_s` from a monotonic clock).",
           "format": "double",
           "type": "number"
         },
