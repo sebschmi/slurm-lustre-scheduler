@@ -4,8 +4,8 @@
 //! `version`, and so does its reply.
 //!
 //! Every request gets exactly one reply. Requests whose plan row lists no
-//! reply content (`update`, `remove`, `observe`, `submitted`, `shutdown`,
-//! `calibration`) are answered with `ack`.
+//! reply content (`update`, `remove`, `observe`, `submitted`, `collected`,
+//! `shutdown`, `calibration`) are answered with `ack`.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::common::{
     check_absolute_path, check_nonempty, check_opt_seconds, check_pairs, check_positive_seconds,
     check_seconds, check_unique, check_whole_mib, check_whole_minutes, check_whole_seconds,
-    format_tag, Enveloped, Format, Line, RunId, TaskId, Validate, V1,
+    format_tag, Enveloped, Error, ErrorKind, Format, Line, RunId, TaskId, Validate, V1,
 };
 use crate::history::HistoryRecord;
 
@@ -186,6 +186,8 @@ pub struct CalibrationGroup {
     pub state: CalibrationState,
     /// The sampled tasks.
     pub sample: Vec<TaskId>,
+    /// The sampled tasks not collected yet (see the `collected` request).
+    pub outstanding: Vec<TaskId>,
     /// When the sample was drawn (Unix seconds).
     pub started_at: f64,
 }
@@ -344,24 +346,92 @@ impl Validate for StateChange {
 // ---------------------------------------------------------------------------
 // Requests.
 
-/// A request line (plugin → `plan --serve`).
+/// The `op` field of `hello`: only `"hello"`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HelloOp;
+
+impl Serialize for HelloOp {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str("hello")
+    }
+}
+
+impl<'de> Deserialize<'de> for HelloOp {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let op = String::deserialize(d)?;
+        if op == "hello" {
+            Ok(HelloOp)
+        } else {
+            Err(serde::de::Error::custom(format!(
+                "expected op \"hello\", found {op:?}"
+            )))
+        }
+    }
+}
+
+impl JsonSchema for HelloOp {
+    fn inline_schema() -> bool {
+        true
+    }
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "HelloOp".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({ "type": "string", "const": "hello" })
+    }
+}
+
+/// A stream's first line must be `hello`: otherwise a `format` error.
+fn check_hello(value: &serde_json::Value) -> Result<(), Error> {
+    if value.get("op").and_then(|op| op.as_str()) == Some("hello") {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::Format,
+            "the first line of a plan stream must be hello",
+        ))
+    }
+}
+
+/// The first request of a stream (its header line); answered with
+/// versions. It is not a [`PlanRequest`]: a later `hello` is an error.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(title = "sls-plan-request: the hello line (first line)")]
+pub struct HelloRequest {
+    pub op: HelloOp,
+    pub format: PlanRequestFormat,
+    pub version: V1,
+    pub id: u64,
+    pub plugin_version: String,
+    /// The plugin's absolute state dir (`.snakemake/slurm-lustre/`), where
+    /// the co-process finds `history/`.
+    pub state_dir: String,
+    /// The current run.
+    pub run_id: RunId,
+    pub settings: PlanSettings,
+}
+
+impl Enveloped for HelloRequest {
+    const FORMAT: Format = Format::PlanRequest;
+    fn check_header(value: &serde_json::Value) -> Result<(), Error> {
+        check_hello(value)
+    }
+}
+
+impl Validate for HelloRequest {
+    fn validate(&self) -> Result<(), String> {
+        check_nonempty("plugin_version", &self.plugin_version)?;
+        check_absolute_path("state_dir", &self.state_dir)?;
+        self.settings.validate()
+    }
+}
+
+/// A request line after `hello` (plugin → `plan --serve`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-#[schemars(title = "sls-plan-request: one request line")]
+#[schemars(title = "sls-plan-request: a request line after hello")]
 pub enum PlanRequest {
-    /// The first request; answered with versions.
-    Hello {
-        format: PlanRequestFormat,
-        version: V1,
-        id: u64,
-        plugin_version: String,
-        /// The plugin's absolute state dir (`.snakemake/slurm-lustre/`),
-        /// where the co-process finds `history/`.
-        state_dir: String,
-        /// The current run.
-        run_id: RunId,
-        settings: PlanSettings,
-    },
     /// New held tasks (or the replay of held and submitting tasks).
     Add {
         id: u64,
@@ -405,6 +475,14 @@ pub enum PlanRequest {
         id: u64,
         task_ids: Vec<TaskId>,
     },
+    /// These tasks were collected (whatever their outcome); rule 5 counts
+    /// collected sample tasks. Sent for every collected task of this run
+    /// only: orphans of dead runs are reported through `observe`, because
+    /// task ids are not unique across runs.
+    Collected {
+        id: u64,
+        task_ids: Vec<TaskId>,
+    },
     /// Back to held (the worker was abandoned).
     Release {
         id: u64,
@@ -427,14 +505,14 @@ pub enum PlanRequest {
 impl PlanRequest {
     pub fn id(&self) -> u64 {
         match self {
-            PlanRequest::Hello { id, .. }
-            | PlanRequest::Add { id, .. }
+            PlanRequest::Add { id, .. }
             | PlanRequest::Update { id, .. }
             | PlanRequest::Remove { id, .. }
             | PlanRequest::Observe { id, .. }
             | PlanRequest::Calibration { id, .. }
             | PlanRequest::Pack { id, .. }
             | PlanRequest::Submitted { id, .. }
+            | PlanRequest::Collected { id, .. }
             | PlanRequest::Release { id, .. }
             | PlanRequest::Predict { id, .. }
             | PlanRequest::Shutdown { id } => *id,
@@ -445,17 +523,36 @@ impl PlanRequest {
 // ---------------------------------------------------------------------------
 // Replies.
 
-/// A reply line (`plan --serve` → plugin).
+/// The reply to `hello` (the reply stream's header line).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(title = "sls-plan-reply: the hello line (first line)")]
+pub struct HelloReply {
+    pub op: HelloOp,
+    pub format: PlanReplyFormat,
+    pub version: V1,
+    pub id: u64,
+    pub binary_version: String,
+}
+
+impl Enveloped for HelloReply {
+    const FORMAT: Format = Format::PlanReply;
+    fn check_header(value: &serde_json::Value) -> Result<(), Error> {
+        check_hello(value)
+    }
+}
+
+impl Validate for HelloReply {
+    fn validate(&self) -> Result<(), String> {
+        check_nonempty("binary_version", &self.binary_version)
+    }
+}
+
+/// A reply line after `hello` (`plan --serve` → plugin).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-#[schemars(title = "sls-plan-reply: one reply line")]
+#[schemars(title = "sls-plan-reply: a reply line after hello")]
 pub enum PlanReply {
-    Hello {
-        format: PlanReplyFormat,
-        version: V1,
-        id: u64,
-        binary_version: String,
-    },
     /// The predictions of the added tasks.
     Add {
         id: u64,
@@ -495,8 +592,7 @@ pub enum PlanReply {
 impl PlanReply {
     pub fn id(&self) -> Option<u64> {
         match self {
-            PlanReply::Hello { id, .. }
-            | PlanReply::Add { id, .. }
+            PlanReply::Add { id, .. }
             | PlanReply::Pack { id, .. }
             | PlanReply::Release { id, .. }
             | PlanReply::Predict { id, .. }
@@ -507,14 +603,8 @@ impl PlanReply {
 }
 
 // The protocol streams are read like JSONL files with a header: the first
-// line must be `hello` (it carries the envelope).
-impl Enveloped for PlanRequest {
-    const FORMAT: Format = Format::PlanRequest;
-}
+// line is `hello` (it carries the envelope), the others are these lines.
 impl Line for PlanRequest {}
-impl Enveloped for PlanReply {
-    const FORMAT: Format = Format::PlanReply;
-}
 impl Line for PlanReply {}
 
 // ---------------------------------------------------------------------------
@@ -549,6 +639,9 @@ impl Validate for Limits {
     fn validate(&self) -> Result<(), String> {
         if let Some(t) = self.time_limit_s {
             check_positive_seconds("time_limit_s", t)?;
+        }
+        if let Some(m) = self.mem_limit_bytes {
+            check_whole_mib("mem_limit_bytes", m)?;
         }
         Ok(())
     }
@@ -602,6 +695,12 @@ impl Validate for PlanSettings {
         check_seconds("term_lead_s", self.term_lead_s)?;
         check_quantile("time_quantile", self.time_quantile)?;
         check_quantile("mem_quantile", self.mem_quantile)?;
+        for shape in &self.shapes {
+            check_whole_mib("shapes.mem_bytes", shape.mem_bytes)?;
+        }
+        check_whole_mib("max_worker_mem_bytes", self.max_worker_mem_bytes)?;
+        check_whole_mib("mem_floor_bytes", self.mem_floor_bytes)?;
+        check_whole_mib("default_mem_bytes", self.default_mem_bytes)?;
         check_seconds("time_floor_s", self.time_floor_s)?;
         check_seconds("calibration_max_wait_s", self.calibration_max_wait_s)?;
         check_positive_seconds("cold_start_runtime_s", self.cold_start_runtime_s)
@@ -613,6 +712,10 @@ impl Validate for CalibrationGroup {
         check_nonempty("rule", &self.rule)?;
         check_nonempty("version_hash", &self.version_hash)?;
         check_unique("sample task_id", &self.sample)?;
+        check_unique("outstanding task_id", &self.outstanding)?;
+        if let Some(t) = self.outstanding.iter().find(|t| !self.sample.contains(t)) {
+            return Err(format!("outstanding task {t} is not in the sample"));
+        }
         check_seconds("started_at", self.started_at)
     }
 }
@@ -636,6 +739,7 @@ impl Validate for Prediction {
     fn validate(&self) -> Result<(), String> {
         check_positive_seconds("time_limit_s", self.time_limit_s)?;
         check_seconds("planned_time_s", self.planned_time_s)?;
+        check_whole_mib("mem_limit_bytes", self.mem_limit_bytes)?;
         if self.admission_mem_bytes > self.mem_limit_bytes {
             return Err("admission_mem_bytes exceeds mem_limit_bytes".into());
         }
@@ -664,6 +768,7 @@ impl Validate for PackedWorker {
         for task in &self.tasks {
             check_positive_seconds("time_limit_s", task.time_limit_s)?;
             check_seconds("planned_time_s", task.planned_time_s)?;
+            check_whole_mib("mem_limit_bytes", task.mem_limit_bytes)?;
             check_whole_mib("admission_mem_bytes", task.admission_mem_bytes)?;
             if task.admission_mem_bytes > task.mem_limit_bytes
                 || task.admission_mem_bytes > self.admission_mem_bytes
@@ -682,16 +787,6 @@ impl Validate for PackedWorker {
 impl Validate for PlanRequest {
     fn validate(&self) -> Result<(), String> {
         match self {
-            PlanRequest::Hello {
-                plugin_version,
-                state_dir,
-                settings,
-                ..
-            } => {
-                check_nonempty("plugin_version", plugin_version)?;
-                check_absolute_path("state_dir", state_dir)?;
-                settings.validate()
-            }
             PlanRequest::Add { tasks, .. } => {
                 for task in tasks {
                     task.validate()
@@ -707,9 +802,9 @@ impl Validate for PlanRequest {
                 check_opt_seconds("not_before", *not_before)?;
                 escalated.as_ref().map_or(Ok(()), Validate::validate)
             }
-            PlanRequest::Remove { task_ids, .. } | PlanRequest::Submitted { task_ids, .. } => {
-                check_unique("task_id", task_ids)
-            }
+            PlanRequest::Remove { task_ids, .. }
+            | PlanRequest::Submitted { task_ids, .. }
+            | PlanRequest::Collected { task_ids, .. } => check_unique("task_id", task_ids),
             PlanRequest::Observe { records, .. } => records.iter().try_for_each(Validate::validate),
             PlanRequest::Calibration { groups, .. } => {
                 groups.iter().try_for_each(Validate::validate)
@@ -739,9 +834,6 @@ impl Validate for PlanRequest {
 impl Validate for PlanReply {
     fn validate(&self) -> Result<(), String> {
         match self {
-            PlanReply::Hello { binary_version, .. } => {
-                check_nonempty("binary_version", binary_version)
-            }
             PlanReply::Add { predictions, .. } => {
                 for p in predictions {
                     p.prediction

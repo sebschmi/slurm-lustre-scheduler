@@ -171,7 +171,8 @@ pub struct Task {
     pub outputs: Vec<Output>,
     pub logs: Vec<String>,
     pub threads: u32,
-    /// The kill limit for the task's memory (RssAnon + RssShmem + VmSwap).
+    /// The kill limit for the task's memory (RssAnon + RssShmem + VmSwap);
+    /// a whole number of MiB (producers round up).
     pub mem_limit_bytes: u64,
     /// The memory admission reserves for the task (Q5: the kill limit by
     /// default; ≤ `mem_limit_bytes`).
@@ -286,6 +287,7 @@ impl Task {
                 self.threads, worker.admission_cores
             ));
         }
+        check_whole_mib("mem_limit_bytes", self.mem_limit_bytes)?;
         check_whole_mib("admission_mem_bytes", self.admission_mem_bytes)?;
         if self.admission_mem_bytes > self.mem_limit_bytes {
             return Err(format!(

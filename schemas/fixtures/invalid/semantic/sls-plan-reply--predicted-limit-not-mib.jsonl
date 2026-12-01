@@ -1,0 +1,2 @@
+{"op":"hello","format":"sls-plan-reply","version":1,"id":0,"binary_version":"0.1.0"}
+{"op":"predict","id":8,"prediction":{"time_limit_s":1800.0,"mem_limit_bytes":4294967297,"planned_time_s":312.5,"admission_mem_bytes":4294967296,"time":{"mean":300.0,"median":250.0,"sd_log":0.5},"mem":{"mean":2147483648.0,"median":2000000000.0,"sd_log":0.25},"cold_start":false}}

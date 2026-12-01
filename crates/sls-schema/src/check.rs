@@ -12,7 +12,7 @@ use crate::history::{dedup_history, HistoryCompacted, HistoryRecord, ModelSnapsh
 use crate::index::{open_runs, ActiveLine, Claim, RunIndexHeader, RunIndexLine, WorkerTasks};
 use crate::jsonl::{read_self_describing, read_with_header, JsonlWithHeader};
 use crate::manifest::{ManifestHeader, ManifestLine, ManifestSummary};
-use crate::protocol::{PlanReply, PlanRequest};
+use crate::protocol::{HelloReply, HelloRequest, PlanReply, PlanRequest};
 
 /// The result of a successful check.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,16 +254,10 @@ fn check_jsonl(format: Format, bytes: &[u8]) -> Result<Summary, Error> {
         }
         Format::PlanRequest => {
             if let Some((first, lines)) =
-                read_headed::<PlanRequest, PlanRequest>(&mut summary, bytes)?
+                read_headed::<HelloRequest, PlanRequest>(&mut summary, bytes)?
             {
-                if !matches!(first, PlanRequest::Hello { .. }) {
-                    return Err(
-                        Error::new(ErrorKind::Schema, "the first request is not hello").at_line(1),
-                    );
-                }
-                let tags: Vec<String> = std::iter::once(&first)
-                    .chain(&lines)
-                    .map(|l| tag(l, "op"))
+                let tags: Vec<String> = std::iter::once(tag(&first, "op"))
+                    .chain(lines.iter().map(|l| tag(l, "op")))
                     .collect();
                 summary.lines.push(format!(
                     "{} requests ({})",
@@ -275,16 +269,10 @@ fn check_jsonl(format: Format, bytes: &[u8]) -> Result<Summary, Error> {
             }
         }
         Format::PlanReply => {
-            if let Some((first, lines)) = read_headed::<PlanReply, PlanReply>(&mut summary, bytes)?
+            if let Some((first, lines)) = read_headed::<HelloReply, PlanReply>(&mut summary, bytes)?
             {
-                if !matches!(first, PlanReply::Hello { .. }) {
-                    return Err(
-                        Error::new(ErrorKind::Schema, "the first reply is not hello").at_line(1),
-                    );
-                }
-                let tags: Vec<String> = std::iter::once(&first)
-                    .chain(&lines)
-                    .map(|l| tag(l, "op"))
+                let tags: Vec<String> = std::iter::once(tag(&first, "op"))
+                    .chain(lines.iter().map(|l| tag(l, "op")))
                     .collect();
                 summary.lines.push(format!(
                     "{} replies ({})",

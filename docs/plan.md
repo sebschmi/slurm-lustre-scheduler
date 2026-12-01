@@ -1,6 +1,6 @@
 # Implementation plan: slurm-lustre-scheduler
 
-Status: **v8 (accepted: round 7 verdict "OK to implement", #10)**. This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
+Status: **v9** = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
 
 The plan does not change any agreed decision:
 - Where the design is silent, the plan makes a choice, marked **[plan choice]**.
@@ -105,7 +105,7 @@ Only then is the inbox drained.
    **If `sbatch` fails or times out** (S2, T1): a non-zero exit does not prove that no job was created, and slurmctld may still create it later.
    1. Run the **existence check** (below) for the worker.
       - **Found, not ended** (any squeue state that is not terminal, COMPLETING and SUSPENDED included): append `submitted <seq> <id>` and fsync, rename `batch.abandoned` back to `batch.json`, and send `submitted` to `plan`. The worker is treated as submitted.
-      - **Found ended** (a terminal state COMPLETED, FAILED, CANCELLED, TIMEOUT, NODE_FAIL, PREEMPTED, OUT_OF_MEMORY, BOOT_FAIL or DEADLINE in `squeue -t all`; or a sacct-only hit; or a manifest exists while squeue does not list the job) (W1): record the id if known and collect the worker normally (§3.4). If the job started after the rename and exited empty, collection sees no manifest lines and re-holds the tasks, which is correct.
+      - **Found ended** (a terminal state COMPLETED, FAILED, CANCELLED, TIMEOUT, NODE_FAIL, PREEMPTED, OUT_OF_MEMORY, BOOT_FAIL or DEADLINE in `squeue -t all`; or — only when `squeue -t all` answered in the same check and does not list the job — a sacct hit or an existing manifest (W1, #14 F1: sacct reports the final state already while the job is still COMPLETING, so a sacct result alone never means ended): record the id if known and collect the worker normally (§3.4). If the job started after the rename and exited empty, collection sees no manifest lines and re-holds the tasks, which is correct.
       - **Not found:** no task can have run. Run `scancel --me --name=<worker name>` (best effort), append `abandoned <seq>`, and send `release` to `plan` with a `not_before` backoff (30 s … 5 min). The tasks get a new worker seq, and the old `SubmittedJobInfo`s are no longer yielded.
       - **Inconclusive:** the worker stays `submitting` (tombstoned), and the check is repeated next cycle. The tasks are never released or reported as errors on an inconclusive check.
    2. **Existence check** (V1). It is used here, on the sbatch-failure budget path, and in recovery (§2 step 4):
@@ -114,7 +114,7 @@ Only then is the inbox drained.
       3. `sacct --name=<name> -S <start time from the header of the worker's own run> -X -n -o JobID,State` (W2). It covers jobs that ended longer ago.
       4. Whether `<worker dir>/manifest.jsonl` exists. Reading it is go-dark-safe, since the job is in no running state.
 
-      A positive answer from any source wins, even if another call failed, and the remaining calls can then be skipped (W6). If all three answered and none shows the job, it is **not found**. Otherwise (squeue or sacct failed or timed out, nothing found), it is **inconclusive**. This deliberately stays conservative during a slurmdbd outage (W3).
+      A positive answer from any source means **found** (it exists), even if another call failed; but **found ended** additionally needs an answering squeue (above), otherwise the worker counts as found, not ended, and the remaining calls can then be skipped (W6). If all three answered and none shows the job, it is **not found**. Otherwise (squeue or sacct failed or timed out, nothing found), it is **inconclusive**. This deliberately stays conservative during a slurmdbd outage (W3).
 
    **Batching** (W8): after the first `sbatch` failure in a cycle, no more workers are submitted in that cycle. The existence checks of all failed workers are batched into one `squeue -t all` and one `sacct --name=a,b,…`.
 
@@ -309,7 +309,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
    - keyed by (pid, starttime).
 
    An untagged reparented process (environment cleared or unreadable) belongs to no task. It is counted as worker-level memory, which reduces the free memory for admission, logged once, and killed at worker exit.
-5. **Memory:** per task, the sum of `RssAnon + RssShmem + VmSwap` from `/proc/<pid>/status`. Above `mem_limit_bytes`, SIGKILL all pids of the task.
+5. **Memory:** per task, the sum of `RssAnon + RssShmem + VmSwap` from `/proc/<pid>/status` as a cheap first check; for tasks with several processes, and before any kill, the proportional `Pss_Anon + Pss_Shmem + SwapPss` from `/proc/<pid>/smaps_rollup` is used instead, read off the main thread, so copy-on-write pages after fork() are not counted once per process (#13 K1). Above `mem_limit_bytes`, SIGKILL all pids of the task.
 6. **Time:** at `time_limit_s`, SIGTERM all pids of the task, then SIGKILL 10 s later.
 7. **End.**
    - Leftover pids of the task are killed.
@@ -409,7 +409,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
   - Cores: the capacity for full workers. A partial last worker shrinks to max(largest threads, the simulated peak of concurrent cores).
   - **Memory accounting** (S15, T4):
     - `worker_overhead` = 512 MiB + min(tasks, cores) × 2 × `io_buffer_bytes` + 3 % of the admission memory, at most `max_worker_overhead` (4 GiB + 3 % of 500 GiB = 19 GiB).
-    - Every per-task `admission_mem_bytes` is rounded **up** to whole MiB, then clamped to the cap.
+    - Every per-task kill limit `mem_limit_bytes` and `admission_mem_bytes` is rounded **up** to whole MiB, then clamped to the cap (#12 H1).
     - The simulation's memory capacity C = min(max(shape memory, the largest per-task `admission_mem_bytes` after rounding), floor_MiB(500 GiB − `max_worker_overhead`)) (V3). It uses the worst-case overhead, which avoids a circular definition (U2).
     - The worker-level `admission_mem_bytes` = the simulated peak P ≤ C, a whole number of MiB. P is exact for first-fit. `admission_cores` likewise. Both are returned by `pack` (U7) and written into `batch.json`.
     - The actual `worker_overhead` is computed from P and the task count, and is used only for `--mem`.

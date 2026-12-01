@@ -41,8 +41,14 @@ SCHEMA_FILES = {
     "sls-history-compacted": (None, "sls-history-compacted.schema.json"),
     "sls-model": (None, "sls-model.schema.json"),
     "sls-claim": (None, "sls-claim.schema.json"),
-    "sls-plan-request": (None, "sls-plan-request.schema.json"),
-    "sls-plan-reply": (None, "sls-plan-reply.schema.json"),
+    "sls-plan-request": (
+        "sls-plan-request.header.schema.json",
+        "sls-plan-request.schema.json",
+    ),
+    "sls-plan-reply": (
+        "sls-plan-reply.header.schema.json",
+        "sls-plan-reply.schema.json",
+    ),
 }
 
 
@@ -299,7 +305,9 @@ def _union_members(hint: Any) -> list[Any]:
         ("sls-history-compacted.schema.json", f.HistoryCompacted),
         ("sls-model.schema.json", f.ModelSnapshot),
         ("sls-claim.schema.json", f.Claim),
+        ("sls-plan-request.header.schema.json", f.HelloRequest),
         ("sls-plan-request.schema.json", f.PlanRequest),
+        ("sls-plan-reply.header.schema.json", f.HelloReply),
         ("sls-plan-reply.schema.json", f.PlanReply),
     ],
 )
@@ -471,17 +479,20 @@ def test_history_dedup_key() -> None:
 
 def test_protocol_messages_round_trip() -> None:
     data = (FIXTURES / "valid/sls-plan-request.jsonl").read_bytes()
-    read = f.read_with_header(f.PlanRequest, f.PlanRequest, data)
+    read = f.read_with_header(f.HelloRequest, f.PlanRequest, data)
     requests = [read.header, *read.lines]
     assert isinstance(requests[0], f.HelloRequest)
-    assert [r.id for r in requests] == list(range(11))
+    assert [r.id for r in requests] == list(range(12))
     assert "".join(f.to_canonical(r) + "\n" for r in requests).encode() == data
     add = requests[1]
     assert isinstance(add, f.AddRequest)
     assert add.tasks[1].state == "submitting"  # T11
+    collected = requests[10]
+    assert isinstance(collected, f.CollectedRequest)
+    assert collected.task_ids == ["12-1", "7-2"]
 
     data = (FIXTURES / "valid/sls-plan-reply.jsonl").read_bytes()
-    read = f.read_with_header(f.PlanReply, f.PlanReply, data)
+    read = f.read_with_header(f.HelloReply, f.PlanReply, data)
     replies = [read.header, *read.lines]
     assert "".join(f.to_canonical(r) + "\n" for r in replies).encode() == data
     pack = replies[4]
@@ -738,7 +749,7 @@ def test_args_null_with_script_file_is_accepted() -> None:
 
 def test_replay_mirror_rebuilds_the_calibration_request() -> None:
     data = (FIXTURES / "valid/sls-plan-reply.jsonl").read_bytes()
-    pack = f.read_with_header(f.PlanReply, f.PlanReply, data).lines[3]
+    pack = f.read_with_header(f.HelloReply, f.PlanReply, data).lines[3]
     assert isinstance(pack, f.PackReply)
     mirror = f.ReplayMirror()
     mirror.apply(pack.state_changes)
@@ -940,3 +951,81 @@ def test_rust_and_python_agree_on_random_cases(tmp_path: Path) -> None:
     assert disagreements == []
     outcomes = {(r["valid"], r.get("kind")) for r in rust}
     assert len(outcomes) >= 5, outcomes  # the cases exercise many kinds
+
+
+# ---------------------------------------------------------------------------
+# Review round 2.
+
+
+def test_plan_streams_start_with_hello_only() -> None:
+    for name, kind in [
+        ("invalid/format/sls-plan-request--enveloped-add-first.jsonl", "format"),
+        ("invalid/format/sls-plan-reply--enveloped-ack-first.jsonl", "format"),
+        ("invalid/format/sls-plan-request--add-first.jsonl", "format"),
+        ("invalid/schema/sls-plan-request--hello-as-event.jsonl", "schema"),
+        ("invalid/schema/sls-plan-reply--hello-as-event.jsonl", "schema"),
+    ]:
+        with pytest.raises(f.FormatError) as error:
+            f.check_bytes((FIXTURES / name).read_bytes())
+        assert error.value.kind == kind, name
+    with pytest.raises(f.FormatError, match="must be hello"):
+        f.check_bytes(
+            (
+                FIXTURES / "invalid/format/sls-plan-request--enveloped-add-first.jsonl"
+            ).read_bytes()
+        )
+    with pytest.raises(f.FormatError):
+        f.parse_line(f.PlanRequest, '{"op":"hello","id":1}')
+
+
+def test_kill_limits_are_whole_mib() -> None:
+    text = (FIXTURES / "valid/sls-batch--rounded-limit.json").read_text()
+    batch = f.parse_document(f.Batch, text)
+    assert batch.tasks[1].mem_limit_bytes == 1002 * f.MIB
+    with pytest.raises(f.FormatError, match="mem_limit_bytes must be a whole") as e:
+        f.check_bytes(
+            (FIXTURES / "invalid/semantic/sls-batch--limit-not-mib.json").read_bytes()
+        )
+    assert e.value.kind == "semantic"
+
+
+def test_started_at_may_follow_at() -> None:
+    """started_at = at - wall_s with wall_s from a monotonic clock, so a
+    wall-clock step may put it after `at`; only >= 0 is checked."""
+    data = (FIXTURES / "valid/sls-manifest--started-after-at.jsonl").read_bytes()
+    line = f.read_with_header(f.ManifestHeader, f.ManifestLine, data).strict().lines[1]
+    assert isinstance(line, f.ManifestFinished)
+    assert line.started_at > line.at
+
+
+def test_replay_mirror_tracks_outstanding_sample_tasks() -> None:
+    mirror = f.ReplayMirror()
+    mirror.apply(
+        [
+            f.CalibrationSampled(
+                rule="align",
+                version_hash="v1",
+                sample=[f.TaskId("1-1"), f.TaskId("2-1"), f.TaskId("3-1")],
+                started_at=10.0,
+            ),
+            f.PackableSince(task_id=f.TaskId("4-1"), packable_since=11.0),
+        ]
+    )
+    request = mirror.collected([f.TaskId("2-1"), f.TaskId("4-1")])
+    assert request == f.CollectedRequest(
+        id=0, task_ids=[f.TaskId("2-1"), f.TaskId("4-1")]
+    )
+    assert mirror.collected([]) is None
+    group = mirror.calibration_request(5).groups[0]
+    assert (group.state, group.outstanding) == ("sampling", ["1-1", "3-1"])
+    assert mirror.packable_since == {}
+    mirror.apply([f.CalibrationDone(rule="align", version_hash="v1", at=20.0)])
+    replay = mirror.calibration_request(6)
+    group = replay.groups[0]
+    assert (group.state, group.sample, group.outstanding) == (
+        "done",
+        ["1-1", "2-1", "3-1"],
+        ["1-1", "3-1"],
+    )
+    # The rebuilt request is a valid line.
+    assert f.parse_line(f.PlanRequest, f.to_canonical(replay)) == replay

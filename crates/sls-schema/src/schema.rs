@@ -10,7 +10,7 @@ use crate::common::{Format, Layout};
 use crate::history::{HistoryCompacted, HistoryRecord, ModelSnapshot};
 use crate::index::{ActiveLine, Claim, RunIndexHeader, RunIndexLine, WorkerTasks};
 use crate::manifest::{ManifestHeader, ManifestLine};
-use crate::protocol::{PlanReply, PlanRequest};
+use crate::protocol::{HelloReply, HelloRequest, PlanReply, PlanRequest};
 
 /// The schema files of a format.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,8 +18,7 @@ pub struct SchemaFiles {
     /// The schema of the header line of a JSONL file with a header.
     pub header: Option<&'static str>,
     /// The schema of the document, of each line of a self-describing JSONL
-    /// file, or of each line after the header. For the plan protocol, the
-    /// first line (`hello`) also matches it.
+    /// file, or of each line after the header.
     pub body: &'static str,
 }
 
@@ -41,10 +40,14 @@ pub const fn schema_files(format: Format) -> SchemaFiles {
         Format::HistoryCompacted => (None, "sls-history-compacted.schema.json"),
         Format::Model => (None, "sls-model.schema.json"),
         Format::Claim => (None, "sls-claim.schema.json"),
-        // The first line is a request/reply too, so there is no separate
-        // header schema.
-        Format::PlanRequest => (None, "sls-plan-request.schema.json"),
-        Format::PlanReply => (None, "sls-plan-reply.schema.json"),
+        Format::PlanRequest => (
+            Some("sls-plan-request.header.schema.json"),
+            "sls-plan-request.schema.json",
+        ),
+        Format::PlanReply => (
+            Some("sls-plan-reply.header.schema.json"),
+            "sls-plan-reply.schema.json",
+        ),
     };
     SchemaFiles { header, body }
 }
@@ -99,14 +102,10 @@ pub fn all_schemas() -> Vec<(&'static str, serde_json::Value)> {
             Format::HistoryCompacted => (None, generate::<HistoryCompacted>()),
             Format::Model => (None, generate::<ModelSnapshot>()),
             Format::Claim => (None, generate::<Claim>()),
-            Format::PlanRequest => (None, generate::<PlanRequest>()),
-            Format::PlanReply => (None, generate::<PlanReply>()),
+            Format::PlanRequest => (Some(generate::<HelloRequest>()), generate::<PlanRequest>()),
+            Format::PlanReply => (Some(generate::<HelloReply>()), generate::<PlanReply>()),
         };
-        debug_assert_eq!(
-            header.is_some(),
-            format.layout() == Layout::JsonlWithHeader
-                && !matches!(format, Format::PlanRequest | Format::PlanReply)
-        );
+        debug_assert_eq!(header.is_some(), format.layout() == Layout::JsonlWithHeader);
         if let (Some(name), Some(schema)) = (files.header, header) {
             schemas.push((name, schema));
         }

@@ -13,7 +13,7 @@ use sls_schema::history::{dedup_history, HistoryRecord};
 use sls_schema::index::{open_runs, ActiveLine, Liveness, RunIndexHeader, RunIndexLine};
 use sls_schema::jsonl::{append_line, read_self_describing, read_with_header, to_line};
 use sls_schema::manifest::{ManifestHeader, ManifestLine, ManifestSummary, Outcome};
-use sls_schema::protocol::{PlanReply, PlanRequest};
+use sls_schema::protocol::{HelloReply, HelloRequest, PlanReply, PlanRequest};
 use sls_schema::{parse_enveloped, ErrorKind, Format, RunId, TaskId, Validate};
 
 /// The canonical text of a valid value.
@@ -318,36 +318,103 @@ fn history_dedup_key() {
 #[test]
 fn protocol_messages_round_trip() {
     let bytes = read("valid/sls-plan-request.jsonl");
-    let requests = read_with_header::<PlanRequest, PlanRequest>(&bytes).unwrap();
+    let requests = read_with_header::<HelloRequest, PlanRequest>(&bytes)
+        .unwrap()
+        .strict()
+        .unwrap();
     let hello = requests.header.unwrap();
-    assert!(matches!(hello, PlanRequest::Hello { id: 0, .. }));
-    let mut all = vec![hello];
-    all.extend(requests.lines);
-    let ids: Vec<u64> = all.iter().map(PlanRequest::id).collect();
-    assert_eq!(ids, (0..=10).collect::<Vec<_>>());
-    let text: String = all.iter().map(|r| to_canonical(r) + "\n").collect();
+    assert_eq!(hello.id, 0);
+    let ids: Vec<u64> = requests.lines.iter().map(PlanRequest::id).collect();
+    assert_eq!(ids, (1..=11).collect::<Vec<_>>());
+    let mut text = to_canonical(&hello) + "\n";
+    text += &requests
+        .lines
+        .iter()
+        .map(|r| to_canonical(r) + "\n")
+        .collect::<String>();
     assert_eq!(text.as_bytes(), bytes.as_slice());
-    let PlanRequest::Add { tasks, .. } = &all[1] else {
+    let PlanRequest::Add { tasks, .. } = &requests.lines[0] else {
         panic!("not add")
     };
     // T11: replay carries the state.
     assert_eq!(tasks[1].state, sls_schema::protocol::HeldState::Submitting);
+    assert!(matches!(
+        &requests.lines[9],
+        PlanRequest::Collected { task_ids, .. } if task_ids.len() == 2
+    ));
 
     let bytes = read("valid/sls-plan-reply.jsonl");
-    let replies = read_with_header::<PlanReply, PlanReply>(&bytes).unwrap();
-    let mut all = vec![replies.header.unwrap()];
-    all.extend(replies.lines);
-    let text: String = all.iter().map(|r| to_canonical(r) + "\n").collect();
+    let replies = read_with_header::<HelloReply, PlanReply>(&bytes)
+        .unwrap()
+        .strict()
+        .unwrap();
+    let hello = replies.header.unwrap();
+    let mut text = to_canonical(&hello) + "\n";
+    text += &replies
+        .lines
+        .iter()
+        .map(|r| to_canonical(r) + "\n")
+        .collect::<String>();
     assert_eq!(text.as_bytes(), bytes.as_slice());
     // U7: pack replies carry the admission values per worker.
-    let PlanReply::Pack { workers, .. } = &all[4] else {
+    let PlanReply::Pack { workers, .. } = &replies.lines[3] else {
         panic!("not pack")
     };
     assert_eq!(
         (workers[0].admission_cores, workers[0].admission_mem_bytes),
         (3, 5_368_709_120)
     );
-    assert_eq!(all[9].id(), None);
+    assert_eq!(replies.lines[8].id(), None);
+}
+
+#[test]
+fn plan_streams_start_with_hello_only() {
+    // A first line that is not hello is a format error, even with an
+    // envelope; a later hello is not a request line.
+    for (name, kind) in [
+        (
+            "invalid/format/sls-plan-request--enveloped-add-first.jsonl",
+            ErrorKind::Format,
+        ),
+        (
+            "invalid/format/sls-plan-reply--enveloped-ack-first.jsonl",
+            ErrorKind::Format,
+        ),
+        (
+            "invalid/format/sls-plan-request--add-first.jsonl",
+            ErrorKind::Format,
+        ),
+        (
+            "invalid/schema/sls-plan-request--hello-as-event.jsonl",
+            ErrorKind::Schema,
+        ),
+        (
+            "invalid/schema/sls-plan-reply--hello-as-event.jsonl",
+            ErrorKind::Schema,
+        ),
+    ] {
+        let e = check_bytes(&read(name)).unwrap_err();
+        assert_eq!(e.kind, kind, "{name}: {e}");
+    }
+    let e = check_bytes(&read(
+        "invalid/format/sls-plan-request--enveloped-add-first.jsonl",
+    ))
+    .unwrap_err();
+    assert!(e.message.contains("must be hello"), "{e}");
+}
+
+#[test]
+fn kill_limits_are_whole_mib() {
+    let text = String::from_utf8(read("valid/sls-batch--rounded-limit.json")).unwrap();
+    let batch: Batch = parse_enveloped(&text).unwrap();
+    assert_eq!(batch.tasks[1].mem_limit_bytes, 1002 << 20);
+    let e = check_bytes(&read("invalid/semantic/sls-batch--limit-not-mib.json")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Semantic);
+    assert!(
+        e.message
+            .contains("mem_limit_bytes must be a whole number of MiB"),
+        "{e}"
+    );
 }
 
 /// Floats are written by Rust's shortest round-trip formatter; the Python
