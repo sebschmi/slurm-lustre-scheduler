@@ -7,9 +7,10 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
-/// Exit code of subcommands that are not implemented yet: `EX_UNAVAILABLE`
-/// from sysexits.h (clap uses 2 for usage errors).
-const EXIT_NOT_IMPLEMENTED: u8 = 69;
+mod serve;
+
+/// Exit code of a usage error (as clap's).
+const EXIT_USAGE: u8 = 2;
 
 /// Exit code of `check` for an invalid or unreadable file.
 const EXIT_INVALID: u8 = 1;
@@ -71,6 +72,7 @@ enum Command {
     },
 }
 
+#[cfg(test)]
 impl Command {
     fn name(&self) -> &'static str {
         match self {
@@ -104,12 +106,14 @@ fn main() -> ExitCode {
         Command::Run { worker_dir } => {
             ExitCode::from(u8::try_from(sls_worker::run(worker_dir)).unwrap_or(1))
         }
-        _ => {
-            eprintln!(
-                "slurm-lustre-scheduler {}: not implemented yet",
-                cli.command.name()
-            );
-            ExitCode::from(EXIT_NOT_IMPLEMENTED)
+        Command::Plan { serve, no_history } => {
+            if !serve {
+                eprintln!("slurm-lustre-scheduler plan: only --serve is supported");
+                return ExitCode::from(EXIT_USAGE);
+            }
+            let input = std::io::BufReader::new(std::io::stdin());
+            let output = std::io::BufWriter::new(std::io::stdout());
+            ExitCode::from(serve::serve(input, output, *no_history))
         }
     }
 }

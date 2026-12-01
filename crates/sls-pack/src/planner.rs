@@ -186,6 +186,12 @@ impl Planner {
             .collect()
     }
 
+    /// A known task as added (with its current flags, `not_before` and
+    /// escalated limits).
+    pub fn task(&self, id: &TaskId) -> Option<&PlanTask> {
+        self.tasks.get(id).map(|h| &h.task)
+    }
+
     /// The current prediction of a task.
     pub fn prediction(&self, id: &TaskId) -> Option<&Prediction> {
         self.tasks.get(id).map(|h| &h.prediction)

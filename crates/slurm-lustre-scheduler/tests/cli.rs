@@ -17,20 +17,10 @@ fn version_prints_the_package_version() {
     );
 }
 
-/// EX_UNAVAILABLE: distinct from clap's usage-error code 2.
-const EXIT_NOT_IMPLEMENTED: i32 = 69;
-
 #[test]
-fn stub_subcommands_exit_with_ex_unavailable() {
-    for args in [
-        &["plan", "--serve"][..],
-        &["plan", "--serve", "--no-history"][..],
-    ] {
-        let output = binary().args(args).output().unwrap();
-        assert_eq!(output.status.code(), Some(EXIT_NOT_IMPLEMENTED), "{args:?}");
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("not implemented yet"), "{args:?}: {stderr}");
-    }
+fn plan_without_serve_is_a_usage_error() {
+    let output = binary().arg("plan").output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
