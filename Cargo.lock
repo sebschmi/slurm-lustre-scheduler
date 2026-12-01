@@ -471,6 +471,11 @@ dependencies = [
 [[package]]
 name = "sls-pack"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "sls-admission",
+ "sls-schema",
+]
 
 [[package]]
 name = "sls-predict"

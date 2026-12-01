@@ -1,0 +1,817 @@
+//! The holding rules (plan §4.1), calibration (rule 5), the incremental
+//! protocol state and the replay after a co-process restart (R14).
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use common::{id, prediction, settings, task, GIB, MIB};
+use proptest::prelude::*;
+use sls_pack::planner::{CalibrationOracle, FixedOracle, GroupKey, PackOutcome, Planner};
+use sls_schema::protocol::{
+    CalibrationGroup, CalibrationState, HeldState, PackReason, PlanSettings, PlanTask, Prediction,
+    RunningSummary, StateChange, TaskFlags,
+};
+use sls_schema::TaskId;
+
+const T0: f64 = 1.8e9;
+const BUSY: RunningSummary = RunningSummary {
+    pending: 1,
+    running: 0,
+};
+const IDLE: RunningSummary = RunningSummary {
+    pending: 0,
+    running: 0,
+};
+const NO_CAL: FixedOracle = FixedOracle(Some(false));
+const CAL: FixedOracle = FixedOracle(Some(true));
+
+fn planner_with(f: impl FnOnce(&mut PlanSettings)) -> Planner {
+    let mut s = settings();
+    f(&mut s);
+    Planner::new(&s)
+}
+
+fn planner() -> Planner {
+    planner_with(|_| {})
+}
+
+fn add(p: &mut Planner, n: u64, threads: u32, planned: f64) {
+    p.add(task(n, "align", threads), prediction(planned, 100 * MIB));
+}
+
+fn packed_ids(out: &PackOutcome) -> BTreeSet<TaskId> {
+    out.workers
+        .iter()
+        .flat_map(|w| w.tasks.iter().map(|t| t.task_id.clone()))
+        .collect()
+}
+
+fn reasons(out: &PackOutcome) -> Vec<PackReason> {
+    out.workers.iter().map(|w| w.reason).collect()
+}
+
+#[test]
+fn held_jobs_not_packed_before_a_rule_fires() {
+    let mut p = planner();
+    for n in 0..10 {
+        add(&mut p, n, 1, 60.0);
+    }
+    // Not full, younger than the hold time, workers running.
+    for dt in [0.0, 10.0, 29.0] {
+        let out = p.pack(T0 + dt, &BUSY, true, &NO_CAL);
+        assert!(out.workers.is_empty(), "at +{dt}");
+    }
+    assert_eq!(p.ids(HeldState::Held).len(), 10);
+    // Rule 3 does not fire while Snakemake may still add jobs.
+    assert!(p.pack(T0 + 29.5, &IDLE, false, &NO_CAL).workers.is_empty());
+}
+
+#[test]
+fn hold_rule_full_worker() {
+    let mut p = planner();
+    // 16 cores × 2492 s ≈ 39 900 core-s per worker: 50 tasks of 1000 s fill
+    // one worker (32 fit) and leave 18.
+    for n in 0..50 {
+        add(&mut p, n, 1, 1000.0);
+    }
+    let out = p.pack(T0, &BUSY, false, &NO_CAL);
+    assert_eq!(out.workers.len(), 2);
+    assert_eq!(reasons(&out), [PackReason::Full, PackReason::Full]);
+    assert_eq!(out.workers[0].tasks.len(), 32);
+    // I1: rule 1 packs all packable jobs, including the partial worker.
+    assert_eq!(packed_ids(&out).len(), 50);
+    assert!(p.ids(HeldState::Held).is_empty());
+    assert_eq!(p.ids(HeldState::Submitting).len(), 50);
+}
+
+#[test]
+fn hold_rule_task_cap() {
+    let mut p = planner_with(|s| s.max_tasks_per_worker = 5);
+    for n in 0..4 {
+        add(&mut p, n, 1, 1.0);
+    }
+    assert!(p.pack(T0, &BUSY, false, &NO_CAL).workers.is_empty());
+    add(&mut p, 4, 1, 1.0);
+    let out = p.pack(T0 + 1.0, &BUSY, false, &NO_CAL);
+    assert_eq!(reasons(&out), [PackReason::Full]);
+    assert_eq!(out.workers[0].tasks.len(), 5);
+}
+
+#[test]
+fn hold_rule_hold_time_uses_packable_age() {
+    let mut p = planner();
+    // Blocked from T0 to T0 + 70: its age counts from the first pack that
+    // sees it packable.
+    let mut t = task(1, "align", 1);
+    t.flags.blocked = true;
+    p.add(t, prediction(60.0, MIB));
+    // not_before in the future: not packable until then.
+    let mut t = task(2, "align", 1);
+    t.not_before = Some(T0 + 50.0);
+    p.add(t, prediction(60.0, MIB));
+    assert!(p.pack(T0, &BUSY, false, &NO_CAL).workers.is_empty());
+    let out = p.pack(T0 + 60.0, &BUSY, false, &NO_CAL);
+    assert!(out.workers.is_empty());
+    assert_eq!(p.packable_since(&id(2)), Some(T0 + 60.0));
+    assert_eq!(p.packable_since(&id(1)), None);
+    assert!(out.state_changes.contains(&StateChange::PackableSince {
+        task_id: id(2),
+        packable_since: Some(T0 + 60.0)
+    }));
+    p.update(
+        &id(1),
+        TaskFlags::default(),
+        None,
+        None,
+        prediction(60.0, MIB),
+    );
+    assert!(p.pack(T0 + 70.0, &BUSY, false, &NO_CAL).workers.is_empty());
+    assert_eq!(p.packable_since(&id(1)), Some(T0 + 70.0));
+    assert!(p.pack(T0 + 89.5, &BUSY, false, &NO_CAL).workers.is_empty());
+    // Task 2 is 30 s packable at T0 + 90 → rule 2 packs both.
+    let out = p.pack(T0 + 90.0, &BUSY, false, &NO_CAL);
+    assert_eq!(reasons(&out), [PackReason::HoldTime]);
+    assert_eq!(packed_ids(&out), [id(1), id(2)].into());
+}
+
+#[test]
+fn hold_rule_nothing_more_can_arrive() {
+    let mut p = planner();
+    add(&mut p, 1, 1, 60.0);
+    // Workers still queued or running: no.
+    assert!(p.pack(T0, &BUSY, true, &NO_CAL).workers.is_empty());
+    let out = p.pack(T0 + 1.0, &IDLE, true, &NO_CAL);
+    assert_eq!(reasons(&out), [PackReason::NothingMore]);
+    // A blocked task is never packed by it.
+    let mut t = task(2, "align", 1);
+    t.flags.blocked = true;
+    p.add(t, prediction(60.0, MIB));
+    assert!(p.pack(T0 + 2.0, &IDLE, true, &NO_CAL).workers.is_empty());
+}
+
+#[test]
+fn hold_rule_long_run_own_worker() {
+    let mut p = planner();
+    add(&mut p, 1, 1, 60.0);
+    let mut long = prediction(3000.0, 2 * GIB);
+    long.time_limit_s = 9000.0;
+    p.add(task(2, "align", 4), long);
+    // At once, and only the long run (I1); calibration is bypassed.
+    let out = p.pack(T0, &BUSY, false, &CAL);
+    assert_eq!(reasons(&out), [PackReason::LongRun]);
+    assert_eq!(packed_ids(&out), [id(2)].into());
+    let w = &out.workers[0];
+    assert_eq!(w.cores, 4);
+    assert_eq!(w.walltime_s, 9360.0);
+    assert_eq!(p.state(&id(1)), Some(HeldState::Held));
+}
+
+#[test]
+fn own_worker_sized_to_kill_limit() {
+    let mut p =
+        planner_with(|s| s.admission_memory = sls_schema::protocol::AdmissionMemory::Median);
+    let mut t = task(1, "align", 2);
+    t.flags.own_worker = true;
+    let mut pred = prediction(100.0, 8 * GIB);
+    pred.admission_mem_bytes = GIB;
+    pred.time_limit_s = 1200.0;
+    p.add(t, pred);
+    let out = p.pack(T0, &BUSY, false, &CAL);
+    assert_eq!(out.workers.len(), 1);
+    let w = &out.workers[0];
+    assert_eq!(w.admission_mem_bytes, 8 * GIB);
+    assert_eq!(w.tasks[0].admission_mem_bytes, 8 * GIB);
+    assert_eq!(w.walltime_s, 1560.0);
+}
+
+#[test]
+fn fallback_gets_own_worker() {
+    let mut p = planner();
+    for n in 0..3 {
+        add(&mut p, n, 1, 60.0);
+    }
+    for n in 10..12 {
+        let mut t = task(n, "report", 2);
+        t.flags.fallback = true;
+        p.add(t, prediction(60.0, MIB));
+    }
+    // Each fallback task fills a worker of its own (Q6 default): packed at
+    // once, without flushing the shell tasks.
+    let out = p.pack(T0, &BUSY, false, &NO_CAL);
+    assert_eq!(out.workers.len(), 2);
+    assert!(out.workers.iter().all(|w| w.tasks.len() == 1));
+    assert_eq!(packed_ids(&out), [id(10), id(11)].into());
+    assert_eq!(p.ids(HeldState::Held).len(), 3);
+}
+
+#[test]
+fn fallback_sequential_batching() {
+    let mut p = planner_with(|s| s.fallback_tasks_per_worker = 3);
+    for n in 0..5 {
+        let mut t = task(n, "report", 2);
+        t.flags.fallback = true;
+        p.add(t, prediction(60.0, MIB));
+    }
+    let out = p.pack(T0, &BUSY, false, &NO_CAL);
+    // One full batch of 3 → rule 1 for the fallback tasks: all are packed.
+    assert_eq!(out.workers.len(), 2);
+    let w = &out.workers[0];
+    assert_eq!(w.tasks.len(), 3);
+    assert_eq!(w.reason, PackReason::Full);
+    // One at a time: cores = admission cores = the threads.
+    assert_eq!((w.cores, w.admission_cores), (2, 2));
+}
+
+fn group(rule: &str) -> GroupKey {
+    (rule.into(), "v1".into(), None)
+}
+
+#[test]
+fn calibration_sample_submitted_first() {
+    let mut p = planner_with(|s| s.calibration_runs = 5);
+    for n in 0..12 {
+        add(&mut p, n, 1, 60.0);
+    }
+    // Pending: packable, but no rule packs them before the sample.
+    let out = p.pack(T0, &BUSY, false, &CAL);
+    assert!(out.workers.is_empty());
+    assert_eq!(p.packable_since(&id(0)), Some(T0));
+    // After the group's first hold time: the sample, alone, in short
+    // workers.
+    let out = p.pack(T0 + 30.0, &BUSY, false, &CAL);
+    assert!(!out.workers.is_empty());
+    assert!(out
+        .workers
+        .iter()
+        .all(|w| w.reason == PackReason::Calibration));
+    let sample = packed_ids(&out);
+    assert_eq!(sample.len(), 5);
+    let sampled = out
+        .state_changes
+        .iter()
+        .find_map(|c| match c {
+            StateChange::CalibrationSampled {
+                sample, started_at, ..
+            } => Some((sample.clone(), *started_at)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(sampled.0.iter().cloned().collect::<BTreeSet<_>>(), sample);
+    assert_eq!(sampled.1, T0 + 30.0);
+    // The rest waits: not packable any more.
+    for n in 0..12 {
+        if !sample.contains(&id(n)) {
+            assert_eq!(p.packable_since(&id(n)), None);
+            assert!(out.state_changes.contains(&StateChange::PackableSince {
+                task_id: id(n),
+                packable_since: None
+            }));
+        }
+    }
+    assert!(p.pack(T0 + 1000.0, &IDLE, true, &CAL).workers.is_empty());
+}
+
+#[test]
+fn calibration_rest_waits_until_collected_or_timeout() {
+    let mut p = planner_with(|s| s.calibration_runs = 3);
+    for n in 0..6 {
+        add(&mut p, n, 1, 60.0);
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    let sample: Vec<TaskId> = packed_ids(&p.pack(T0 + 30.0, &BUSY, false, &CAL))
+        .into_iter()
+        .collect();
+    p.submitted(&sample);
+    // Two of three collected: still waiting.
+    p.collected(&sample[..2]);
+    let out = p.pack(T0 + 100.0, &IDLE, true, &CAL);
+    assert!(out.workers.is_empty());
+    // A collected result of any outcome counts: the third.
+    p.collected(&sample[2..]);
+    let out = p.pack(T0 + 200.0, &BUSY, false, &CAL);
+    assert!(out.state_changes.iter().any(|c| matches!(
+        c,
+        StateChange::CalibrationDone { at, .. } if *at == T0 + 200.0
+    )));
+    assert_eq!(
+        out.messages.len(),
+        1,
+        "one info message per calibration done"
+    );
+    // The rest becomes packable now and is held as usual.
+    assert!(out.workers.is_empty());
+    assert_eq!(p.packable_since(&id(5)).is_some(), !sample.contains(&id(5)));
+    let out = p.pack(T0 + 230.0, &BUSY, false, &CAL);
+    assert_eq!(packed_ids(&out).len(), 3);
+
+    // Timeout: calibration_max_wait (1200 s) after the sample was drawn.
+    let mut p = planner_with(|s| s.calibration_runs = 2);
+    for n in 0..4 {
+        add(&mut p, n, 1, 60.0);
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    let out = p.pack(T0 + 30.0, &BUSY, false, &CAL);
+    assert_eq!(packed_ids(&out).len(), 2);
+    assert!(p
+        .pack(T0 + 30.0 + 1199.0, &BUSY, false, &CAL)
+        .state_changes
+        .iter()
+        .all(|c| !matches!(c, StateChange::CalibrationDone { .. })));
+    let out = p.pack(T0 + 30.0 + 1200.0, &IDLE, true, &CAL);
+    assert!(out
+        .state_changes
+        .iter()
+        .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
+    // Rule 3 holds: the rest goes at once.
+    assert_eq!(packed_ids(&out).len(), 2);
+}
+
+#[test]
+fn calibration_once_per_run_and_disabled_with_zero() {
+    let mut p = planner_with(|s| s.calibration_runs = 2);
+    for n in 0..2 {
+        add(&mut p, n, 1, 60.0);
+    }
+    // Rule 3 draws a pending sample at once (one short worker).
+    let out = p.pack(T0, &IDLE, true, &CAL);
+    assert_eq!(reasons(&out), [PackReason::Calibration]);
+    assert_eq!(packed_ids(&out).len(), 2);
+    p.collected(&[id(0), id(1)]);
+    p.pack(T0 + 1.0, &BUSY, false, &CAL);
+    // Done: later tasks of the group are not sampled again, even if the
+    // oracle still says the group has too few observations.
+    for n in 10..12 {
+        add(&mut p, n, 1, 60.0);
+    }
+    let out = p.pack(T0 + 2.0, &IDLE, true, &CAL);
+    assert_eq!(reasons(&out), [PackReason::NothingMore]);
+
+    let mut p = planner_with(|s| s.calibration_runs = 0);
+    add(&mut p, 1, 1, 60.0);
+    let out = p.pack(T0, &IDLE, true, &CAL);
+    assert_eq!(reasons(&out), [PackReason::NothingMore]);
+}
+
+#[test]
+fn calibration_waits_while_the_history_is_read() {
+    let mut p = planner();
+    add(&mut p, 1, 1, 60.0);
+    let unknown = FixedOracle(None);
+    assert!(p.pack(T0, &IDLE, true, &unknown).workers.is_empty());
+    assert!(p.pack(T0 + 100.0, &IDLE, true, &unknown).workers.is_empty());
+    // Known: enough observations → normal (packable since T0: rule 2).
+    let out = p.pack(T0 + 101.0, &IDLE, true, &NO_CAL);
+    assert_eq!(reasons(&out), [PackReason::HoldTime]);
+}
+
+#[test]
+fn calibration_groups_by_rule_version_and_factor_group() {
+    struct Only(GroupKey);
+    impl CalibrationOracle for Only {
+        fn needs_calibration(&self, key: &GroupKey, _: u32) -> Option<bool> {
+            Some(*key == self.0)
+        }
+    }
+    let mut p = planner_with(|s| s.calibration_runs = 1);
+    add(&mut p, 1, 1, 60.0);
+    p.add(task(2, "other", 1), prediction(60.0, MIB));
+    let out = p.pack(T0, &IDLE, true, &Only(group("other")));
+    assert_eq!(
+        reasons(&out),
+        [PackReason::Calibration, PackReason::NothingMore]
+    );
+    assert_eq!(out.workers[0].tasks[0].task_id, id(2));
+}
+
+#[test]
+fn what_is_packed_per_rule() {
+    // Rule 4: only the long run. Rule 5: only the sample. Rules 1–3: all
+    // packable jobs.
+    let mut p = planner_with(|s| s.calibration_runs = 1);
+    add(&mut p, 1, 1, 60.0);
+    p.add(task(2, "other", 1), prediction(3000.0, MIB));
+    let out = p.pack(T0, &BUSY, false, &CAL);
+    assert_eq!(reasons(&out), [PackReason::LongRun]);
+    assert_eq!(packed_ids(&out), [id(2)].into());
+    add(&mut p, 3, 1, 60.0);
+    let out = p.pack(T0 + 30.0, &BUSY, false, &CAL);
+    assert_eq!(reasons(&out), [PackReason::Calibration]);
+    assert_eq!(out.workers[0].tasks.len(), 1);
+    let sample: Vec<TaskId> = packed_ids(&out).into_iter().collect();
+    p.collected(&sample);
+    let out = p.pack(T0 + 31.0, &IDLE, true, &CAL);
+    assert_eq!(reasons(&out), [PackReason::NothingMore]);
+    assert_eq!(packed_ids(&out).len(), 1);
+}
+
+#[test]
+fn incremental_protocol() {
+    let mut p = planner();
+    for n in 0..3 {
+        add(&mut p, n, 1, 60.0);
+    }
+    let out = p.pack(T0, &IDLE, true, &NO_CAL);
+    assert_eq!(packed_ids(&out).len(), 3);
+    // Submitting tasks are never packed again.
+    assert!(p.pack(T0 + 100.0, &IDLE, true, &NO_CAL).workers.is_empty());
+    // submitted: done; release: back to held with a not_before; unknown
+    // ids are reported.
+    p.submitted(&[id(0)]);
+    assert!(!p.contains(&id(0)));
+    let unknown = p.release(&[id(1), id(0)], Some(T0 + 200.0));
+    assert_eq!(unknown, [id(0)]);
+    assert_eq!(p.state(&id(1)), Some(HeldState::Held));
+    assert!(p.pack(T0 + 150.0, &IDLE, true, &NO_CAL).workers.is_empty());
+    let out = p.pack(T0 + 200.0, &IDLE, true, &NO_CAL);
+    assert_eq!(packed_ids(&out), [id(1)].into());
+    // remove forgets.
+    p.remove(&[id(1), id(2)]);
+    assert!(p.is_empty());
+    // update of an unknown task fails.
+    assert!(!p.update(
+        &id(9),
+        TaskFlags::default(),
+        None,
+        None,
+        prediction(1.0, MIB)
+    ));
+}
+
+#[test]
+fn pack_returns_changed_predictions() {
+    let mut p = planner();
+    add(&mut p, 1, 1, 60.0);
+    add(&mut p, 2, 1, 60.0);
+    let out = p.pack(T0, &BUSY, false, &NO_CAL);
+    assert!(out.changed_predictions.is_empty());
+    p.repredict(|t| (t.task_id == id(2)).then(|| prediction(90.0, MIB)));
+    let out = p.pack(T0 + 1.0, &BUSY, false, &NO_CAL);
+    assert_eq!(out.changed_predictions.len(), 1);
+    assert_eq!(out.changed_predictions[0].task_id, id(2));
+    assert_eq!(out.changed_predictions[0].prediction.planned_time_s, 90.0);
+    // Sent once.
+    assert!(p
+        .pack(T0 + 2.0, &BUSY, false, &NO_CAL)
+        .changed_predictions
+        .is_empty());
+    // An update's new prediction too.
+    p.update(
+        &id(1),
+        TaskFlags::default(),
+        None,
+        None,
+        prediction(70.0, MIB),
+    );
+    let out = p.pack(T0 + 3.0, &BUSY, false, &NO_CAL);
+    assert_eq!(out.changed_predictions[0].task_id, id(1));
+}
+
+// ---------------------------------------------------------------------------
+// The plugin side: a mirror like the Python `ReplayMirror` (P1), and the
+// plugin's own held/submitting bookkeeping.
+
+#[derive(Default, Clone, Debug)]
+struct Mirror {
+    groups: BTreeMap<GroupKey, CalibrationGroup>,
+    packable_since: BTreeMap<TaskId, f64>,
+    /// The plugin's tasks: (task as added, state, latest not_before).
+    tasks: BTreeMap<TaskId, (PlanTask, HeldState)>,
+}
+
+impl Mirror {
+    fn apply(&mut self, out: &PackOutcome) {
+        for change in &out.state_changes {
+            match change {
+                StateChange::CalibrationSampled {
+                    rule,
+                    version_hash,
+                    factor_group,
+                    sample,
+                    started_at,
+                } => {
+                    let key = (rule.clone(), version_hash.clone(), factor_group.clone());
+                    self.groups.insert(
+                        key,
+                        CalibrationGroup {
+                            rule: rule.clone(),
+                            version_hash: version_hash.clone(),
+                            factor_group: factor_group.clone(),
+                            state: CalibrationState::Sampling,
+                            sample: sample.clone(),
+                            outstanding: sample.clone(),
+                            started_at: *started_at,
+                        },
+                    );
+                }
+                StateChange::CalibrationDone {
+                    rule,
+                    version_hash,
+                    factor_group,
+                    at,
+                } => {
+                    let key = (rule.clone(), version_hash.clone(), factor_group.clone());
+                    let g = self.groups.entry(key).or_insert(CalibrationGroup {
+                        rule: rule.clone(),
+                        version_hash: version_hash.clone(),
+                        factor_group: factor_group.clone(),
+                        state: CalibrationState::Done,
+                        sample: vec![],
+                        outstanding: vec![],
+                        started_at: *at,
+                    });
+                    g.state = CalibrationState::Done;
+                }
+                StateChange::PackableSince {
+                    task_id,
+                    packable_since,
+                } => match packable_since {
+                    Some(t) => {
+                        self.packable_since.insert(task_id.clone(), *t);
+                    }
+                    None => {
+                        self.packable_since.remove(task_id);
+                    }
+                },
+            }
+        }
+        for w in &out.workers {
+            for t in &w.tasks {
+                self.tasks.get_mut(&t.task_id).unwrap().1 = HeldState::Submitting;
+            }
+        }
+    }
+
+    fn collected(&mut self, ids: &[TaskId]) {
+        for g in self.groups.values_mut() {
+            g.outstanding.retain(|t| !ids.contains(t));
+        }
+        for i in ids {
+            self.packable_since.remove(i);
+        }
+    }
+
+    fn forget(&mut self, ids: &[TaskId]) {
+        for i in ids {
+            self.packable_since.remove(i);
+            self.tasks.remove(i);
+        }
+    }
+
+    /// The replay after a restart: hello (a new planner), add of all held
+    /// and submitting tasks, then the calibration state.
+    fn replay(&self, s: &PlanSettings, predict: &dyn Fn(&PlanTask) -> Prediction) -> Planner {
+        let mut p = Planner::new(s);
+        for (task, state) in self.tasks.values() {
+            let mut t = task.clone();
+            t.state = *state;
+            t.packable_since = self.packable_since.get(&t.task_id).copied();
+            let pred = predict(&t);
+            p.add(t, pred);
+        }
+        p.calibration(&self.groups.values().cloned().collect::<Vec<_>>());
+        p
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Add {
+        n: u64,
+        threads: u32,
+        planned: f64,
+        blocked: bool,
+        fallback: bool,
+        rule: u8,
+    },
+    Unblock(usize),
+    Pack {
+        dt: f64,
+        idle: bool,
+        quiet: bool,
+    },
+    Submit(usize),
+    Release(usize),
+    Rehold(usize),
+    Remove(usize),
+}
+
+fn arb_op() -> impl Strategy<Value = Op> {
+    prop_oneof![
+        4 => (0u64..60, 1u32..=8, prop_oneof![1.0f64..300.0, 2400.0f64..4000.0], any::<bool>(), proptest::bool::weighted(0.1), 0u8..3)
+            .prop_map(|(n, threads, planned, blocked, fallback, rule)| Op::Add { n, threads, planned, blocked, fallback, rule }),
+        1 => any::<usize>().prop_map(Op::Unblock),
+        3 => (0.0f64..40.0, any::<bool>(), any::<bool>()).prop_map(|(dt, idle, quiet)| Op::Pack { dt, idle, quiet }),
+        2 => any::<usize>().prop_map(Op::Submit),
+        1 => any::<usize>().prop_map(Op::Release),
+        2 => any::<usize>().prop_map(Op::Rehold),
+        1 => any::<usize>().prop_map(Op::Remove),
+    ]
+}
+
+/// Oracle: rule "r0" needs calibration, the others do not.
+struct R0;
+impl CalibrationOracle for R0 {
+    fn needs_calibration(&self, key: &GroupKey, _: u32) -> Option<bool> {
+        Some(key.0 == "r0")
+    }
+}
+
+fn pick(
+    set: &BTreeMap<TaskId, (PlanTask, HeldState)>,
+    state: HeldState,
+    k: usize,
+) -> Option<TaskId> {
+    let ids: Vec<&TaskId> = set
+        .iter()
+        .filter(|(_, v)| v.1 == state)
+        .map(|(i, _)| i)
+        .collect();
+    (!ids.is_empty()).then(|| ids[k % ids.len()].clone())
+}
+
+fn predict(t: &PlanTask) -> Prediction {
+    let planned = t.features.params[0].1.parse::<f64>().unwrap();
+    prediction(planned, u64::from(t.features.threads) * 512 * MIB)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(400))]
+
+    /// No task is lost or duplicated across add / pack / submitted /
+    /// release / collected / remove; the co-process state always equals
+    /// the plugin's view; packing is deterministic; and a co-process
+    /// restarted from the plugin's mirror at any point behaves exactly like
+    /// the original from then on.
+    #[test]
+    fn no_task_lost_or_duplicated_and_replay_is_exact(
+        ops in proptest::collection::vec(arb_op(), 1..80),
+        restart_at in 0usize..80,
+    ) {
+        let s = {
+            let mut s = settings();
+            s.calibration_runs = 3;
+            s.max_tasks_per_worker = 7;
+            s
+        };
+        let mut p = Planner::new(&s);
+        let mut twin = Planner::new(&s);
+        let mut mirror = Mirror::default();
+        let mut now = T0;
+        let mut ever_added: BTreeSet<TaskId> = BTreeSet::new();
+        let mut done: Vec<PlanTask> = Vec::new();
+        for (k, op) in ops.iter().enumerate() {
+            if k == restart_at {
+                // The co-process restarts: the plugin replays its mirror.
+                p = mirror.replay(&s, &predict);
+            }
+            match op {
+                Op::Add { n, threads, planned, blocked, fallback, rule } => {
+                    let tid = id(*n);
+                    if mirror.tasks.contains_key(&tid) || ever_added.contains(&tid) {
+                        continue;
+                    }
+                    let mut t = task(*n, &format!("r{rule}"), *threads);
+                    t.features.params = vec![("planned".into(), planned.to_string())];
+                    t.flags.blocked = *blocked;
+                    t.flags.fallback = *fallback;
+                    ever_added.insert(tid.clone());
+                    mirror.tasks.insert(tid, (t.clone(), HeldState::Held));
+                    p.add(t.clone(), predict(&t));
+                    twin.add(t.clone(), predict(&t));
+                }
+                Op::Unblock(k) => {
+                    if let Some(tid) = pick(&mirror.tasks, HeldState::Held, *k) {
+                        let entry = mirror.tasks.get_mut(&tid).unwrap();
+                        entry.0.flags.blocked = false;
+                        let t = entry.0.clone();
+                        prop_assert!(p.update(&tid, t.flags.clone(), t.not_before, None, predict(&t)));
+                        twin.update(&tid, t.flags.clone(), t.not_before, None, predict(&t));
+                    }
+                }
+                Op::Pack { dt, idle, quiet } => {
+                    now += dt;
+                    let running = if *idle { IDLE } else { BUSY };
+                    let out = p.pack(now, &running, *quiet, &R0);
+                    let out2 = twin.pack(now, &running, *quiet, &R0);
+                    prop_assert_eq!(&out.workers, &out2.workers, "deterministic / replay-exact");
+                    prop_assert_eq!(&out.state_changes, &out2.state_changes);
+                    let mut seen = BTreeSet::new();
+                    for w in &out.workers {
+                        prop_assert!(sls_schema::Validate::validate(w).is_ok(), "{:?}", sls_schema::Validate::validate(w));
+                        prop_assert!(w.walltime_s <= s.max_walltime_s);
+                        for t in &w.tasks {
+                            prop_assert!(seen.insert(t.task_id.clone()), "duplicated");
+                            prop_assert_eq!(mirror.tasks.get(&t.task_id).map(|v| v.1), Some(HeldState::Held));
+                        }
+                    }
+                    mirror.apply(&out);
+                }
+                Op::Submit(k) => {
+                    if let Some(tid) = pick(&mirror.tasks, HeldState::Submitting, *k) {
+                        let mut t = mirror.tasks[&tid].0.clone();
+                        t.not_before = None;
+                        done.push(t);
+                        p.submitted(std::slice::from_ref(&tid));
+                        twin.submitted(std::slice::from_ref(&tid));
+                        mirror.forget(std::slice::from_ref(&tid));
+                        // Later collected (counts for calibration).
+                        p.collected(std::slice::from_ref(&tid));
+                        twin.collected(std::slice::from_ref(&tid));
+                        mirror.collected(std::slice::from_ref(&tid));
+                    }
+                }
+                Op::Release(k) => {
+                    if let Some(tid) = pick(&mirror.tasks, HeldState::Submitting, *k) {
+                        let nb = Some(now + 5.0);
+                        prop_assert!(p.release(std::slice::from_ref(&tid), nb).is_empty());
+                        twin.release(std::slice::from_ref(&tid), nb);
+                        let e = mirror.tasks.get_mut(&tid).unwrap();
+                        e.1 = HeldState::Held;
+                        e.0.not_before = nb;
+                    }
+                }
+                Op::Rehold(k) => {
+                    // A collected task that is held again (interrupted):
+                    // the plugin adds it again under the same id.
+                    if !done.is_empty() {
+                        let t: PlanTask = done.remove(*k % done.len());
+                        mirror.tasks.insert(t.task_id.clone(), (t.clone(), HeldState::Held));
+                        p.add(t.clone(), predict(&t));
+                        twin.add(t.clone(), predict(&t));
+                    }
+                }
+                Op::Remove(k) => {
+                    if let Some(tid) = pick(&mirror.tasks, HeldState::Held, *k) {
+                        p.remove(std::slice::from_ref(&tid));
+                        twin.remove(std::slice::from_ref(&tid));
+                        mirror.forget(std::slice::from_ref(&tid));
+                        mirror.collected(std::slice::from_ref(&tid));
+                    }
+                }
+            }
+            // The co-process holds exactly the plugin's tasks, in the same
+            // states.
+            for state in [HeldState::Held, HeldState::Submitting] {
+                let mine: Vec<TaskId> = mirror.tasks.iter().filter(|(_, v)| v.1 == state).map(|(i, _)| i.clone()).collect();
+                prop_assert_eq!(p.ids(state), mine);
+            }
+            prop_assert_eq!(p.len(), mirror.tasks.len());
+        }
+    }
+}
+
+#[test]
+fn replay_after_restart_restores_state() {
+    let s = {
+        let mut s = settings();
+        s.calibration_runs = 2;
+        s
+    };
+    let mut p = Planner::new(&s);
+    let mut mirror = Mirror::default();
+    let tasks: Vec<PlanTask> = (0..6)
+        .map(|n| {
+            let mut t = task(n, "r0", 1);
+            t.features.params = vec![("planned".into(), "60".into())];
+            t
+        })
+        .collect();
+    for t in &tasks {
+        mirror
+            .tasks
+            .insert(t.task_id.clone(), (t.clone(), HeldState::Held));
+        p.add(t.clone(), predict(t));
+    }
+    let out = p.pack(T0, &BUSY, false, &R0);
+    mirror.apply(&out);
+    let out = p.pack(T0 + 30.0, &BUSY, false, &R0);
+    mirror.apply(&out);
+    let sample: Vec<TaskId> = packed_ids(&out).into_iter().collect();
+    assert_eq!(sample.len(), 2);
+    p.submitted(&sample[..1]);
+    mirror.forget(&sample[..1]);
+    p.collected(&sample[..1]);
+    mirror.collected(&sample[..1]);
+    // Restart: the replayed co-process has the same tasks, states,
+    // calibration and packable ages.
+    let mut q = mirror.replay(&s, &predict);
+    assert_eq!(q.calibration_groups(), p.calibration_groups());
+    for state in [HeldState::Held, HeldState::Submitting] {
+        assert_eq!(q.ids(state), p.ids(state));
+    }
+    // The other sample task is still submitting; released, it goes out as
+    // a calibration worker again in both.
+    p.release(&sample[1..], None);
+    q.release(&sample[1..], None);
+    let a = p.pack(T0 + 40.0, &BUSY, false, &R0);
+    let b = q.pack(T0 + 40.0, &BUSY, false, &R0);
+    assert_eq!(a.workers, b.workers);
+    assert_eq!(reasons(&a), [PackReason::Calibration]);
+    p.collected(&sample[1..]);
+    q.collected(&sample[1..]);
+    let a = p.pack(T0 + 50.0, &IDLE, true, &R0);
+    let b = q.pack(T0 + 50.0, &IDLE, true, &R0);
+    assert_eq!(a, b);
+    assert_eq!(packed_ids(&a).len(), 4);
+}

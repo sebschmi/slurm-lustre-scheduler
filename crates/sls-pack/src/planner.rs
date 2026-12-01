@@ -1,0 +1,679 @@
+//! The held set of `plan --serve` and the holding decision (plan §4.1):
+//! which held tasks are packed, when, and why. Pure and deterministic: time
+//! comes from the `pack` request, predictions from the caller, and whether
+//! a group needs calibration from a [`CalibrationOracle`].
+//!
+//! **Packable** = not blocked by a conflict, past `not_before`, and not
+//! waiting for a calibration sample. `packable_since` is set at the first
+//! `pack` that sees the task packable and cleared when it stops being
+//! packable; the changes are reported in `state_changes` for the plugin's
+//! replay mirror.
+//!
+//! Each `pack`:
+//! 1. completes calibrations whose sample was collected or whose
+//!    `calibration_max_wait` passed (`calibration_done`);
+//! 2. classifies the held tasks: long runs (rule 4) and tasks flagged
+//!    `own_worker` get a worker of their own at once and bypass
+//!    calibration; tasks of a (rule, version, factor group) that needs
+//!    calibration (rule 5) are *pending* until the sample is drawn: they are
+//!    packable (their age counts) but no other rule packs them; once the
+//!    sample is drawn, the sample is packed at once into short workers
+//!    (every task starts at once) and the rest of the group *waits* (not
+//!    packable) until the calibration is done;
+//! 3. draws the sample of a pending group when its oldest packable age
+//!    reaches `hold_time`, or when rule 3 holds (`calibration_sampled`);
+//! 4. packs the other packable tasks when rule 1 (the packing yields a
+//!    full worker: filled to the target or to `max_tasks_per_worker`), rule
+//!    2 (the oldest packable age ≥ `hold_time`) or rule 3 (no worker queued
+//!    or running and `inbox_quiet`) fires. Rules 1–3 pack all of them (I1).
+//!    Rule 1 is judged separately for shell tasks and for fallback tasks
+//!    (Q6: a fallback worker is full when it holds
+//!    `fallback_tasks_per_worker` tasks, so with the default 1 each fallback
+//!    task leaves at once without flushing the shell tasks).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use sls_schema::protocol::{
+    CalibrationGroup, CalibrationState, HeldState, Limits, PackReason, PackedTask, PackedWorker,
+    PlanSettings, PlanTask, Prediction, RunningSummary, StateChange, TaskFlags, TaskPrediction,
+};
+use sls_schema::TaskId;
+
+use crate::pack::{Cores, Fill, Item, PackConfig, Planned};
+
+/// (rule, version hash, factor group).
+pub type GroupKey = (String, String, Option<String>);
+
+/// Whether a (rule, version, factor group) has fewer than
+/// `calibration_runs` observations. `None`: not known yet (the history of
+/// the rule is still being read); the group's tasks then stay pending.
+pub trait CalibrationOracle {
+    fn needs_calibration(&self, key: &GroupKey, calibration_runs: u32) -> Option<bool>;
+}
+
+/// An oracle for tests and for `--no-history`: a fixed answer.
+pub struct FixedOracle(pub Option<bool>);
+
+impl CalibrationOracle for FixedOracle {
+    fn needs_calibration(&self, _: &GroupKey, _: u32) -> Option<bool> {
+        self.0
+    }
+}
+
+/// The holding settings (from `hello`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoldConfig {
+    pub hold_time_s: f64,
+    /// 0 disables rule 5.
+    pub calibration_runs: u32,
+    pub calibration_max_wait_s: f64,
+}
+
+impl From<&PlanSettings> for HoldConfig {
+    fn from(s: &PlanSettings) -> Self {
+        HoldConfig {
+            hold_time_s: s.hold_time_s,
+            calibration_runs: s.calibration_runs,
+            calibration_max_wait_s: s.calibration_max_wait_s,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Held {
+    task: PlanTask,
+    prediction: Prediction,
+    /// The prediction last sent to the plugin.
+    sent: Prediction,
+    packable_since: Option<f64>,
+    /// What the plugin's mirror holds (`add`, then `state_changes`).
+    reported: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Group {
+    Sampling {
+        sample: Vec<TaskId>,
+        outstanding: BTreeSet<TaskId>,
+        started_at: f64,
+    },
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Long,
+    Own,
+    Normal,
+    Sample,
+    Waiting,
+    Pending,
+}
+
+/// The answer to `pack`, without the model token.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PackOutcome {
+    pub workers: Vec<PackedWorker>,
+    pub changed_predictions: Vec<TaskPrediction>,
+    pub state_changes: Vec<StateChange>,
+    /// Info messages (calibration drawn and done) for the log.
+    pub messages: Vec<String>,
+}
+
+/// The held set.
+#[derive(Clone, Debug)]
+pub struct Planner {
+    pub pack: PackConfig,
+    pub hold: HoldConfig,
+    tasks: BTreeMap<TaskId, Held>,
+    groups: BTreeMap<GroupKey, Group>,
+}
+
+fn group_key(task: &PlanTask) -> GroupKey {
+    let f = &task.features;
+    (
+        f.rule.clone(),
+        f.version_hash.clone(),
+        f.factor_group.clone(),
+    )
+}
+
+/// A deterministic pseudo-random order (FNV-1a of the task id): the
+/// calibration sample is random, which estimates a version factor better
+/// than a "diverse" one (eval report §5).
+fn shuffle_key(id: &TaskId) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in id.as_str().bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+impl Planner {
+    pub fn new(settings: &PlanSettings) -> Self {
+        Planner {
+            pack: PackConfig::from(settings),
+            hold: HoldConfig::from(settings),
+            tasks: BTreeMap::new(),
+            groups: BTreeMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    pub fn contains(&self, id: &TaskId) -> bool {
+        self.tasks.contains_key(id)
+    }
+
+    /// The state of a known task.
+    pub fn state(&self, id: &TaskId) -> Option<HeldState> {
+        self.tasks.get(id).map(|h| h.task.state)
+    }
+
+    /// The ids in each state (for tests).
+    pub fn ids(&self, state: HeldState) -> Vec<TaskId> {
+        self.tasks
+            .iter()
+            .filter(|(_, h)| h.task.state == state)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// The current prediction of a task.
+    pub fn prediction(&self, id: &TaskId) -> Option<&Prediction> {
+        self.tasks.get(id).map(|h| &h.prediction)
+    }
+
+    /// The internal packable-since time of a task (for tests).
+    pub fn packable_since(&self, id: &TaskId) -> Option<f64> {
+        self.tasks.get(id).and_then(|h| h.packable_since)
+    }
+
+    /// `add`: new held tasks, or the replay of held and submitting tasks
+    /// (a known id is replaced). The prediction is the one the `add` reply
+    /// sends.
+    pub fn add(&mut self, task: PlanTask, prediction: Prediction) {
+        let since = task.packable_since;
+        self.tasks.insert(
+            task.task_id.clone(),
+            Held {
+                sent: prediction.clone(),
+                prediction,
+                packable_since: since,
+                reported: task.packable_since,
+                task,
+            },
+        );
+    }
+
+    /// `update`: replaces flags, `not_before` and escalated limits, with the
+    /// new prediction (sent with the next `pack`). Unknown id: false.
+    pub fn update(
+        &mut self,
+        id: &TaskId,
+        flags: TaskFlags,
+        not_before: Option<f64>,
+        escalated: Option<Limits>,
+        prediction: Prediction,
+    ) -> bool {
+        let Some(h) = self.tasks.get_mut(id) else {
+            return false;
+        };
+        h.task.flags = flags;
+        h.task.not_before = not_before;
+        h.task.escalated = escalated;
+        h.prediction = prediction;
+        true
+    }
+
+    /// Re-predicts tasks: `f` returns the new prediction of a task, or None
+    /// to keep it.
+    pub fn repredict(&mut self, mut f: impl FnMut(&PlanTask) -> Option<Prediction>) {
+        for h in self.tasks.values_mut() {
+            if let Some(p) = f(&h.task) {
+                h.prediction = p;
+            }
+        }
+    }
+
+    fn forget_outstanding(&mut self, ids: &[TaskId]) {
+        for g in self.groups.values_mut() {
+            if let Group::Sampling { outstanding, .. } = g {
+                for id in ids {
+                    outstanding.remove(id);
+                }
+            }
+        }
+    }
+
+    /// `remove`: forget tasks. A removed sample task counts as collected
+    /// (it will never be).
+    pub fn remove(&mut self, ids: &[TaskId]) {
+        for id in ids {
+            self.tasks.remove(id);
+        }
+        self.forget_outstanding(ids);
+    }
+
+    /// `submitted`: the tasks' workers were submitted; they are done here.
+    pub fn submitted(&mut self, ids: &[TaskId]) {
+        for id in ids {
+            self.tasks.remove(id);
+        }
+    }
+
+    /// `collected`: rule 5 counts collected sample tasks, whatever their
+    /// outcome.
+    pub fn collected(&mut self, ids: &[TaskId]) {
+        self.forget_outstanding(ids);
+    }
+
+    /// `release`: back to held, with a new `not_before`. Returns the ids
+    /// not known here (the plugin then sends `add`). The packable-since
+    /// time is kept (the plugin's mirror keeps it too): the next `pack`
+    /// clears it if the task is not packable (`not_before` in the future)
+    /// and otherwise counts its age from the original time.
+    pub fn release(&mut self, ids: &[TaskId], not_before: Option<f64>) -> Vec<TaskId> {
+        let mut unknown = Vec::new();
+        for id in ids {
+            match self.tasks.get_mut(id) {
+                Some(h) => {
+                    h.task.state = HeldState::Held;
+                    h.task.not_before = not_before;
+                }
+                None => unknown.push(id.clone()),
+            }
+        }
+        unknown
+    }
+
+    /// `calibration`: the replayed calibration state.
+    pub fn calibration(&mut self, groups: &[CalibrationGroup]) {
+        for g in groups {
+            let key = (
+                g.rule.clone(),
+                g.version_hash.clone(),
+                g.factor_group.clone(),
+            );
+            let state = match g.state {
+                CalibrationState::Sampling => Group::Sampling {
+                    sample: g.sample.clone(),
+                    outstanding: g.outstanding.iter().cloned().collect(),
+                    started_at: g.started_at,
+                },
+                CalibrationState::Done => Group::Done,
+            };
+            self.groups.insert(key, state);
+        }
+    }
+
+    /// The calibration state as the plugin's mirror should hold it (for
+    /// tests of the replay).
+    pub fn calibration_groups(&self) -> Vec<CalibrationGroup> {
+        self.groups
+            .iter()
+            .map(|((rule, version_hash, factor_group), g)| {
+                let (state, sample, outstanding, started_at) = match g {
+                    Group::Sampling {
+                        sample,
+                        outstanding,
+                        started_at,
+                    } => (
+                        CalibrationState::Sampling,
+                        sample.clone(),
+                        outstanding.iter().cloned().collect(),
+                        *started_at,
+                    ),
+                    Group::Done => (CalibrationState::Done, Vec::new(), Vec::new(), 0.0),
+                };
+                CalibrationGroup {
+                    rule: rule.clone(),
+                    version_hash: version_hash.clone(),
+                    factor_group: factor_group.clone(),
+                    state,
+                    sample,
+                    outstanding,
+                    started_at,
+                }
+            })
+            .collect()
+    }
+
+    fn item(h: &Held) -> Item {
+        Item {
+            threads: h.task.features.threads,
+            planned_time_s: h.prediction.planned_time_s,
+            admission_mem_bytes: h.prediction.admission_mem_bytes,
+            time_limit_s: h.prediction.time_limit_s,
+            mem_limit_bytes: h.prediction.mem_limit_bytes,
+        }
+    }
+
+    fn worker(&self, planned: Planned, ids: &[&TaskId], reason: PackReason) -> PackedWorker {
+        let tasks = planned
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(order, &i)| {
+                let id = ids[i];
+                let p = &self.tasks[id].prediction;
+                PackedTask {
+                    task_id: id.clone(),
+                    time_limit_s: p.time_limit_s,
+                    mem_limit_bytes: p.mem_limit_bytes,
+                    admission_mem_bytes: planned.admission_mem_bytes[order],
+                    planned_time_s: planned.planned_time_s[order],
+                    order: order as u32,
+                }
+            })
+            .collect();
+        PackedWorker {
+            cores: planned.cores,
+            mem_bytes: planned.mem_bytes,
+            admission_cores: planned.admission_cores,
+            admission_mem_bytes: planned.admission_mem_bytes_total,
+            walltime_s: planned.walltime_s,
+            reason,
+            tasks,
+        }
+    }
+
+    /// Packs `ids` (shell tasks into normal workers, fallback tasks into
+    /// their own or sequential batches). Returns each worker with its task
+    /// ids in admission order (its `tasks` are then 0..n).
+    fn pack_pool<'a>(&self, ids: &[&'a TaskId], fill: Fill) -> Vec<(Planned, Vec<&'a TaskId>)> {
+        fn split<'a>(mut w: Planned, ids: &[&'a TaskId]) -> (Planned, Vec<&'a TaskId>) {
+            let mine = w.tasks.iter().map(|&i| ids[i]).collect();
+            w.tasks = (0..w.tasks.len()).collect();
+            (w, mine)
+        }
+        let (fallback, shell): (Vec<&TaskId>, Vec<&TaskId>) = ids
+            .iter()
+            .partition(|id| self.tasks[**id].task.flags.fallback);
+        let mut out = Vec::new();
+        if !shell.is_empty() {
+            let items: Vec<Item> = shell
+                .iter()
+                .map(|id| Self::item(&self.tasks[*id]))
+                .collect();
+            for w in self
+                .pack
+                .pack(&items, Cores::Shape, fill, self.pack.max_tasks_per_worker)
+            {
+                out.push(split(w, &shell));
+            }
+        }
+        if !fallback.is_empty() {
+            // Sequential batches: equal threads, cores = threads (Q6).
+            let mut by_threads: BTreeMap<u32, Vec<&TaskId>> = BTreeMap::new();
+            for id in fallback {
+                by_threads
+                    .entry(self.tasks[id].task.features.threads)
+                    .or_default()
+                    .push(id);
+            }
+            for group in by_threads.into_values() {
+                let items: Vec<Item> = group
+                    .iter()
+                    .map(|id| Self::item(&self.tasks[*id]))
+                    .collect();
+                for w in self.pack.pack(
+                    &items,
+                    Cores::Largest,
+                    Fill::Target,
+                    self.pack.fallback_tasks_per_worker,
+                ) {
+                    out.push(split(w, &group));
+                }
+            }
+        }
+        out
+    }
+
+    /// `pack`: the holding decision and the packing (plan §4.1, §4.2).
+    pub fn pack(
+        &mut self,
+        now: f64,
+        running: &RunningSummary,
+        inbox_quiet: bool,
+        oracle: &dyn CalibrationOracle,
+    ) -> PackOutcome {
+        let mut out = PackOutcome::default();
+        let hold = self.hold.clone();
+
+        // 1. Complete calibrations.
+        for ((rule, version_hash, factor_group), g) in self.groups.iter_mut() {
+            if let Group::Sampling {
+                outstanding,
+                started_at,
+                sample,
+            } = g
+            {
+                let timed_out = now >= *started_at + hold.calibration_max_wait_s;
+                if outstanding.is_empty() || timed_out {
+                    out.messages.push(format!(
+                        "calibration of rule {rule} version {version_hash}{} done: {} of {} sample runs collected{}",
+                        factor_group.as_deref().map(|f| format!(" group {f}")).unwrap_or_default(),
+                        sample.len() - outstanding.len(),
+                        sample.len(),
+                        if outstanding.is_empty() { "" } else { " (max wait reached)" },
+                    ));
+                    out.state_changes.push(StateChange::CalibrationDone {
+                        rule: rule.clone(),
+                        version_hash: version_hash.clone(),
+                        factor_group: factor_group.clone(),
+                        at: now,
+                    });
+                    *g = Group::Done;
+                }
+            }
+        }
+
+        // 2. Classify the held tasks.
+        let rule3 = running.pending == 0 && running.running == 0 && inbox_quiet;
+        let mut needs: BTreeMap<GroupKey, Option<bool>> = BTreeMap::new();
+        let mut classes: BTreeMap<TaskId, (Class, bool)> = BTreeMap::new();
+        for (id, h) in &self.tasks {
+            if h.task.state != HeldState::Held {
+                continue;
+            }
+            let base = !h.task.flags.blocked && h.task.not_before.is_none_or(|nb| nb <= now);
+            let class = if self.pack.is_long(h.prediction.planned_time_s) {
+                Class::Long
+            } else if h.task.flags.own_worker {
+                Class::Own
+            } else if hold.calibration_runs == 0 {
+                Class::Normal
+            } else {
+                let key = group_key(&h.task);
+                match self.groups.get(&key) {
+                    Some(Group::Done) => Class::Normal,
+                    Some(Group::Sampling { sample, .. }) => {
+                        if sample.contains(id) {
+                            Class::Sample
+                        } else {
+                            Class::Waiting
+                        }
+                    }
+                    None => {
+                        let need = *needs.entry(key.clone()).or_insert_with(|| {
+                            oracle.needs_calibration(&key, hold.calibration_runs)
+                        });
+                        if need == Some(false) {
+                            Class::Normal
+                        } else {
+                            Class::Pending
+                        }
+                    }
+                }
+            };
+            classes.insert(id.clone(), (class, base));
+        }
+        for (id, (class, base)) in &classes {
+            let h = self.tasks.get_mut(id).expect("classified");
+            if *base && *class != Class::Waiting {
+                h.packable_since.get_or_insert(now);
+            } else {
+                h.packable_since = None;
+            }
+        }
+
+        // 3. Draw the samples of pending groups that are due.
+        let mut pending: BTreeMap<GroupKey, Vec<(&TaskId, f64)>> = BTreeMap::new();
+        for (id, (class, _)) in &classes {
+            if *class == Class::Pending {
+                let h = &self.tasks[id];
+                if let Some(since) = h.packable_since {
+                    pending
+                        .entry(group_key(&h.task))
+                        .or_default()
+                        .push((id, since));
+                }
+            }
+        }
+        let mut drawn: Vec<(GroupKey, Vec<TaskId>)> = Vec::new();
+        for (key, members) in pending {
+            if needs.get(&key).copied().flatten() != Some(true) {
+                continue;
+            }
+            let oldest = members.iter().map(|m| m.1).fold(f64::INFINITY, f64::min);
+            if now - oldest >= hold.hold_time_s || rule3 {
+                let mut ids: Vec<&TaskId> = members.iter().map(|m| m.0).collect();
+                ids.sort_by_key(|id| (shuffle_key(id), (*id).clone()));
+                ids.truncate(hold.calibration_runs as usize);
+                drawn.push((key, ids.into_iter().cloned().collect()));
+            }
+        }
+        for (key, mut sample) in drawn {
+            sample.sort();
+            out.messages.push(format!(
+                "calibration of rule {} version {}{}: {} sample runs",
+                key.0,
+                key.1,
+                key.2
+                    .as_deref()
+                    .map(|f| format!(" group {f}"))
+                    .unwrap_or_default(),
+                sample.len()
+            ));
+            out.state_changes.push(StateChange::CalibrationSampled {
+                rule: key.0.clone(),
+                version_hash: key.1.clone(),
+                factor_group: key.2.clone(),
+                sample: sample.clone(),
+                started_at: now,
+            });
+            let set: BTreeSet<&TaskId> = sample.iter().collect();
+            for (id, (class, _)) in classes.iter_mut() {
+                if *class == Class::Pending && group_key(&self.tasks[id].task) == key {
+                    if set.contains(id) {
+                        *class = Class::Sample;
+                    } else {
+                        *class = Class::Waiting;
+                        self.tasks.get_mut(id).expect("held").packable_since = None;
+                    }
+                }
+            }
+            self.groups.insert(
+                key,
+                Group::Sampling {
+                    outstanding: sample.iter().cloned().collect(),
+                    sample,
+                    started_at: now,
+                },
+            );
+        }
+
+        // 4. Workers.
+        let packable = |class: Class| -> Vec<&TaskId> {
+            classes
+                .iter()
+                .filter(|(id, (c, _))| *c == class && self.tasks[*id].packable_since.is_some())
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let mut workers: Vec<PackedWorker> = Vec::new();
+        for id in packable(Class::Long) {
+            let w = self.pack.single(&Self::item(&self.tasks[id]), false);
+            workers.push(self.worker(w, &[id], PackReason::LongRun));
+        }
+        for id in packable(Class::Own) {
+            let w = self.pack.single(&Self::item(&self.tasks[id]), true);
+            workers.push(self.worker(w, &[id], PackReason::Full));
+        }
+        let sample = packable(Class::Sample);
+        for (w, ids) in self.pack_pool(&sample, Fill::OneWave) {
+            workers.push(self.worker(w, &ids, PackReason::Calibration));
+        }
+        let normal = packable(Class::Normal);
+        if !normal.is_empty() {
+            let oldest = normal
+                .iter()
+                .filter_map(|id| self.tasks[*id].packable_since)
+                .fold(f64::INFINITY, f64::min);
+            let rule2 = now - oldest >= hold.hold_time_s;
+            let planned = self.pack_pool(&normal, Fill::Target);
+            let (fb, shell): (Vec<_>, Vec<_>) = planned
+                .into_iter()
+                .partition(|(_, ids)| self.tasks[ids[0]].task.flags.fallback);
+            for part in [shell, fb] {
+                let rule1 = part.iter().any(|(w, _)| w.full);
+                if !(rule1 || rule2 || rule3) {
+                    continue;
+                }
+                for (w, ids) in part {
+                    let reason = if w.full {
+                        PackReason::Full
+                    } else if rule2 {
+                        PackReason::HoldTime
+                    } else if rule3 {
+                        PackReason::NothingMore
+                    } else {
+                        PackReason::Full
+                    };
+                    workers.push(self.worker(w, &ids, reason));
+                }
+            }
+        }
+        for w in &workers {
+            for t in &w.tasks {
+                let h = self.tasks.get_mut(&t.task_id).expect("packed task is held");
+                h.task.state = HeldState::Submitting;
+                // Packed tasks get no `packable_since` change; keep what
+                // the mirror holds, so a released task continues the same
+                // way here and after a replay.
+                h.packable_since = h.reported;
+            }
+        }
+        out.workers = workers;
+
+        // 5. What the plugin's mirror needs, for the tasks still held.
+        for (id, h) in self.tasks.iter_mut() {
+            if h.task.state != HeldState::Held {
+                continue;
+            }
+            if h.packable_since != h.reported {
+                h.reported = h.packable_since;
+                out.state_changes.push(StateChange::PackableSince {
+                    task_id: id.clone(),
+                    packable_since: h.packable_since,
+                });
+            }
+            if h.prediction != h.sent {
+                h.sent = h.prediction.clone();
+                out.changed_predictions.push(TaskPrediction {
+                    task_id: id.clone(),
+                    prediction: h.prediction.clone(),
+                });
+            }
+        }
+        out
+    }
+}
