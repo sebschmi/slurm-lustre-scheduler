@@ -1,0 +1,10 @@
+# The repository's ruff settings, plus this directory as a first-party source
+# (so `fake_slurm` sorts as a local import).
+extend = "../../pyproject.toml"
+src = ["."]
+
+[lint]
+# The CLI emulations follow the option lists of the real commands and the
+# runner's tick is one state machine; splitting them would not make them
+# clearer.
+extend-ignore = ["PLR0911", "PLR0912", "PLR0915", "PLR0917"]
