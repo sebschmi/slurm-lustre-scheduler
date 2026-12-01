@@ -53,6 +53,7 @@ from .formats import (
     HistoryRecord,
     ManifestHeader,
     ManifestLine,
+    ManifestNotStarted,
     ManifestSummary,
     PackedWorker,
     PackReply,
@@ -175,6 +176,7 @@ class Worker:
     state: WorkerState = "submitting"
     job_id: str | None = None
     tombstoned: bool = False
+    ever_tombstoned: bool = False
     needs_check: bool = False
     fatal_reason: str | None = None
     #: A fatal reason seen on consecutive polls, not yet confirmed (A1).
@@ -881,6 +883,12 @@ class Engine:
                 continue
             collected_ids.append(task_id)
             line = summary.tasks.get(task_id) if summary is not None else None
+            if line is None and w.ever_tombstoned:
+                # The worker may have started while its batch was tombstoned
+                # (it then runs nothing): not an interruption.
+                line = ManifestNotStarted(
+                    task_id=task_id, at=self.now(), reason="stopping"
+                )
             if w.fatal_reason is not None and line is None:
                 any_failed = True
                 released += self._finish_error(
@@ -1112,6 +1120,7 @@ class Engine:
             if not w.tombstoned:
                 tombstone(w.dir)
                 w.tombstoned = True
+                w.ever_tombstoned = True
         assert self.index is not None
         query = ExistenceQuery(
             names=[w.name for w in workers],
@@ -1281,12 +1290,17 @@ class Engine:
             worker = self._submit(packed)
             if worker is not None and worker.needs_check:
                 failed.append(worker)
+        if failed:
+            self.sbatch_backoff = min(
+                max(
+                    self.sbatch_backoff * 2,
+                    _env_float("SLS_TEST_BACKOFF_MIN_S") or BACKOFF_MIN_S,
+                ),
+                BACKOFF_MAX_S,
+            )
         if unsubmitted:
             self._release(unsubmitted)
         if failed:
-            self.sbatch_backoff = min(
-                max(self.sbatch_backoff * 2, BACKOFF_MIN_S), BACKOFF_MAX_S
-            )
             ended = self._existence_check(failed)
             if ended:
                 self._collect(ended)
