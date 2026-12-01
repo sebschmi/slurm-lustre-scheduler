@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  python:
+    name: Python ${{ matrix.python }} (ruff, mypy, pytest)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check python tests
+      - run: ruff format --check python tests
+      - run: mypy
+      # Against the source tree; the smoke tests use a fake binary here.
+      - run: pytest
+        env:
+          PYTHONPATH: python
+
+  wheel:
+    name: Wheel smoke test (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: pip install maturin==1.16.0
+      - run: maturin build --release --locked --out dist
+      - name: Install the wheel into a fresh venv together with Snakemake
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install dist/*.whl snakemake==9.27.1 pytest==9.2.0
+      - name: Smoke test
+        run: |
+          export PATH="$RUNNER_TEMP/wheel-venv/bin:$PATH"
+          slurm-lustre-scheduler --version
+          snakemake --executor slurm-lustre --help | grep -- --slurm-lustre-hold-time
+          # Against the installed wheel (not the source tree), with its binary.
+          SLS_REQUIRE_WHEEL=1 pytest
