@@ -1,0 +1,90 @@
+{
+  "$defs": {
+    "Liveness": {
+      "description": "How other runs judge whether this run is alive (plan §1.1).",
+      "oneOf": [
+        {
+          "const": "flock",
+          "description": "The run holds `flock(LOCK_EX)` on its index; coherent across nodes.",
+          "type": "string"
+        },
+        {
+          "const": "heartbeat",
+          "description": "`alive` lines every 5 min (plus a best-effort flock).",
+          "type": "string"
+        }
+      ]
+    },
+    "RunId": {
+      "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The header line of a run index, written and fsynced after the flock is\ntaken and before `start` is appended to `active.jsonl`.",
+  "properties": {
+    "boot_id": {
+      "description": "`/proc/sys/kernel/random/boot_id`, if readable: a pid check is only\nmeaningful within one boot.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "format": {
+      "const": "sls-run-index",
+      "type": "string"
+    },
+    "host": {
+      "description": "The host name of the main process.",
+      "type": "string"
+    },
+    "liveness": {
+      "$ref": "#/$defs/Liveness"
+    },
+    "pid": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "pid_start_ticks": {
+      "description": "Field 22 (`starttime`, clock ticks since boot) of\n`/proc/<pid>/stat`: together with the pid it identifies the process.",
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "plugin_version": {
+      "type": "string"
+    },
+    "run_id": {
+      "$ref": "#/$defs/RunId"
+    },
+    "snakemake_version": {
+      "type": "string"
+    },
+    "started_at": {
+      "description": "When the run started (Unix seconds).",
+      "format": "double",
+      "type": "number"
+    },
+    "version": {
+      "const": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "run_id",
+    "host",
+    "pid",
+    "pid_start_ticks",
+    "started_at",
+    "plugin_version",
+    "snakemake_version",
+    "liveness"
+  ],
+  "title": "sls-run-index: header line of runs/<run-id>.jsonl",
+  "type": "object"
+}

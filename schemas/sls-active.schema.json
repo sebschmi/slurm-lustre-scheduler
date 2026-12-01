@@ -1,0 +1,60 @@
+{
+  "$defs": {
+    "ActiveEvent": {
+      "description": "`start` or `end` of a run.",
+      "enum": [
+        "start",
+        "end"
+      ],
+      "type": "string"
+    },
+    "RunId": {
+      "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One line of `runs/active.jsonl`. Every line carries `format` and\n`version`, so the file needs no header and has no creation race. It is\nnever compacted.",
+  "properties": {
+    "at": {
+      "format": "double",
+      "type": "number"
+    },
+    "by": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "For `end` written by a recovering run: that run."
+    },
+    "event": {
+      "$ref": "#/$defs/ActiveEvent"
+    },
+    "format": {
+      "const": "sls-active",
+      "type": "string"
+    },
+    "run_id": {
+      "$ref": "#/$defs/RunId"
+    },
+    "version": {
+      "const": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "event",
+    "run_id",
+    "at"
+  ],
+  "title": "sls-active: line of runs/active.jsonl",
+  "type": "object"
+}

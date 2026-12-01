@@ -1,0 +1,79 @@
+{
+  "$defs": {
+    "RunId": {
+      "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "SlurmJobId": {
+      "description": "Slurm job id (decimal)",
+      "pattern": "^(0|[1-9][0-9]*)$",
+      "type": "string"
+    },
+    "WorkerName": {
+      "description": "worker name (sls-<run-id>-<seq>)",
+      "pattern": "^sls-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}-(0|[1-9][0-9]*)$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The first line, written and fsynced before the first task starts.",
+  "properties": {
+    "format": {
+      "const": "sls-manifest",
+      "type": "string"
+    },
+    "host": {
+      "type": "string"
+    },
+    "pid": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "run_id": {
+      "$ref": "#/$defs/RunId"
+    },
+    "seq": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "slurm_job_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SlurmJobId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "`SLURM_JOB_ID`, if set."
+    },
+    "started_at": {
+      "description": "When the worker started (Unix seconds).",
+      "format": "double",
+      "type": "number"
+    },
+    "version": {
+      "const": 1,
+      "type": "integer"
+    },
+    "worker": {
+      "$ref": "#/$defs/WorkerName"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "worker",
+    "run_id",
+    "seq",
+    "host",
+    "pid",
+    "started_at"
+  ],
+  "title": "sls-manifest: header line of manifest.jsonl",
+  "type": "object"
+}

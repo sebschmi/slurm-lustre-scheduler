@@ -1,0 +1,4 @@
+{"format":"sls-run-index","version":1,"run_id":"20261130T080000Z-fedcba9876543210","host":"turso-login2","pid":4242,"pid_start_ticks":987654321,"started_at":1764576000.25,"plugin_version":"0.1.0","snakemake_version":"9.27.1","liveness":"heartbeat"}
+{"event":"submitting","at":1764576405.25,"seq":5}
+{"event":"submitted","at"
+{"event":"ended","at":1764599407.25,"recovered_by":"20261201T143005Z-0123456789abcdef"}

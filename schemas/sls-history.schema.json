@@ -1,0 +1,199 @@
+{
+  "$defs": {
+    "HistoryOutcome": {
+      "description": "The outcome of a run as the history records it.",
+      "enum": [
+        "ok",
+        "time_limit",
+        "mem_limit",
+        "oom_killed",
+        "interrupted",
+        "error"
+      ],
+      "type": "string"
+    },
+    "RunId": {
+      "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "SlurmJobId": {
+      "description": "Slurm job id (decimal)",
+      "pattern": "^(0|[1-9][0-9]*)$",
+      "type": "string"
+    },
+    "TaskId": {
+      "description": "task id (<snakemake jobid>-<try>, try >= 1)",
+      "pattern": "^(0|[1-9][0-9]*)-[1-9][0-9]*$",
+      "type": "string"
+    },
+    "WorkerName": {
+      "description": "worker name (sls-<run-id>-<seq>)",
+      "pattern": "^sls-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}-(0|[1-9][0-9]*)$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "One observation: a line of `history/<rule>/<run-id>.jsonl` or of a\ncompacted file. Every record carries `format` and `version`, so files\ncan be merged by concatenation. Readers deduplicate on\n(`run_id`, `worker`, `task_id`).",
+  "properties": {
+    "at": {
+      "description": "When the record was written (Unix seconds).",
+      "format": "double",
+      "type": "number"
+    },
+    "attempt": {
+      "description": "Snakemake's attempt (≥ 1).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "factor_group": {
+      "description": "`version_factor_by`; absent: one group per version.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "format": {
+      "const": "sls-history",
+      "type": "string"
+    },
+    "host": {
+      "description": "The node the worker ran on.",
+      "type": "string"
+    },
+    "input_key": {
+      "description": "The input key (`input_wildcards`); absent if the rule has none.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "mem_limit_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "outcome": {
+      "$ref": "#/$defs/HistoryOutcome"
+    },
+    "overhead_s": {
+      "format": "double",
+      "type": "number"
+    },
+    "params": {
+      "description": "The params, as (name, value) strings.",
+      "items": {
+        "maxItems": 2,
+        "minItems": 2,
+        "prefixItems": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "type": "array"
+      },
+      "type": "array"
+    },
+    "peak_rss_bytes": {
+      "format": "uint64",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "rule": {
+      "type": "string"
+    },
+    "run_id": {
+      "$ref": "#/$defs/RunId",
+      "description": "The run the worker belongs to (equal to the worker name's run)."
+    },
+    "slurm_job_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SlurmJobId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "task_id": {
+      "$ref": "#/$defs/TaskId"
+    },
+    "threads": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "time_limit_s": {
+      "description": "The limits the run had.",
+      "format": "double",
+      "type": "number"
+    },
+    "version": {
+      "const": 1,
+      "type": "integer"
+    },
+    "version_first_seen": {
+      "description": "When this version was first seen (Unix seconds); orders versions.",
+      "format": "double",
+      "type": "number"
+    },
+    "version_hash": {
+      "description": "The rule's code version (`version_inputs`, plan §5.2).",
+      "type": "string"
+    },
+    "wall_s": {
+      "format": "double",
+      "type": "number"
+    },
+    "wildcards": {
+      "description": "The non-input wildcards, in rule order, as (name, value).",
+      "items": {
+        "maxItems": 2,
+        "minItems": 2,
+        "prefixItems": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ],
+        "type": "array"
+      },
+      "type": "array"
+    },
+    "worker": {
+      "$ref": "#/$defs/WorkerName"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "at",
+    "run_id",
+    "worker",
+    "task_id",
+    "rule",
+    "version_hash",
+    "version_first_seen",
+    "wildcards",
+    "params",
+    "threads",
+    "attempt",
+    "outcome",
+    "wall_s",
+    "overhead_s",
+    "peak_rss_bytes",
+    "time_limit_s",
+    "mem_limit_bytes",
+    "host"
+  ],
+  "title": "sls-history: one history record",
+  "type": "object"
+}
