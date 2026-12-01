@@ -7,7 +7,7 @@ import sys
 from .common import ExitError, SlurmArgParser, apply_fault, split_list
 from .model import ACTIVE_STATES, Job, State, now
 from .squeue import parse_states
-from .submit import load_jobs
+from .submit import load_jobs, poke
 from .timefmt import ParseError, parse_signal
 
 
@@ -35,6 +35,14 @@ def cancel(state: State, job_id: int, uid: int) -> str | None:
             job.terminating = "CANCELLED"
             job.display_state = None
             job.enter_completing("CANCELLED", t)
+        elif job.state == "COMPLETING" and job.display_state == "REQUEUED":
+            # A requeue in progress: the cancel wins (Slurm's job_signal),
+            # the job ends CANCELLED instead of being requeued.
+            job.cancel_uid = uid
+            job.terminating = "CANCELLED"
+            job.final_state = "CANCELLED"
+            job.display_state = None
+    poke(job)
     return None
 
 
@@ -48,6 +56,7 @@ def signal_job(state: State, job_id: int, sig: int, what: str) -> str | None:
                 else None
             )
         job.requests.append(f"signal:{sig}:{what}")
+    poke(job)
     return None
 
 

@@ -19,12 +19,14 @@ So a process inside a job that compares the real clock with
 *job itself* chooses (for example the worker's grace and term-lead settings
 in batch.json) are not scaled by the fake; a test picks them in real seconds.
 
-Like Slurm, the environment holds whole seconds:
-``SLURM_JOB_START_TIME = floor(real start)`` and
-``SLURM_JOB_END_TIME = START + ceil(walltime / F)``. Every signal time is
-computed from these integers, so the effective walltime is between
-``ceil(walltime/F) - 1`` and ``ceil(walltime/F)`` real seconds, as if
-slurmctld had set the start time a moment before the script was launched.
+Like Slurm, the environment holds whole seconds. The job is allocated at
+``SLURM_JOB_START_TIME``: with ``align_start`` (default) the allocation waits
+for the next whole second, so START is exactly the real allocation time
+(cost: up to 1 s, on average 0.5 s, per job start); without it
+``START = floor(allocation time)``. The job is CONFIGURING (prolog) for
+``configuring_time / F`` and then the batch script is launched; this time
+counts against the walltime as in Slurm. ``SLURM_JOB_END_TIME = START +
+ceil(walltime / F)``, and every signal time is computed from these integers.
 """
 
 from __future__ import annotations

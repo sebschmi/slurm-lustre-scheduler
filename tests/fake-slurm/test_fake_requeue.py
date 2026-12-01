@@ -17,7 +17,12 @@ def runs_script(workdir: Path) -> Path:
         workdir / "r.sh",
         f'echo "run ${{SLURM_RESTART_COUNT:-0}}" >> {log}\n'
         'echo "out ${SLURM_RESTART_COUNT:-0}"\n'
-        'if [ "${SLURM_RESTART_COUNT:-0}" = 0 ]; then sleep 30; fi\n',
+        # Run 0 ignores SIGTERM (so it is SIGKILLed after KillWait); later
+        # runs exit at once and leave a process behind (killed at once).
+        'if [ "${SLURM_RESTART_COUNT:-0}" = 0 ]; then\n'
+        "  trap '' TERM; while :; do sleep 0.05; done\n"
+        "fi\n"
+        "sleep 30 &\n",
     )
 
 
@@ -86,6 +91,34 @@ def test_requeued_job_runs_again(fake: FakeSlurm, workdir: Path, how: str) -> No
     # The output of the requeued run is appended.
     assert (workdir / f"slurm-{job_id}.out").read_text() == "out 0\nout 1\n"
     assert len(fake.jobs()) == 1
+    # Each run's SIGKILL is recorded (#14 J1).
+    kills = [s["t"] for s in job.signals if s["sig"] == "KILL"]
+    assert len(kills) == 2
+    assert job.start_time is not None
+    assert kills[0] < job.start_time <= kills[1]
+
+
+def test_scancel_wins_over_a_requeue_in_progress(
+    fake: FakeSlurm, workdir: Path
+) -> None:
+    """A scancel while a requeue is in progress ends the job CANCELLED; it is
+    not requeued (Slurm's job_signal, #14 J2)."""
+    fake.configure(kill_wait=120)  # 2 s
+    log = workdir / "runs.log"
+    job_id = fake.sbatch(runs_script(workdir), cwd=workdir)
+    wait_file(log)
+    fake.wait(job_id, {"RUNNING"})
+    fake.preempt(job_id)
+    fake.wait(job_id, lambda j: j.display_state == "REQUEUED")
+    assert fake.run("scancel", str(job_id)).returncode == 0
+    res = fake.run("squeue", "-h", "-o", "%T", "-j", str(job_id))
+    assert res.stdout == "COMPLETING\n"
+    job = fake.wait(job_id)
+    assert job.state == "CANCELLED"
+    assert job.restart_count == 0
+    assert log.read_text() == "run 0\n"
+    res = fake.run("sacct", "-j", str(job_id), "-X", "-n", "-P", "-D", "-o", "State")
+    assert res.stdout == f"CANCELLED by {os.getuid()}\n"
 
 
 def test_not_requeueable_jobs_end(fake: FakeSlurm, workdir: Path) -> None:

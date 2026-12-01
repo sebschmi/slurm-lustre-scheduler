@@ -219,6 +219,9 @@ class Config:
     # Prolog (PrologFlags=Alloc): CONFIGURING before the script starts; the
     # start is then rounded up to a whole second.
     configuring_time: float = 3.0
+    # Allocate on a whole second, so SLURM_JOB_START_TIME equals the real
+    # allocation time; costs up to 1 s real (0.5 s on average) per job start.
+    align_start: bool = True
     # USR1 may be sent up to this many seconds before its nominal time.
     signal_jitter_max: float = 60.0
     default_time_limit_min: int = 10
@@ -330,6 +333,8 @@ class Job:
     usr1_at: float | None = None
     usr1_jitter: float | None = None
     usr1_sent: bool = False
+    # The SIGKILL of the current run has been recorded in `signals`.
+    kill_recorded: bool = False
     term_at: float | None = None
     suspended_at: float | None = None
     # Signals delivered: {"t": real time, "sig": name, "pids": [...]}.
@@ -439,6 +444,19 @@ class State:
         if not state.next_id_path.exists():
             state.next_id_path.write_text(f"{cfg.first_job_id}\n")
         return state
+
+    def owner_gone(self) -> bool:
+        """The owner process of the instance has died (see Config.owner_pid)."""
+        from .procs import alive
+
+        cfg = self.config()
+        return cfg.owner_pid is not None and not alive(cfg.owner_pid, cfg.owner_start)
+
+    def should_stop(self) -> bool:
+        """FakeSlurm.shutdown() ran, the state dir is gone, or the owner died."""
+        return (
+            self.shutdown_path.exists() or not self.root.exists() or self.owner_gone()
+        )
 
     # Configuration -------------------------------------------------------
 

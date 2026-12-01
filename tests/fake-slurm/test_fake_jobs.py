@@ -272,8 +272,9 @@ def test_late_jobs_have_increasing_ids(fake: FakeSlurm, workdir: Path) -> None:
 
 
 def test_configuring_then_whole_second_start(fake: FakeSlurm, workdir: Path) -> None:
-    """PrologFlags=Alloc: the job is CONFIGURING (CF) for configuring_time,
-    and the script starts on a whole second = SLURM_JOB_START_TIME."""
+    """PrologFlags=Alloc: the allocation (SLURM_JOB_START_TIME, sacct Start)
+    happens on a whole second, then the job is CONFIGURING (CF, node shown)
+    for configuring_time, then the script starts."""
     fake.configure(configuring_time=90)  # 1.5 s
     out = workdir / "start"
     script = write_script(
@@ -282,16 +283,31 @@ def test_configuring_then_whole_second_start(fake: FakeSlurm, workdir: Path) -> 
     job_id = fake.sbatch(script, "-J", "cf", cwd=workdir)
     fake.wait(job_id, {"CONFIGURING"})
     assert fake.run(*SQ).stdout == f"{job_id}|cf|CONFIGURING|None\n"
-    assert fake.run("squeue", "-h", "-t", "CF", "-o", "%t").stdout == "CF\n"
-    res = fake.run("sacct", "-j", str(job_id), "-X", "-n", "-P", "-o", "State")
-    assert res.stdout == "RUNNING\n"
+    assert fake.run("squeue", "-h", "-t", "CF", "-o", "%t|%R|%N").stdout == (
+        "CF|fakenode01|fakenode01\n"
+    )
+    res = fake.run("sacct", "-j", str(job_id), "-X", "-n", "-P", "-o", "State,Start")
+    state, start = res.stdout.strip().split("|")
+    assert state == "RUNNING"
+    assert start != "Unknown"
     job = fake.wait(job_id)
     start_env, launched = wait_file(out)[0].split()
     assert job.start_time is not None
     assert float(start_env) == job.start_env
-    assert 0 <= float(launched) - float(start_env) < 0.3
     t_cf = next(t for t, s in job.history if s == "CONFIGURING")
-    assert job.start_time - t_cf >= fake.real(90)
+    assert t_cf == job.start_time
+    assert 0 <= job.start_time - float(start_env) < 0.2
+    t_run = next(t for t, s in job.history if s == "RUNNING")
+    assert t_run - t_cf >= fake.real(90)
+    assert fake.real(90) <= float(launched) - float(start_env) < fake.real(90) + 0.4
+
+
+def test_unaligned_start(fake: FakeSlurm, workdir: Path) -> None:
+    fake.configure(align_start=False, configuring_time=0)
+    job = fake.wait(fake.sbatch(write_script(workdir / "a.sh", ":\n"), cwd=workdir))
+    assert job.start_time is not None
+    assert job.start_env == int(job.start_time)
+    assert job.start_time - job.submit_time < 0.3
 
 
 def test_cancel_while_configuring(fake: FakeSlurm, workdir: Path) -> None:

@@ -46,15 +46,26 @@ def split_list(values: list[str] | None) -> list[str]:
     return out
 
 
+def interruptible_sleep(state: State, seconds: float) -> None:
+    """Sleep in short slices; stop early once the instance shuts down or its
+    owner is gone (so a hanging call never outlives a test)."""
+    deadline = time.monotonic() + seconds
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0 or state.should_stop():
+            return
+        time.sleep(min(0.1, left))
+
+
 def apply_fault(state: State, fault: Fault | None, command: str) -> None:
     """Fail, hang, or succeed slowly as the fault says (sbatch handles its
     own faults)."""
     if fault is None:
         return
     if fault.result == "hang":
-        time.sleep(state.config().hang_seconds)
+        interruptible_sleep(state, state.config().hang_seconds)
     elif fault.result_delay > 0:
-        time.sleep(fault.result_delay / state.config().time_factor)
+        interruptible_sleep(state, fault.result_delay / state.config().time_factor)
     if fault.result != "ok":
         raise ExitError(FAULT_MESSAGES[command])
 

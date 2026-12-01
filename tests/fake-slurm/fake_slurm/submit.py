@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -140,6 +142,13 @@ def spawn_runner(state: State, cfg: Config, args: list[str], log: Path) -> None:
             cwd=state.root,
             env=env,
         )
+
+
+def poke(job: Job) -> None:
+    """Wake the job's runner after changing its record (SIGUSR2)."""
+    if job.runner_pid is not None and procs.alive(job.runner_pid, job.runner_start):
+        with contextlib.suppress(OSError):
+            os.kill(job.runner_pid, signal.SIGUSR2)
 
 
 def reconcile(state: State, job: Job) -> Job:

@@ -25,7 +25,7 @@ from .model import (
     JobRule,
     State,
 )
-from .submit import PACKAGE_PARENT
+from .submit import PACKAGE_PARENT, poke
 
 
 def install_bin(bin_dir: Path, python: str = sys.executable) -> Path:
@@ -198,6 +198,7 @@ class FakeSlurm:
             if job.state == "PENDING" or job.ended:
                 raise FakeSlurmError(f"job {job_id} is {job.state}")
             job.requests.append(request)
+        poke(job)
 
     def preempt(self, job_id: int) -> None:
         """Preempt a running job: SIGTERM all, SIGKILL after KillWait, then

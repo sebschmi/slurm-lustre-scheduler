@@ -9,7 +9,13 @@ import sys
 import time
 from typing import Any
 
-from .common import FAULT_MESSAGES, ExitError, SlurmArgParser, write
+from .common import (
+    FAULT_MESSAGES,
+    ExitError,
+    SlurmArgParser,
+    interruptible_sleep,
+    write,
+)
 from .model import JOB_KEY_ENV, Config, State
 from .submit import Submission, create_job, save_incoming, spawn_runner
 from .timefmt import ParseError, parse_mem_mib, parse_signal, parse_time_limit
@@ -235,13 +241,13 @@ def main(argv: list[str]) -> int:
 
     if fault is not None:
         if fault.result == "hang":
-            time.sleep(cfg.hang_seconds)
+            interruptible_sleep(state, cfg.hang_seconds)
             raise ExitError(FAULT_MESSAGES["sbatch"])
         if fault.result_delay > 0:
-            time.sleep(fault.result_delay / cfg.time_factor)
+            interruptible_sleep(state, fault.result_delay / cfg.time_factor)
         if fault.result_after_job_end and job_id is not None:
             deadline = time.time() + cfg.hang_seconds
-            while time.time() < deadline:
+            while time.time() < deadline and not state.should_stop():
                 record = state.read_job(job_id)
                 if record is not None and record.ended:
                     break

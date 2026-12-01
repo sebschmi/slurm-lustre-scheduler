@@ -20,6 +20,7 @@ import json
 import math
 import os
 import random
+import select
 import signal
 import sys
 import time
@@ -85,6 +86,8 @@ def expand_path(pattern: str, job: Job, node: str) -> str:
 
 # How often the runner looks for leftover processes while COMPLETING.
 SCAN_INTERVAL = 0.1
+# Longest sleep of the runner loop (owner checks, missed pokes).
+IDLE_TICK = 0.5
 # How often it checks that the owner of the instance is still alive.
 OWNER_CHECK_INTERVAL = 0.25
 REQUEUE_STATES = ("PREEMPTED", "NODE_FAIL", "REQUEUED")
@@ -148,16 +151,19 @@ class Runner:
     def find(self) -> dict[int, procs.ProcInfo]:
         return procs.find(root=os.getpid(), env_name=JOB_KEY_ENV, env_value=self.key)
 
-    def reap(self) -> None:
+    def reap(self) -> bool:
+        """Reap children; True if the batch shell has just ended."""
+        ended = False
         while True:
             try:
                 pid, status = os.waitpid(-1, os.WNOHANG)
             except ChildProcessError:
-                return
+                return ended
             if pid == 0:
-                return
+                return ended
             if pid == self.batch_pid:
                 self.batch_status = status
+                ended = True
 
     @property
     def batch_done(self) -> bool:
@@ -192,11 +198,32 @@ class Runner:
 
     # Job phases ----------------------------------------------------------
 
-    def start(self, job: Job, t: float, start_env: int) -> None:
+    def allocate(self, job: Job, t: float, start_env: int) -> None:
+        """The job gets its allocation: start time (SLURM_JOB_START_TIME),
+        end time, deadlines; it is CONFIGURING until the prolog is done."""
+        _, end_env = self.clock.env_times(start_env, job.time_limit_min)
+        job.start_time = t
+        job.start_env = start_env
+        job.end_env = end_env
+        job.configuring_until = t + self.clock.real(self.cfg.configuring_time)
+        job.set_state("CONFIGURING", t, "None")
+        if end_env is not None:
+            if job.signal is not None:
+                _, _, offset, _ = job.signal
+                jitter = job.rule.usr1_jitter
+                if jitter is None:
+                    jitter = self.jitter
+                job.usr1_jitter = jitter
+                job.usr1_at = end_env - self.clock.real(offset + jitter)
+            job.term_at = end_env + self.over_time + self.timeout_jitter
+
+    def launch(self, job: Job, t: float) -> None:
+        """Start the batch script (after CONFIGURING)."""
         env: dict[str, str] = json.loads(
             (self.state.job_dir(job.id) / "env.json").read_text()
         )
-        _, end_env = self.clock.env_times(start_env, job.time_limit_min)
+        start_env, end_env = job.start_env, job.end_env
+        assert start_env is not None
         cpus = job.cpus_per_task or 1
         cfg = self.cfg
         node = cfg.node_name
@@ -278,19 +305,7 @@ class Runner:
         self.batch_status = None
         self.procs_gone = False
         job.batch_pid = pid
-        job.start_time = t
-        job.start_env = start_env
-        job.end_env = end_env
         job.set_state("RUNNING", t, "None")
-        if end_env is not None:
-            if job.signal is not None:
-                _, _, offset, _ = job.signal
-                jitter = job.rule.usr1_jitter
-                if jitter is None:
-                    jitter = self.jitter
-                job.usr1_jitter = jitter
-                job.usr1_at = end_env - self.clock.real(offset + jitter)
-            job.term_at = end_env + self.over_time + self.timeout_jitter
         log(f"started batch pid {pid}, start {start_env}, end {end_env}")
 
     def will_requeue(self, job: Job, final: str) -> bool:
@@ -341,6 +356,7 @@ class Runner:
             setattr(job, name, None)
         job.term_sent = False
         job.usr1_sent = False
+        job.kill_recorded = False
         job.exit_code = "0:0"
         job.set_state("PENDING", t, "BeginTime")
         self.batch_pid = None
@@ -477,17 +493,18 @@ class Runner:
                 if pending is None:
                     pending = cfg.pending_time
                 job.eligible_time = job.submit_time + self.clock.real(pending)
-            if t >= job.eligible_time:
-                # Prolog: CONFIGURING; the script starts on a whole second.
-                job.configuring_until = float(
-                    math.ceil(t + self.clock.real(cfg.configuring_time))
-                )
-                job.set_state("CONFIGURING", t, "None")
+            # With align_start the allocation happens on a whole second,
+            # so SLURM_JOB_START_TIME is exactly the allocation time.
+            alloc = job.eligible_time
+            if cfg.align_start:
+                alloc = float(math.ceil(alloc))
+            if t >= alloc:
+                self.allocate(job, t, int(alloc) if cfg.align_start else math.floor(t))
             return False
         if job.state == "CONFIGURING":
             assert job.configuring_until is not None
             if t >= job.configuring_until:
-                self.start(job, t, int(job.configuring_until))
+                self.launch(job, t)
             return False
 
         if self.handle_requests(job, t):
@@ -524,7 +541,8 @@ class Runner:
             if found:
                 if kill_due:
                     procs.send(found, SIGKILL)
-                    if not any(s["sig"] == "KILL" for s in job.signals[-3:]):
+                    if not job.kill_recorded:
+                        job.kill_recorded = True
                         job.signals.append(
                             {"t": t, "sig": "KILL", "to": "all", "pids": sorted(found)}
                         )
@@ -581,20 +599,83 @@ class Runner:
                 job.end_time = t
                 job.acct_end = t
 
+    def next_wakeup(self, job: Job, t: float) -> float:
+        """When the next step is due if nothing changes (the job record,
+        the batch shell, a poke)."""
+        tick = self.cfg.tick
+        real = self.clock.real
+        due: list[float] = []
+        if job.state == "PENDING":
+            if job.eligible_time is not None:
+                due.append(
+                    math.ceil(job.eligible_time)
+                    if self.cfg.align_start
+                    else job.eligible_time
+                )
+        elif job.state == "CONFIGURING" and job.configuring_until is not None:
+            due.append(job.configuring_until)
+        elif job.state == "RUNNING" and job.terminating is None:
+            rule = job.rule
+            start = job.start_time or t
+            if job.usr1_at is not None and not job.usr1_sent:
+                due.append(job.usr1_at)
+            if job.term_at is not None:
+                due.append(job.term_at)
+            if job.restart_count == 0:
+                for after in (rule.node_fail_after, rule.preempt_after):
+                    if after is not None:
+                        due.append(start + real(after))
+            if rule.show_state is not None:
+                after = real(rule.show_state_after or 0.0)
+                due += [start + after, start + after + real(rule.show_state_for or 0.0)]
+        elif job.state == "SUSPENDED":
+            pass
+        else:  # COMPLETING: short phases, scans are throttled separately
+            return t + tick
+        return min([d for d in due if d > t] + [t + IDLE_TICK])
+
     def run(self) -> None:
+        rfd, wfd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        signal.set_wakeup_fd(wfd)
+        # SIGCHLD (batch shell ended) and SIGUSR2 (a CLI call changed the
+        # job, see submit.poke) wake the loop at once.
+        for s in (signal.SIGCHLD, signal.SIGUSR2):
+            signal.signal(s, lambda signum, frame: None)
+        job_file = self.state.job_dir(self.job_id) / "job.json"
         with self.state.locked_job(self.job_id) as job:
             job.runner_pid = os.getpid()
             job.runner_start = procs.starttime(os.getpid())
+        seen: tuple[int, int] | None = None
+        wake_at = 0.0
+        dirty = True
         while True:
-            self.reap()
+            if self.reap():
+                dirty = True
             if self.stop_requested():
                 self.stop()
                 return
-            with self.state.locked_job(self.job_id) as job:
-                done = self.step(job, now())
-            if done:
-                break
-            time.sleep(self.cfg.tick)
+            try:
+                st = job_file.stat()
+                stamp: tuple[int, int] | None = (st.st_ino, st.st_mtime_ns)
+            except OSError:
+                stamp = None
+            t = now()
+            if dirty or stamp != seen or t >= wake_at:
+                with self.state.locked_job(self.job_id) as job:
+                    done = self.step(job, t)
+                    wake_at = self.next_wakeup(job, t)
+                if done:
+                    break
+                with contextlib.suppress(OSError):
+                    st = job_file.stat()
+                    seen = (st.st_ino, st.st_mtime_ns)
+                dirty = False
+            timeout = max(0.0, min(wake_at - now(), IDLE_TICK))
+            ready, _, _ = select.select([rfd], [], [], timeout)
+            if ready:
+                with contextlib.suppress(BlockingIOError):
+                    if int(signal.SIGUSR2) in os.read(rfd, 512):
+                        dirty = True
         # After a NODE_FAIL that left the processes running.
         while self.orphan_kill_at is not None and now() < self.orphan_kill_at:
             self.reap()
@@ -619,8 +700,7 @@ def exit_code(status: int) -> str:
 
 
 def owner_gone(state: State) -> bool:
-    cfg = state.config()
-    return cfg.owner_pid is not None and not procs.alive(cfg.owner_pid, cfg.owner_start)
+    return state.owner_gone()
 
 
 def main(argv: list[str]) -> int:
