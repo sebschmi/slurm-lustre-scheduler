@@ -229,3 +229,61 @@ fn predictor_background_fit_and_observe() {
     assert_eq!(p2.predict(&q), p.predict(&q));
     assert_eq!(p2.token(), p.token());
 }
+
+#[test]
+fn compaction_carries_unreadable_lines_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let run = RunId::from_parts(1_800_000_000, 7);
+    let r = record(0, &[("a", "x")], None, "v1", 1.0, 2.0, 1 << 20);
+    write_records(&d.join(run_file_name(&run)), &[of_run(&r, &run, 0)], false);
+    // A line of a future format version: valid JSON, not readable here.
+    let future = br#"{"format":"sls-history","version":99,"whatever":1}"#;
+    let mut f = fs::OpenOptions::new()
+        .append(true)
+        .open(d.join(run_file_name(&run)))
+        .unwrap();
+    f.write_all(future).unwrap();
+    f.write_all(b"\n").unwrap();
+    drop(f);
+    let (records, report) = read_rule_history(d, std::slice::from_ref(&run));
+    assert_eq!(records.len(), 1);
+    assert_eq!(report.bad_lines.len(), 1);
+    let w = RunId::from_parts(1_900_000_000, 1);
+    let rep = compact(d, "r", &[run], &w, 1.0).unwrap();
+    assert_eq!(rep.carried_lines, 1);
+    // Twice compacted, still exactly one copy.
+    let w2 = RunId::from_parts(1_900_000_100, 2);
+    compact(d, "r", &[RunId::from_parts(1_800_000_009, 9)], &w2, 2.0).unwrap();
+    let p = read_pointer(d).unwrap().unwrap();
+    let text = fs::read(d.join(&p.files[0])).unwrap();
+    let count = text.windows(future.len()).filter(|w| *w == future).count();
+    assert_eq!(count, 1);
+    assert_eq!(read_rule_history(d, &[]).0.len(), 1);
+}
+
+#[test]
+fn import_refuses_undated_versions_and_skips_repeated_data() {
+    let run = run_id();
+    let undated = "rule,version_hash,wall_s,peak_rss_bytes\nalign,v1,1,1024\nalign,v2,2,1024\n";
+    let e = records_from_csv(undated.as_bytes(), &run, 0.0).unwrap_err();
+    assert!(e.message.contains("version_first_seen"), "{e}");
+    // One version without a date is fine.
+    let one = "rule,version_hash,wall_s,peak_rss_bytes\nalign,v1,1,1024\nalign,v1,2,1024\n";
+    assert_eq!(
+        records_from_csv(one.as_bytes(), &run, 0.0).unwrap().len(),
+        2
+    );
+    // The same data (same content hash in the run id) is imported once.
+    let hash = sls_predict::import::content_hash([one.as_bytes()]);
+    let dir = tempfile::tempdir().unwrap();
+    let run1 = RunId::from_parts(1_800_000_000, hash);
+    let recs = records_from_csv(one.as_bytes(), &run1, 0.0).unwrap();
+    let w = write_imported(dir.path(), &recs, &run1, 0.0).unwrap();
+    assert!(w[0].1.is_some());
+    let run2 = RunId::from_parts(1_800_009_999, hash);
+    let recs = records_from_csv(one.as_bytes(), &run2, 0.0).unwrap();
+    let w = write_imported(dir.path(), &recs, &run2, 0.0).unwrap();
+    assert_eq!(w[0].1, None);
+    assert_eq!(read_rule_history(&dir.path().join("align"), &[]).0.len(), 2);
+}

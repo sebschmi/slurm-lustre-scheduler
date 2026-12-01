@@ -119,24 +119,23 @@ fn import_history(state_dir: &Path, dry_run: bool, files: &[PathBuf]) -> ExitCod
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    // 64 bits that differ between imports: time, pid and std's random hasher keys.
-    let random = {
-        use std::hash::{BuildHasher, Hasher};
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u128(now.as_nanos());
-        h.write_u32(std::process::id());
-        h.finish()
-    };
-    let run_id = sls_schema::RunId::from_parts(now.as_secs(), random);
-    let mut records = Vec::new();
+    // The random part of the run id is a hash of the imported bytes, so a
+    // second import of the same data is recognised and skipped.
+    let mut contents = Vec::new();
     for file in files {
-        let read = std::fs::File::open(file)
-            .map_err(|e| e.to_string())
-            .and_then(|f| {
-                sls_predict::import::records_from_csv(f, &run_id, now.as_secs_f64())
-                    .map_err(|e| e.to_string())
-            });
-        match read {
+        match std::fs::read(file) {
+            Ok(bytes) => contents.push(bytes),
+            Err(e) => {
+                eprintln!("{}: {e}", file.display());
+                return ExitCode::from(EXIT_INVALID);
+            }
+        }
+    }
+    let hash = sls_predict::import::content_hash(contents.iter().map(Vec::as_slice));
+    let run_id = sls_schema::RunId::from_parts(now.as_secs(), hash);
+    let mut records = Vec::new();
+    for (file, bytes) in files.iter().zip(&contents) {
+        match sls_predict::import::records_from_csv(bytes.as_slice(), &run_id, now.as_secs_f64()) {
             Ok(mut r) => records.append(&mut r),
             Err(e) => {
                 eprintln!("{}: {e}", file.display());
@@ -162,10 +161,13 @@ fn import_history(state_dir: &Path, dry_run: bool, files: &[PathBuf]) -> ExitCod
     match sls_predict::import::write_imported(&history, &records, &run_id, now.as_secs_f64()) {
         Ok(written) => {
             for (rule, name, n) in written {
-                println!(
-                    "{rule}: {n} records -> {}",
-                    history.join(&rule).join(name).display()
-                );
+                match name {
+                    Some(name) => println!(
+                        "{rule}: {n} records -> {}",
+                        history.join(&rule).join(name).display()
+                    ),
+                    None => println!("{rule}: already imported, skipped {n} records"),
+                }
             }
             ExitCode::SUCCESS
         }

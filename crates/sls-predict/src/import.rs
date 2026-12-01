@@ -9,7 +9,7 @@
 //! | `version_hash` | yes | code version of the rule |
 //! | `wall_s` | yes | wall time (s) |
 //! | `peak_rss_bytes` | yes | peak memory (bytes) |
-//! | `version_first_seen` | no | Unix seconds; orders versions (default: `at`) |
+//! | `version_first_seen` | no* | Unix seconds; orders versions (default: `at`; *required for a rule with several versions) |
 //! | `at` | no | when the run ended, Unix seconds (default: now) |
 //! | `factor_group`, `input_key` | no | empty: none |
 //! | `threads` | no | default 1 |
@@ -126,6 +126,7 @@ pub fn records_from_csv(
     }
     let worker = WorkerName::new(run_id, 0);
     let mut out = Vec::new();
+    let mut undated: std::collections::BTreeSet<(String, String)> = Default::default();
     for (i, row) in reader.records().enumerate() {
         let row_no = i + 1;
         let err = |message: String| ImportError {
@@ -176,7 +177,13 @@ pub fn records_from_csv(
             task_id: TaskId::new(row_no as u64, 1),
             rule: text("rule").to_owned(),
             version_hash: text("version_hash").to_owned(),
-            version_first_seen: number("version_first_seen")?.unwrap_or(at),
+            version_first_seen: match number("version_first_seen")? {
+                Some(t) => t,
+                None => {
+                    undated.insert((text("rule").to_owned(), text("version_hash").to_owned()));
+                    at
+                }
+            },
             factor_group: optional("factor_group"),
             wildcards,
             params,
@@ -201,7 +208,39 @@ pub fn records_from_csv(
         }
         out.push(record);
     }
+    // Versions are ordered by first seen: without it, the order of several
+    // versions of a rule would be made up.
+    for (rule, version) in &undated {
+        let versions: std::collections::BTreeSet<&str> = out
+            .iter()
+            .filter(|r| &r.rule == rule)
+            .map(|r| r.version_hash.as_str())
+            .collect();
+        if versions.len() > 1 {
+            return Err(ImportError {
+                row: 0,
+                message: format!(
+                    "rule {rule:?} has {} versions but version {version:?} has rows without \
+                     version_first_seen; give it for every row",
+                    versions.len()
+                ),
+            });
+        }
+    }
     Ok(out)
+}
+
+/// FNV-1a of the imported bytes: the random part of the import's run id,
+/// so that importing the same data twice is detected.
+pub fn content_hash<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for &b in part.iter().chain(&[0xff]) {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h
 }
 
 /// A rule name that can be a directory of `history/`.
@@ -212,13 +251,21 @@ pub fn is_rule_dir_name(rule: &str) -> bool {
 /// Writes the records into `history_dir/<rule>/`, one compacted file per
 /// rule named `imported-<run_id>.jsonl`, registered in `compacted.json`,
 /// while holding the rule's compaction lock (an error if it is busy).
-/// Returns (rule, file name, records) per rule.
+/// A rule whose compacted history already has records of an import with
+/// the same random part of the run id (the content hash, see
+/// [`content_hash`]) is skipped: the same data was imported before.
+/// Returns (rule, file name or `None` if skipped, records) per rule.
 pub fn write_imported(
     history_dir: &Path,
     records: &[HistoryRecord],
     run_id: &RunId,
     now: f64,
-) -> io::Result<Vec<(String, String, usize)>> {
+) -> io::Result<Vec<(String, Option<String>, usize)>> {
+    let suffix = run_id
+        .as_str()
+        .rsplit_once('-')
+        .map(|(_, r)| format!("-{r}"))
+        .unwrap_or_default();
     let mut by_rule: BTreeMap<&str, Vec<HistoryRecord>> = BTreeMap::new();
     for r in records {
         by_rule.entry(&r.rule).or_default().push(r.clone());
@@ -235,6 +282,14 @@ pub fn write_imported(
                 ),
             ));
         };
+        let (existing, _) = crate::store::read_rule_history(&dir, &[]);
+        if existing
+            .iter()
+            .any(|r| r.run_id.as_str().ends_with(&suffix))
+        {
+            out.push((rule.to_owned(), None, recs.len()));
+            continue;
+        }
         let name = crate::store::add_compacted_file(
             &dir,
             rule,
@@ -243,7 +298,7 @@ pub fn write_imported(
             run_id,
             now,
         )?;
-        out.push((rule.to_owned(), name, recs.len()));
+        out.push((rule.to_owned(), Some(name), recs.len()));
     }
     Ok(out)
 }

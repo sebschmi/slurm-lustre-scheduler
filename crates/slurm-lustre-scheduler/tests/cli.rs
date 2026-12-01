@@ -60,6 +60,15 @@ fn import_history_writes_compacted_files() {
         .join(pointer["files"][0].as_str().unwrap());
     let check = binary().arg("check").arg(&file).output().unwrap();
     assert!(check.status.success(), "{check:?}");
+    // The same data again: recognised and skipped.
+    let output = binary()
+        .args(["import-history", "--state-dir"])
+        .arg(&state)
+        .arg(&csv)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("already imported"));
     // A bad file is refused with exit 1 and nothing written.
     std::fs::write(&csv, "rule,wall_s\nalign,1\n").unwrap();
     let output = binary()

@@ -39,15 +39,18 @@ pub struct ReadReport {
     /// Files that could not be read (path, error).
     pub bad_files: Vec<(PathBuf, String)>,
     /// Lines that are JSON but not valid records, e.g. of an unknown
-    /// version (path, error); skipped.
+    /// version (path, error); skipped by readers.
     pub bad_lines: Vec<(PathBuf, String)>,
+    /// The text of those lines (without the newline), for compaction to
+    /// carry them over verbatim.
+    pub bad_line_text: Vec<Vec<u8>>,
     /// Records dropped as duplicates.
     pub duplicates: usize,
 }
 
 /// One history file as read: the valid records, the number of torn lines,
-/// and the errors of invalid lines (skipped).
-pub type FileRead = (Vec<HistoryRecord>, usize, Vec<sls_schema::Error>);
+/// and the invalid lines (error, text), which are skipped.
+pub type FileRead = (Vec<HistoryRecord>, usize, Vec<(sls_schema::Error, Vec<u8>)>);
 
 /// Reads one history file. `Ok(None)`: it does not exist. Torn and invalid
 /// lines are skipped.
@@ -58,7 +61,20 @@ pub fn read_history_file(path: &Path) -> io::Result<Option<FileRead>> {
         Err(e) => return Err(e),
     };
     let read = read_self_describing::<HistoryRecord>(&bytes);
-    Ok(Some((read.lines, read.torn.len(), read.errors)))
+    let lines: Vec<&[u8]> = bytes.split(|&b| b == b'\n').collect();
+    let invalid = read
+        .errors
+        .into_iter()
+        .map(|e| {
+            let text = e
+                .line
+                .and_then(|n| lines.get(n.wrapping_sub(1)))
+                .map(|l| l.to_vec())
+                .unwrap_or_default();
+            (e, text)
+        })
+        .collect();
+    Ok(Some((read.lines, read.torn.len(), invalid)))
 }
 
 /// Reads `compacted.json`; `Ok(None)` if there is none.
@@ -85,9 +101,10 @@ fn read_into(path: &Path, out: &mut Vec<HistoryRecord>, report: &mut ReadReport)
         Ok(Some((records, torn, errors))) => {
             report.files += 1;
             report.torn_lines += torn;
-            report
-                .bad_lines
-                .extend(errors.into_iter().map(|e| (path.to_owned(), e.to_string())));
+            for (e, text) in errors {
+                report.bad_lines.push((path.to_owned(), e.to_string()));
+                report.bad_line_text.push(text);
+            }
             out.extend(records);
         }
         Err(e) => report.bad_files.push((path.to_owned(), e.to_string())),
@@ -270,6 +287,8 @@ pub struct CompactionReport {
     pub dropped_old_versions: usize,
     /// Files deleted: obsolete compacted files and merged run files.
     pub deleted: Vec<String>,
+    /// Invalid lines carried over verbatim.
+    pub carried_lines: usize,
 }
 
 /// Compacts the history of a rule (plan §5.3), as the holder of the
@@ -307,7 +326,7 @@ pub fn compact(
         }
     }
     let (mut records, read) = read_rule_history(rule_dir, ended);
-    if let Some((path, e)) = read.bad_files.first().or(read.bad_lines.first()) {
+    if let Some((path, e)) = read.bad_files.first() {
         // Never drop records we could not read.
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -318,7 +337,17 @@ pub fn compact(
     report.dropped_old_versions = drop_old_versions(&mut records, KEEP_VERSIONS);
     report.records = records.len();
     let name = fresh_name(rule_dir, &format!("compacted-{writer}"));
-    let bytes = lines(&records)?;
+    let mut bytes = lines(&records)?;
+    // Lines this build cannot read (say, of a newer format version) are
+    // carried over verbatim, once each, so that they are never lost.
+    let mut carried = std::collections::BTreeSet::new();
+    for text in &report.read.bad_line_text {
+        if !text.is_empty() && carried.insert(text.clone()) {
+            bytes.extend_from_slice(text);
+            bytes.push(b'\n');
+        }
+    }
+    report.carried_lines = carried.len();
     write_atomic(rule_dir, &name, &bytes)?;
     let pointer = HistoryCompacted {
         format: HistoryCompactedFormat,
