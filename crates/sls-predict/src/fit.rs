@@ -17,7 +17,7 @@ use crate::data::{HistoryData, Target};
 use crate::model::{
     seen_variance, BlockFit, Calibration, CensoredCell, Dict, Levels, RuleModel, TargetFit,
 };
-use crate::special::inverse_mills;
+use crate::special::{inverse_mills, truncated_variance};
 
 pub const SIGMA2_FLOOR: f64 = 0.05;
 pub const TAU2_MIN: f64 = 1e-4;
@@ -31,13 +31,13 @@ pub const MAX_SWEEPS: u32 = 200;
 /// calibrated (eval §6) while it has fewer runs than this [plan choice].
 pub const YOUNG_VERSION_RUNS: usize = 200;
 
-/// When every run of a target is censored the likelihood keeps growing as
-/// the level rises, and EM drifts for as many sweeps as it is given. Then
-/// each imputed value is capped at this multiple of its bound (one
-/// escalation step): the fit converges in a few sweeps and does not depend
-/// on the sweep cap [plan choice]. A cap of 16 was tried and still drifted
-/// past 200 sweeps. With at least one exact run the fit is anchored and no
-/// cap applies.
+/// A cell whose runs of a target are all censored lets the likelihood grow
+/// as its level rises, and EM drifts for as many sweeps as it is given.
+/// There each imputed value is capped at max(this multiple of its bound
+/// (one escalation step), the current fitted value): the fit converges and
+/// does not depend on the sweep cap, and a weak bound far below the fit
+/// (an early interruption) is not pulled down [plan choice]. A cap of 16
+/// still drifted past 200 sweeps. Cells with an exact run are not capped.
 pub const ALL_CENSORED_CAP: f64 = 2.0;
 
 /// `run_cell` of a held-out run.
@@ -82,19 +82,21 @@ impl FitOptions {
 /// The design: levels, param sets, cells and the block level of each.
 struct Structure {
     levels: Levels,
-    /// Per param set: runs.
-    ps_n: Vec<f64>,
+    /// Per target, per param set: runs with an observation of the target.
+    /// (All counts are per target: a run may lack one target, see
+    /// `Obs::missing`.)
+    ps_n: [Vec<f64>; 2],
     /// Per param-set block: the level of each param set; and runs per level.
     ps_blocks: Vec<Vec<u32>>,
-    ps_block_n: Vec<Vec<f64>>,
+    ps_block_n: [Vec<Vec<f64>>; 2],
     cell_ps: Vec<u32>,
-    cell_n: Vec<f64>,
+    cell_n: [Vec<f64>; 2],
     /// Per cell block (`b`, `c`, `d`, `v`): the level of each cell; runs per level.
     cell_blocks: Vec<Vec<u32>>,
-    cell_block_n: Vec<Vec<f64>>,
+    cell_block_n: [Vec<Vec<f64>>; 2],
     /// Per run: its cell.
     run_cell: Vec<u32>,
-    n: f64,
+    n: [f64; 2],
 }
 
 /// Whether two codings of the same units have the same partition.
@@ -222,14 +224,22 @@ impl Structure {
         }
         let n_ps = ps_main.len();
         let n_cells = cell_ps.len();
-        let mut cell_n = vec![0.0; n_cells];
-        for &c in run_cell.iter().filter(|&&c| c != HELD_OUT) {
-            cell_n[c as usize] += 1.0;
-        }
-        let mut ps_n = vec![0.0; n_ps];
-        for (c, &p) in cell_ps.iter().enumerate() {
-            ps_n[p as usize] += cell_n[c];
-        }
+        let cell_n: [Vec<f64>; 2] = [0, 1].map(|t| {
+            let mut n = vec![0.0; n_cells];
+            for (run, &c) in data.runs.iter().zip(&run_cell) {
+                if c != HELD_OUT && !run.obs[t].missing {
+                    n[c as usize] += 1.0;
+                }
+            }
+            n
+        });
+        let ps_n: [Vec<f64>; 2] = [0, 1].map(|t| {
+            let mut n = vec![0.0; n_ps];
+            for (c, &p) in cell_ps.iter().enumerate() {
+                n[p as usize] += cell_n[t][c];
+            }
+            n
+        });
         // Param-set blocks.
         let mut ps_blocks: Vec<Vec<u32>> = (0..k)
             .map(|j| ps_main.iter().map(|m| m[j]).collect())
@@ -243,10 +253,12 @@ impl Structure {
             );
         }
         ps_blocks.push((0..n_ps as u32).collect());
-        let ps_block_n = ps_blocks
-            .iter()
-            .map(|lv| counts(lv, &ps_n, n_distinct(lv)))
-            .collect();
+        let ps_block_n = [0, 1].map(|t| {
+            ps_blocks
+                .iter()
+                .map(|lv| counts(lv, &ps_n[t], n_distinct(lv)))
+                .collect()
+        });
         // Cell blocks.
         let mut b = Vec::with_capacity(n_cells);
         let mut c = Vec::with_capacity(n_cells);
@@ -268,10 +280,13 @@ impl Structure {
         } else {
             vec![v]
         };
-        let cell_block_n = cell_blocks
-            .iter()
-            .map(|lv| counts(lv, &cell_n, n_distinct(lv)))
-            .collect();
+        let cell_block_n = [0, 1].map(|t| {
+            cell_blocks
+                .iter()
+                .map(|lv| counts(lv, &cell_n[t], n_distinct(lv)))
+                .collect()
+        });
+        let n = [0, 1].map(|t| cell_n[t].iter().sum::<f64>());
         Structure {
             levels,
             ps_n,
@@ -282,7 +297,7 @@ impl Structure {
             cell_blocks,
             cell_block_n,
             run_cell,
-            n: fitted().count() as f64,
+            n,
         }
     }
 
@@ -293,6 +308,8 @@ impl Structure {
 
 /// The state of one target's fit.
 struct State {
+    /// The target's index.
+    t: usize,
     mu: f64,
     eff: Vec<Vec<f64>>,
     tau2: Vec<f64>,
@@ -310,43 +327,47 @@ struct State {
     /// Censored runs: (run, cell, bound) and the current imputed value.
     censored: Vec<(u32, u32, f64)>,
     imputed: Vec<f64>,
-    /// No exact run in this target: imputations are capped (see
-    /// [`ALL_CENSORED_CAP`]).
-    all_censored: bool,
+    /// Per cell: whether it has an exact run of this target; censored runs
+    /// of cells without one are capped (see [`ALL_CENSORED_CAP`]).
+    has_exact: Vec<bool>,
 }
 
 /// The τ² of a block from the sums of its partial residuals (method of
 /// moments; ddof 1; one level: 1e-2).
 fn tau2_of(s: &[f64], n: &[f64], sigma2: f64) -> f64 {
-    let levels = s.len();
-    if levels == 1 {
+    // Levels without a run of this target do not count.
+    let m: Vec<(f64, f64)> = s
+        .iter()
+        .zip(n)
+        .filter(|(_, &n)| n > 0.0)
+        .map(|(s, &n)| (s / n, n))
+        .collect();
+    let levels = m.len();
+    if levels <= 1 {
         return TAU2_SINGLE_LEVEL;
     }
     let lf = levels as f64;
-    let mean_m = s.iter().zip(n).map(|(s, n)| s / n).sum::<f64>() / lf;
-    let var_m = s
-        .iter()
-        .zip(n)
-        .map(|(s, n)| (s / n - mean_m).powi(2))
-        .sum::<f64>()
-        / (lf - 1.0);
-    let noise = n.iter().map(|n| sigma2 / n).sum::<f64>() / lf;
+    let mean_m = m.iter().map(|(m, _)| m).sum::<f64>() / lf;
+    let var_m = m.iter().map(|(m, _)| (m - mean_m).powi(2)).sum::<f64>() / (lf - 1.0);
+    let noise = m.iter().map(|(_, n)| sigma2 / n).sum::<f64>() / lf;
     (var_m - noise).max(TAU2_MIN)
 }
 
 impl State {
     fn new(data: &HistoryData, st: &Structure, target: Target) -> State {
         let t = target.index();
-        let n_cells = st.cell_n.len();
+        let n_cells = st.cell_n[t].len();
+        // Cells without a run of this target keep shift 0 and empty sums.
         let mut shift = vec![f64::NAN; n_cells];
         let mut a_exact = vec![0.0; n_cells];
         let mut q_exact = vec![0.0; n_cells];
+        let mut has_exact = vec![false; n_cells];
         let mut censored = Vec::new();
         for (i, (run, &cell)) in data.runs.iter().zip(&st.run_cell).enumerate() {
-            if cell == HELD_OUT {
+            let o = run.obs[t];
+            if cell == HELD_OUT || o.missing {
                 continue;
             }
-            let o = run.obs[t];
             let c = cell as usize;
             if shift[c].is_nan() {
                 shift[c] = o.y;
@@ -354,34 +375,47 @@ impl State {
             if o.censored {
                 censored.push((i as u32, cell, o.y));
             } else {
+                has_exact[c] = true;
                 let dy = o.y - shift[c];
                 a_exact[c] += dy;
                 q_exact[c] += dy * dy;
             }
         }
+        for x in &mut shift {
+            if x.is_nan() {
+                *x = 0.0;
+            }
+        }
         let imputed = censored.iter().map(|&(_, _, b)| b).collect();
-        let all_censored = censored.len() as f64 == st.n;
         // Cold initialisation: mu = mean y (bounds for censored runs),
         // effects 0, σ² = max(floor, var y), τ² = 0.
-        let n = st.n;
+        let n = st.n[t];
         let ys = || {
             data.runs
                 .iter()
                 .zip(&st.run_cell)
-                .filter(|(_, &c)| c != HELD_OUT)
-                .map(|(r, _)| r.obs[t].y)
+                .filter(move |(r, &c)| c != HELD_OUT && !r.obs[t].missing)
+                .map(move |(r, _)| r.obs[t].y)
         };
-        let mean = ys().sum::<f64>() / n;
-        let var = ys().map(|y| (y - mean).powi(2)).sum::<f64>() / n;
+        let mean = if n > 0.0 { ys().sum::<f64>() / n } else { 0.0 };
+        let var = if n > 0.0 {
+            ys().map(|y| (y - mean).powi(2)).sum::<f64>() / n
+        } else {
+            0.0
+        };
         let n_blocks = st.n_blocks();
-        let mut eff: Vec<Vec<f64>> = st.ps_block_n.iter().map(|n| vec![0.0; n.len()]).collect();
-        eff.extend(st.cell_block_n.iter().map(|n| vec![0.0; n.len()]));
+        let mut eff: Vec<Vec<f64>> = st.ps_block_n[t]
+            .iter()
+            .map(|n| vec![0.0; n.len()])
+            .collect();
+        eff.extend(st.cell_block_n[t].iter().map(|n| vec![0.0; n.len()]));
         State {
+            t,
             mu: mean,
             eff,
             tau2: vec![0.0; n_blocks],
             sigma2: SIGMA2_FLOOR.max(var),
-            f_ps: vec![0.0; st.ps_n.len()],
+            f_ps: vec![0.0; st.ps_n[t].len()],
             g_cell: vec![0.0; n_cells],
             shift,
             a: a_exact.clone(),
@@ -389,7 +423,7 @@ impl State {
             a_exact,
             q_exact,
             censored,
-            all_censored,
+            has_exact,
             imputed,
         }
     }
@@ -434,8 +468,8 @@ impl State {
 
     /// Σ of the seen-level variances of the param-set blocks, per param set.
     fn ps_variances(&self, st: &Structure) -> Vec<f64> {
-        let mut out = vec![0.0; st.ps_n.len()];
-        for (b, (lv, n)) in st.ps_blocks.iter().zip(&st.ps_block_n).enumerate() {
+        let mut out = vec![0.0; st.ps_n[self.t].len()];
+        for (b, (lv, n)) in st.ps_blocks.iter().zip(&st.ps_block_n[self.t]).enumerate() {
             let pv: Vec<f64> = n
                 .iter()
                 .map(|&n| seen_variance(self.tau2[b], self.sigma2, n))
@@ -456,7 +490,11 @@ impl State {
         (0..upto)
             .map(|b| {
                 let l = st.cell_blocks[b][cell] as usize;
-                seen_variance(self.tau2[np + b], self.sigma2, st.cell_block_n[b][l])
+                seen_variance(
+                    self.tau2[np + b],
+                    self.sigma2,
+                    st.cell_block_n[self.t][b][l],
+                )
             })
             .sum()
     }
@@ -486,43 +524,49 @@ impl State {
                 let fitted = self.mu + self.f_ps[p] + self.g_cell[c];
                 let var = self.sigma2 + pv_ps[p] + self.cell_variance(st, c, true);
                 let sd = var.sqrt();
-                let mut y = fitted + sd * inverse_mills((bound - fitted) / sd);
-                if self.all_censored {
-                    y = y.min(bound + ALL_CENSORED_CAP.ln());
+                let a = (bound - fitted) / sd;
+                let mut y = fitted + sd * inverse_mills(a);
+                // EM: the second moment includes Var[y | y > bound].
+                let y_var = var * truncated_variance(a);
+                if !self.has_exact[c] {
+                    let cap = (bound + ALL_CENSORED_CAP.ln()).max(fitted);
+                    if y > cap {
+                        y = cap;
+                    }
                 }
                 self.imputed[k] = y;
                 let dy = y - self.shift[c];
                 self.a[c] += dy;
-                self.q[c] += dy * dy;
+                self.q[c] += dy * dy + y_var;
             }
         }
         // 2. mu = mean residual.
-        let n_cells = st.cell_n.len();
+        let n_cells = st.cell_n[self.t].len();
         let mut resid = vec![0.0; n_cells];
         let fill_resid = |resid: &mut [f64], s: &State| {
             for (c, r) in resid.iter_mut().enumerate() {
                 let o = s.mu + s.f_ps[st.cell_ps[c] as usize] + s.g_cell[c] - s.shift[c];
-                *r = s.a[c] - st.cell_n[c] * o;
+                *r = s.a[c] - st.cell_n[s.t][c] * o;
             }
         };
         fill_resid(&mut resid, self);
-        let d_mu = resid.iter().sum::<f64>() / st.n;
+        let d_mu = resid.iter().sum::<f64>() / st.n[self.t];
         self.mu += d_mu;
         delta = delta.max((self.mu - old_mu).abs());
-        for (r, n) in resid.iter_mut().zip(&st.cell_n) {
+        for (r, n) in resid.iter_mut().zip(&st.cell_n[self.t]) {
             *r -= n * d_mu;
         }
-        let mut resid_ps = vec![0.0; st.ps_n.len()];
+        let mut resid_ps = vec![0.0; st.ps_n[self.t].len()];
         for (c, r) in resid.iter().enumerate() {
             resid_ps[st.cell_ps[c] as usize] += r;
         }
         // 3. Param-set blocks.
         for b in 0..np {
             let lv = &st.ps_blocks[b];
-            let n = &st.ps_block_n[b];
+            let n = &st.ps_block_n[self.t][b];
             let mut s = vec![0.0; n.len()];
             for (p, &l) in lv.iter().enumerate() {
-                s[l as usize] += resid_ps[p] + st.ps_n[p] * self.eff[b][l as usize];
+                s[l as usize] += resid_ps[p] + st.ps_n[self.t][p] * self.eff[b][l as usize];
             }
             let tau2 = tau2_of(&s, n, self.sigma2);
             self.tau2[b] = tau2;
@@ -534,7 +578,7 @@ impl State {
             for (p, &l) in lv.iter().enumerate() {
                 let d = new[l as usize] - self.eff[b][l as usize];
                 self.f_ps[p] += d;
-                resid_ps[p] -= st.ps_n[p] * d;
+                resid_ps[p] -= st.ps_n[self.t][p] * d;
             }
             for (o, n) in self.eff[b].iter().zip(&new) {
                 delta = delta.max((n - o).abs());
@@ -543,11 +587,16 @@ impl State {
         }
         // 4. Cell blocks.
         fill_resid(&mut resid, self);
-        for (cb, (lv, n)) in st.cell_blocks.iter().zip(&st.cell_block_n).enumerate() {
+        for (cb, (lv, n)) in st
+            .cell_blocks
+            .iter()
+            .zip(&st.cell_block_n[self.t])
+            .enumerate()
+        {
             let b = np + cb;
             let mut s = vec![0.0; n.len()];
             for (c, &l) in lv.iter().enumerate() {
-                s[l as usize] += resid[c] + st.cell_n[c] * self.eff[b][l as usize];
+                s[l as usize] += resid[c] + st.cell_n[self.t][c] * self.eff[b][l as usize];
             }
             let tau2 = tau2_of(&s, n, self.sigma2);
             self.tau2[b] = tau2;
@@ -559,19 +608,60 @@ impl State {
             for (c, &l) in lv.iter().enumerate() {
                 let d = new[l as usize] - self.eff[b][l as usize];
                 self.g_cell[c] += d;
-                resid[c] -= st.cell_n[c] * d;
+                resid[c] -= st.cell_n[self.t][c] * d;
             }
             for (o, n) in self.eff[b].iter().zip(&new) {
                 delta = delta.max((n - o).abs());
             }
             self.eff[b] = new;
         }
+        // 4b. Recentring: moving a block's mean effect (over its levels with
+        // runs) into mu leaves every fitted value unchanged and lowers the
+        // block's penalty: an exact descent step along the direction that
+        // Gauss-Seidel resolves only slowly (mu against a block whose levels
+        // are far apart). The τ² estimates do not change either.
+        let mut shift_ps = 0.0;
+        let mut shift_cell = 0.0;
+        let all_n: Vec<&Vec<f64>> = st.ps_block_n[self.t]
+            .iter()
+            .chain(&st.cell_block_n[self.t])
+            .collect();
+        for (b, n) in all_n.iter().enumerate() {
+            let (sum, count) = self.eff[b]
+                .iter()
+                .zip(n.iter())
+                .filter(|(_, &n)| n > 0.0)
+                .fold((0.0, 0.0), |(s, c), (e, _)| (s + e, c + 1.0));
+            if count == 0.0 {
+                continue;
+            }
+            let m = sum / count;
+            for (e, &n) in self.eff[b].iter_mut().zip(n.iter()) {
+                if n > 0.0 {
+                    *e -= m;
+                }
+            }
+            self.mu += m;
+            if b < np {
+                shift_ps += m;
+            } else {
+                shift_cell += m;
+            }
+        }
+        for f in &mut self.f_ps {
+            *f -= shift_ps;
+        }
+        for g in &mut self.g_cell {
+            *g -= shift_cell;
+        }
         // 5. σ²: pooled within-cell variance with enough degrees of freedom,
         // else the variance of the residuals.
-        let df: f64 = st.cell_n.iter().map(|n| n - 1.0).sum();
+        let cn = &st.cell_n[self.t];
+        let df: f64 = cn.iter().filter(|&&n| n > 0.0).map(|n| n - 1.0).sum();
         let s2 = if df >= WITHIN_DF_MIN {
             (0..n_cells)
-                .map(|c| self.q[c] - self.a[c] * self.a[c] / st.cell_n[c])
+                .filter(|&c| cn[c] > 0.0)
+                .map(|c| self.q[c] - self.a[c] * self.a[c] / cn[c])
                 .sum::<f64>()
                 / df
         } else {
@@ -580,11 +670,11 @@ impl State {
             for c in 0..n_cells {
                 let o =
                     self.mu + self.f_ps[st.cell_ps[c] as usize] + self.g_cell[c] - self.shift[c];
-                sum += self.a[c] - st.cell_n[c] * o;
-                sq += self.q[c] - 2.0 * o * self.a[c] + st.cell_n[c] * o * o;
+                sum += self.a[c] - st.cell_n[self.t][c] * o;
+                sq += self.q[c] - 2.0 * o * self.a[c] + st.cell_n[self.t][c] * o * o;
             }
-            let mean = sum / st.n;
-            sq / st.n - mean * mean
+            let mean = sum / st.n[self.t];
+            sq / st.n[self.t] - mean * mean
         };
         self.sigma2 = SIGMA2_FLOOR.max(s2);
         delta
@@ -700,12 +790,13 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
         Target::ALL.map(one)
     };
     let (overhead_sum, overhead_n) = data.overhead_stats();
-    let block_n: Vec<Vec<f64>> = st
-        .ps_block_n
-        .iter()
-        .chain(&st.cell_block_n)
-        .cloned()
-        .collect();
+    let block_n: [Vec<Vec<f64>>; 2] = [0, 1].map(|t| {
+        st.ps_block_n[t]
+            .iter()
+            .chain(&st.cell_block_n[t])
+            .cloned()
+            .collect()
+    });
     let censored_cells = censored_cells(data, &st);
     let mut model = RuleModel {
         levels: st.levels,
@@ -729,9 +820,10 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
 }
 
 /// Per fitted cell with censored runs: the largest *unresolved* censoring
-/// bound per target. A bound is resolved when a later exact run of the same
-/// cell (by `at`) exceeded it: the kill was then a matter of that attempt's
-/// limit, and the floor would only ratchet limits up (review 2, N1).
+/// bound per target. A bound is resolved by any exact run of the same cell
+/// at the same time or later (by `at`), whatever its value: the kill was a
+/// matter of that attempt's limit or noise, and keeping the floor would
+/// only ratchet limits up (reviews 2 and 3, N1/O1).
 fn censored_cells(data: &HistoryData, st: &Structure) -> HashMap<(u32, u32, u32), CensoredCell> {
     let nb = st.cell_blocks.len();
     let key_of = |c: usize| {
@@ -754,10 +846,7 @@ fn censored_cells(data: &HistoryData, st: &Structure) -> HashMap<(u32, u32, u32)
             continue;
         }
         for t in 0..2 {
-            // A bound at the memory floor carries no information (an OOM
-            // kill below the run's own limit).
-            let informative = t == 0 || run.obs[t].y > crate::data::MEM_FLOOR_BYTES.ln();
-            if run.obs[t].censored && informative {
+            if run.obs[t].censored {
                 cens.entry(cell).or_default()[t].push((run.at, run.obs[t].y));
             }
         }
@@ -768,7 +857,7 @@ fn censored_cells(data: &HistoryData, st: &Structure) -> HashMap<(u32, u32, u32)
             continue;
         }
         for t in 0..2 {
-            if !run.obs[t].censored {
+            if !run.obs[t].censored && !run.obs[t].missing {
                 exact.entry(cell).or_default()[t].push((run.at, run.obs[t].y));
             }
         }
@@ -779,9 +868,7 @@ fn censored_cells(data: &HistoryData, st: &Structure) -> HashMap<(u32, u32, u32)
         let unresolved = |t: usize| -> Option<f64> {
             points[t]
                 .iter()
-                .filter(|(at, bound)| {
-                    !ex.is_some_and(|e| e[t].iter().any(|(a2, y)| a2 > at && y > bound))
-                })
+                .filter(|(at, _)| !ex.is_some_and(|e| e[t].iter().any(|(a2, _)| a2 >= at)))
                 .map(|&(_, bound)| bound.exp())
                 .reduce(f64::max)
         };
@@ -823,7 +910,9 @@ fn fit_target(
     let mut converged = false;
     let mut fitted = s.fitted_cells(st);
     let trace = std::env::var_os("SLS_FIT_TRACE").is_some();
-    while sweeps < opts.max_sweeps {
+    // A target without any observation (every run an OOM kill below its
+    // limit) keeps its initial state.
+    while sweeps < opts.max_sweeps && st.n[target.index()] > 0.0 {
         let param_delta = s.sweep(st);
         sweeps += 1;
         // Convergence is judged on the fitted values (what predictions use):
@@ -848,10 +937,9 @@ fn fit_target(
         }
     }
     let np = st.ps_blocks.len();
-    let blocks: Vec<BlockFit> = st
-        .ps_block_n
+    let blocks: Vec<BlockFit> = st.ps_block_n[target.index()]
         .iter()
-        .chain(&st.cell_block_n)
+        .chain(&st.cell_block_n[target.index()])
         .enumerate()
         .map(|(b, _)| BlockFit {
             tau2: s.tau2[b],
@@ -911,6 +999,9 @@ fn fit_target(
                 continue;
             }
             let o = run.obs[target.index()];
+            if o.missing {
+                continue;
+            }
             let y = if o.censored {
                 imputed[&(i as u32)]
             } else {

@@ -45,6 +45,9 @@ impl Target {
 pub struct Obs {
     pub y: f64,
     pub censored: bool,
+    /// No observation of this target (`y` is meaningless): the run is left
+    /// out of this target's fit.
+    pub missing: bool,
 }
 
 /// The log-scale observations of a record, or `None` if the record says
@@ -68,10 +71,17 @@ pub fn observations(
     let exact = |v: f64| Obs {
         y: v.ln(),
         censored: false,
+        missing: false,
     };
     let above = |v: f64| Obs {
         y: v.ln(),
         censored: true,
+        missing: false,
+    };
+    let missing = Obs {
+        y: 0.0,
+        censored: false,
+        missing: true,
     };
     match outcome {
         HistoryOutcome::Ok => Some([exact(wall), exact(peak)]),
@@ -79,12 +89,11 @@ pub fn observations(
         HistoryOutcome::MemLimit => Some([above(wall), above(peak.max(mem_limit_bytes as f64))]),
         // Plan §3.4: a kernel OOM kill says the run needed more than its own
         // limit only if its peak reached that limit. Otherwise the run gives
-        // no memory information: censored at the memory floor, which the
-        // Tobit E-step imputes as the fitted value (EM for a missing value).
+        // no memory observation at all.
         HistoryOutcome::OomKilled if peak >= mem_limit_bytes as f64 => {
             Some([above(wall), above(peak.max(mem_limit_bytes as f64))])
         }
-        HistoryOutcome::OomKilled => Some([above(wall), above(MEM_FLOOR_BYTES)]),
+        HistoryOutcome::OomKilled => Some([above(wall), missing]),
         HistoryOutcome::Interrupted => Some([above(wall), above(peak)]),
         HistoryOutcome::Error => None,
     }

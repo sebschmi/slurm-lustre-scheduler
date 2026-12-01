@@ -449,7 +449,9 @@ impl ModelPrediction {
 pub struct RuleModel {
     pub(crate) levels: Levels,
     /// Runs per level of every block (the same for both targets).
-    pub(crate) block_n: Vec<Vec<f64>>,
+    /// Runs per level of every block, per target (they differ only when a
+    /// run lacks a target, an OOM kill below its limit).
+    pub(crate) block_n: [Vec<Vec<f64>>; 2],
     pub(crate) targets: [TargetFit; 2],
     /// Version hash → first seen.
     pub(crate) first_seen: HashMap<String, f64>,
@@ -484,8 +486,8 @@ impl RuleModel {
         let levels = self.levels.query(&f);
         let fg = f.factor_group.unwrap_or("");
         let v_block = self.levels.v_block();
-        let one = |t: &TargetFit| {
-            let (mut mu, mut var) = t.without_v(&self.block_n, &levels, v_block);
+        let one = |t: &TargetFit, block_n: &[Vec<f64>]| {
+            let (mut mu, mut var) = t.without_v(block_n, &levels, v_block);
             if let Some(c) = t.calibration(f.version_hash, fg) {
                 let (d, dv) = c.state.unwrap_or_else(|| t.calibration_state(c));
                 mu += d;
@@ -493,7 +495,7 @@ impl RuleModel {
             } else if let Some(l) = levels[v_block] {
                 let block = &t.blocks[v_block];
                 mu += block.eff[l as usize];
-                var += seen_variance(block.tau2, t.sigma2, self.block_n[v_block][l as usize]);
+                var += seen_variance(block.tau2, t.sigma2, block_n[v_block][l as usize]);
             } else {
                 var += t.tau2_v;
             }
@@ -510,8 +512,8 @@ impl RuleModel {
             .zip(levels[v_block])
             .and_then(|((p, i), v)| self.censored_cells.get(&(p, i, v)));
         ModelPrediction {
-            time: one(&self.targets[0]),
-            mem: one(&self.targets[1]),
+            time: one(&self.targets[0], &self.block_n[0]),
+            mem: one(&self.targets[1], &self.block_n[1]),
             time_floor: cell.and_then(|c| c.time).map(|t| t * CENSORED_FLOOR_FACTOR),
             mem_floor: cell.and_then(|c| c.mem).map(|m| m * CENSORED_FLOOR_FACTOR),
         }
@@ -556,7 +558,10 @@ impl RuleModel {
         let levels = self.levels.query(f);
         let fg = f.factor_group.unwrap_or("");
         let mut any = false;
-        for (t, o) in self.targets.iter_mut().zip(obs) {
+        for ((t, o), block_n) in self.targets.iter_mut().zip(obs).zip(&self.block_n) {
+            if o.missing {
+                continue;
+            }
             let pos = t
                 .calibrations
                 .iter()
@@ -564,7 +569,7 @@ impl RuleModel {
             if pos.is_none() && levels[v_block].is_some() {
                 continue;
             }
-            let (mu, var) = t.without_v(&self.block_n, &levels, v_block);
+            let (mu, var) = t.without_v(block_n, &levels, v_block);
             let pos = pos.unwrap_or_else(|| {
                 t.calibrations.push(Calibration::new(f.version_hash, fg));
                 t.calibrations.len() - 1
@@ -682,6 +687,9 @@ struct Wire {
     overhead_sum: f64,
     overhead_n: u64,
     block_n: Vec<Vec<f64>>,
+    /// Only if it differs from `block_n`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    block_n_mem: Option<Vec<Vec<f64>>>,
     censored_cells: Vec<CensoredCell>,
     time: TargetFit,
     mem: TargetFit,
@@ -725,7 +733,8 @@ impl RuleModel {
             first_seen,
             overhead_sum: self.overhead_sum,
             overhead_n: self.overhead_n,
-            block_n: self.block_n.clone(),
+            block_n: self.block_n[0].clone(),
+            block_n_mem: (self.block_n[1] != self.block_n[0]).then(|| self.block_n[1].clone()),
             censored_cells: {
                 let mut cells: Vec<CensoredCell> = self.censored_cells.values().cloned().collect();
                 cells.sort_by_key(|c| (c.param_set, c.input, c.version));
@@ -771,7 +780,10 @@ impl RuleModel {
             v: Dict::from_keys(wire.v),
         };
         let mut model = RuleModel {
-            block_n: wire.block_n,
+            block_n: {
+                let mem = wire.block_n_mem.unwrap_or_else(|| wire.block_n.clone());
+                [wire.block_n, mem]
+            },
             censored_cells: wire
                 .censored_cells
                 .into_iter()
@@ -805,8 +817,10 @@ impl RuleModel {
             sizes.extend([l.inputs.len(), l.c.len(), l.d.len()]);
         }
         sizes.push(l.v.len());
-        if self.block_n.len() != sizes.len()
-            || self.block_n.iter().zip(&sizes).any(|(n, &s)| n.len() != s)
+        if self
+            .block_n
+            .iter()
+            .any(|bn| bn.len() != sizes.len() || bn.iter().zip(&sizes).any(|(n, &s)| n.len() != s))
         {
             return Err("block counts do not match the dictionaries".into());
         }
