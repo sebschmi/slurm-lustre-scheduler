@@ -1,0 +1,13 @@
+[package]
+name = "sls-predict"
+description = "Resource prediction from the run history: model fit, quantiles, retry escalation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true
