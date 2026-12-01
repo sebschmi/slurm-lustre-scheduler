@@ -18,7 +18,7 @@ Use this for example in your snakemake pipeline to reduce pressure on slurm's da
 
 * `crates/`: the Rust binary `slurm-lustre-scheduler` (worker and planner) and its libraries.
 * `python/snakemake_executor_plugin_slurm_lustre/`: the Snakemake executor plugin `slurm-lustre`.
-* `docs/plan.md`: the implementation plan; `docs/requirements.md`: the requirements checklist.
+* `docs/plan.md`: the implementation plan; `docs/requirements/`: the requirements checklist, one file per part.
 
 ## Build and test
 
