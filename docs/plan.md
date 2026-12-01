@@ -1,10 +1,10 @@
 # Implementation plan: slurm-lustre-scheduler
 
-Status: **v11** = v9 + Sebastian's answers to Q1–Q8 (#3, 2026-12-01). v9 = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
+Status: **v12** = v9 + Sebastian's answers to Q1–Q10 and A1 (Q9: the worker does not retry tasks itself; retries stay in `plan`, revisit after the pilot) (#3, 2026-12-01). v9 = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
 
 The plan does not change any agreed decision:
 - Where the design is silent, the plan makes a choice, marked **[plan choice]**.
-- Where a design question to Sebastian is pending (#3 Q1–Q9, #5 Q10), the plan uses the recommended option as a provisional default, implemented as a setting, marked **[Qn provisional]**. Parts whose behaviour depends on an open question are implemented and reviewed, but their PR says which defaults are provisional. Sebastian's answer may change a default, not the structure.
+- Where a design question to Sebastian is pending (all answered by 2026-12-01 except the interpretations I1–I3), the plan uses the recommended option as a provisional default, implemented as a setting, marked **[Qn provisional]**. Parts whose behaviour depends on an open question are implemented and reviewed, but their PR says which defaults are provisional. Sebastian's answer may change a default, not the structure.
 - Interpretations of ambiguous design sentences are marked **[interpretation]** and listed in #4/#5.
 
 ## 0. Names and repo layout
@@ -86,7 +86,7 @@ Only then is the inbox drained.
    - Every other job enters the conflict map (§4.3) and the held set, and `plan` gets an `add`.
 2. **Slurm poll**, at most every `slurm_poll_interval` (default 60 s). Run one `squeue --me --noheader -o '%i|%j|%T|%r'` and filter in the plugin on the name prefix `sls-<run-id>-` and on adopted workers' names (R1).
    - A submitted worker that is not listed has ended.
-   - A pending reason in `fatal_pending_reasons` (default `BadConstraints`, `PartitionConfig`, `QOSMax*PerJob*`; these can never resolve) → tombstone the worker, `scancel` it, and report its jobs as errors only once the worker has left squeue [owner acknowledgement requested in #6, since D19 said "never a failure"] (U1, U6).
+   - A pending reason in `fatal_pending_reasons` (default `BadConstraints`, `PartitionConfig`, `QOSMax*PerJob*`; these can never resolve) is fatal [A1 answered 2026-12-01: fatal "for now"], but only after it was seen on at least 2 consecutive polls spanning at least `fatal_pending_min_s` (default 300 s), because Slurm may show such reasons only temporarily. Then the plugin tombstones the worker, `scancel`s it, and reports its jobs as errors once the worker has left squeue. It logs the cancellation at error level in the Snakemake log AND as a `cancelled` event in the run index: the exact pending reason as squeue reported it (and sacct's, if queried), the Slurm job id, the worker name, how long the job had been pending (first and last time the reason was seen), and the affected Snakemake jobs (rule + wildcards / job ids), so that a wrong cancel can be traced.
    - Any other pending reason only means the worker is waiting. That includes `ReqNodeNotAvail`, which appears for maintenance reservations and drained nodes (S5). A reason that persists for more than 1 h is logged once as a warning.
 3. **Collect** each ended worker once (§3.4).
    - Run one batched `sacct --jobs=<ids> -X` for diagnostics.
@@ -414,7 +414,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
     - The worker-level `admission_mem_bytes` = the simulated peak P ≤ C, a whole number of MiB. P is exact for first-fit. `admission_cores` likewise. Both are returned by `pack` (U7) and written into `batch.json`.
     - The actual `worker_overhead` is computed from P and the task count, and is used only for `--mem`.
     - `--mem` = P + `worker_overhead`, emitted in MiB (Slurm's G is GiB), at most 500 GiB (U9).
-- **`max_tasks_per_worker`** [Q10 provisional, default 2000] (R18).
+- **`max_tasks_per_worker`** default 2000 [Q10 answered 2026-12-01] (R18).
 - **Walltime.**
   - Normal workers: makespan × slack + 360 s, rounded up to whole minutes.
   - Long runs: kill limit + grace + 60 s, capped at `max_walltime` (11 h 30 min) [Q7 answered 2026-12-01: option (i)]; a run that hits the cap is reported as an error with a clear message.
