@@ -124,6 +124,38 @@ impl Predictor {
         added
     }
 
+    /// Installs a rule's stored history that was read and indexed off this
+    /// thread (the start-up of `plan --serve`): `data` (its rule is
+    /// `data.rule()`) becomes the rule's data, plus the records observed so
+    /// far, which stay queued for replay onto the next fit. Returns the
+    /// number of usable runs added. Use it once per rule, before the first
+    /// fit; otherwise [`Predictor::add_history`].
+    pub fn add_history_data(&mut self, mut data: HistoryData) -> usize {
+        let st = self.state(data.rule());
+        let before = st.data.len();
+        for r in &st.recent {
+            data.add(r);
+        }
+        let added = data.len().saturating_sub(before);
+        st.data = Arc::new(data);
+        st.generation += 1;
+        added
+    }
+
+    /// Installs a model restored off this thread
+    /// ([`RuleModel::from_snapshot`]) if the rule has no model yet; the
+    /// records observed so far are replayed onto it. Returns whether it was
+    /// installed.
+    pub fn install_snapshot_model(&mut self, rule: &str, mut model: RuleModel) -> bool {
+        let st = self.state(rule);
+        if st.model.is_some() {
+            return false;
+        }
+        model.observe(st.recent.iter());
+        st.model = Some(Arc::new(model));
+        true
+    }
+
     /// New records while running (`observe`): added to the data, and each
     /// rule's current model takes them into its version calibration at
     /// once (one refresh per rule and call: pass batches). Returns the rules

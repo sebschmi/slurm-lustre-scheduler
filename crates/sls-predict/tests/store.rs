@@ -287,3 +287,65 @@ fn import_refuses_undated_versions_and_skips_repeated_data() {
     assert_eq!(w[0].1, None);
     assert_eq!(read_rule_history(&dir.path().join("align"), &[]).0.len(), 2);
 }
+
+/// `plan --serve` reads the history and restores the snapshot off its main
+/// thread: the prebuilt data and model are installed with the records
+/// observed meanwhile (P5).
+#[test]
+fn history_and_snapshot_built_off_thread() {
+    let mut rng = Rng(5);
+    let recs: Vec<HistoryRecord> = (0..200)
+        .map(|i| {
+            let a = rng.below(2);
+            record(
+                i,
+                &[("a", &format!("a{a}"))],
+                None,
+                "v1",
+                1.0,
+                (1.0 + a as f64 + 0.1 * rng.normal()).exp(),
+                1 << 22,
+            )
+        })
+        .collect();
+    let mut reference = Predictor::new(PredictSettings::default());
+    reference.add_history(&recs);
+    reference.fit_all(FitOptions::default());
+    let snap = reference.snapshot("r", 1.0).unwrap();
+
+    let mut p = Predictor::new(PredictSettings::default());
+    // Observed before the history arrives (one of them also in the history).
+    let observed = vec![recs[0].clone(), {
+        let mut r = record(500, &[("a", "a0")], None, "v1", 1.0, 3.0, 1 << 22);
+        r.task_id = sls_schema::TaskId::new(500, 1);
+        r
+    }];
+    p.observe(&observed);
+    let model = sls_predict::RuleModel::from_snapshot(&snap).unwrap();
+    assert!(p.install_snapshot_model("r", model.clone()));
+    assert!(!p.predict(&features(&recs[0])).cold_start);
+    // A second snapshot does not replace an installed model.
+    assert!(!p.install_snapshot_model("r", model));
+    let mut data = sls_predict::HistoryData::new("r");
+    data.extend(&recs);
+    assert_eq!(p.add_history_data(data), 199);
+    assert_eq!(p.version_runs("r", "v1", None), 201);
+    p.fit_all(FitOptions::default());
+    let mut all = Predictor::new(PredictSettings::default());
+    all.add_history(recs.iter().chain(&observed[1..]));
+    all.fit_all(FitOptions::default());
+    // The same data: the same fit (up to the convergence tolerance; this
+    // one was warm-started from the snapshot).
+    let (a, b) = (
+        p.predict(&features(&recs[0])),
+        all.predict(&features(&recs[0])),
+    );
+    assert!(
+        (a.time.mean / b.time.mean - 1.0).abs() < 1e-4,
+        "{a:?} vs {b:?}"
+    );
+    assert!(
+        (a.mem.mean / b.mem.mean - 1.0).abs() < 1e-4,
+        "{a:?} vs {b:?}"
+    );
+}
