@@ -135,6 +135,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sls-admission"
+version = "0.1.0"
+dependencies = [
+ "sls-schema",
+]
+
+[[package]]
 name = "sls-pack"
 version = "0.1.0"
 

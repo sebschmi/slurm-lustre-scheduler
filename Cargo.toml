@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sls-schema",
+    "crates/sls-admission",
     "crates/sls-worker",
     "crates/sls-predict",
     "crates/sls-pack",
@@ -20,6 +21,7 @@ repository = "https://github.com/sebschmi/slurm-lustre-scheduler"
 [workspace.dependencies]
 clap = { version = "4.5", features = ["derive"] }
 sls-schema = { path = "crates/sls-schema" }
+sls-admission = { path = "crates/sls-admission" }
 sls-worker = { path = "crates/sls-worker" }
 sls-predict = { path = "crates/sls-predict" }
 sls-pack = { path = "crates/sls-pack" }
