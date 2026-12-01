@@ -4,6 +4,7 @@ description = "Resource prediction from the run history: model fit, quantiles, r
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 publish = false
 
