@@ -18,6 +18,9 @@ pub struct Manifest {
     file: File,
     dirty: Arc<AtomicBool>,
     stop: Arc<(Mutex<bool>, Condvar)>,
+    /// A previous line may be incomplete: start the next write with `\n`,
+    /// so a torn fragment never swallows it.
+    torn: std::cell::Cell<bool>,
 }
 
 impl Manifest {
@@ -61,29 +64,47 @@ impl Manifest {
                     }
                 })?;
         }
-        Ok(Manifest { file, dirty, stop })
+        Ok(Manifest {
+            file,
+            dirty,
+            stop,
+            torn: std::cell::Cell::new(false),
+        })
     }
 
     /// Appends one line with a single `write()`. The worker created the
-    /// file and is its only writer, so (unlike `append_line`) there is no
-    /// torn fragment of another writer to check for.
+    /// file and is its only writer, so it needs no `fstat` per line as
+    /// `append_line` does: it remembers itself whether a write was short
+    /// (K4). The remainder of a short write is retried; if that fails too,
+    /// the next line starts with `\n`.
     pub fn write(&self, line: &ManifestLine) {
-        let bytes = match to_line(line) {
+        let mut bytes = match to_line(line) {
             Ok(bytes) => bytes,
             Err(e) => {
                 crate::log(&format!("manifest: invalid line {line:?}: {e}"));
                 return;
             }
         };
-        match (&self.file).write(&bytes) {
-            Ok(n) if n == bytes.len() => {}
-            Ok(n) => crate::log(&format!(
-                "manifest: short write ({n} of {} bytes)",
-                bytes.len()
-            )),
-            Err(e) => crate::log(&format!("manifest write failed: {e}")),
+        if self.torn.get() {
+            bytes.insert(0, b'\n');
         }
         self.dirty.store(true, Ordering::SeqCst);
+        let mut rest = &bytes[..];
+        while !rest.is_empty() {
+            match (&self.file).write(rest) {
+                Ok(0) => break,
+                Ok(n) => rest = &rest[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    crate::log(&format!("manifest write failed: {e}"));
+                    break;
+                }
+            }
+            if !rest.is_empty() {
+                crate::log(&format!("manifest: short write, {} bytes left", rest.len()));
+            }
+        }
+        self.torn.set(!rest.is_empty());
     }
 
     /// fsyncs now.
