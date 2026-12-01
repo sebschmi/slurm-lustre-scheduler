@@ -18,8 +18,12 @@
 //!    calibration (rule 5) are *pending* until the sample is drawn: they are
 //!    packable (their age counts) but no other rule packs them; once the
 //!    sample is drawn, the sample is packed at once into one short worker
-//!    (Q3; split only if it does not fit one worker) and the rest of the
-//!    group *waits* (not packable) until the calibration is done;
+//!    (Q3: one wave, every sample task starts at once; split only past
+//!    the core and memory caps; fallback sample tasks one per worker) and
+//!    the rest of the group *waits* (not packable) until the calibration
+//!    is done: the sample is collected, `calibration_max_wait` passed, or
+//!    the history shows the group needs no calibration (any sampling
+//!    group; the sample tasks keep running);
 //! 3. draws the sample of a pending group when its oldest packable age
 //!    reaches `hold_time`, or when rule 3 holds (`calibration_sampled`). A
 //!    group whose need is still unknown (its history is being read) is
@@ -107,10 +111,6 @@ enum Group {
         sample: Vec<TaskId>,
         outstanding: BTreeSet<TaskId>,
         started_at: f64,
-        /// Drawn because the need was assumed (history not read in time):
-        /// done as soon as the history shows the group needs none. Not
-        /// part of the replay (it is a co-process timing detail).
-        assumed: bool,
     },
     Done,
 }
@@ -349,7 +349,6 @@ impl Planner {
                     sample: g.sample.clone(),
                     outstanding: g.outstanding.iter().cloned().collect(),
                     started_at: g.started_at,
-                    assumed: false,
                 },
                 CalibrationState::Done => Group::Done,
             };
@@ -445,6 +444,7 @@ impl Planner {
         &self,
         ids: &[&'a TaskId],
         shell_cores: Cores,
+        fallback_per_worker: usize,
     ) -> Vec<(Planned, Vec<&'a TaskId>)> {
         fn split<'a>(mut w: Planned, ids: &[&'a TaskId]) -> (Planned, Vec<&'a TaskId>) {
             let mine = w.tasks.iter().map(|&i| ids[i]).collect();
@@ -481,10 +481,7 @@ impl Planner {
                     .iter()
                     .map(|id| Self::item(&self.tasks[*id]))
                     .collect();
-                for w in self
-                    .pack
-                    .pack(&items, Cores::Largest, self.pack.fallback_tasks_per_worker)
-                {
+                for w in self.pack.pack(&items, Cores::Largest, fallback_per_worker) {
                     out.push(split(w, &group));
                 }
             }
@@ -535,14 +532,16 @@ impl Planner {
                 outstanding,
                 started_at,
                 sample,
-                assumed,
             } = g
             {
                 let timed_out = now >= *started_at + hold.calibration_max_wait_s;
                 let left = outstanding.iter().filter(|id| !stalled(id)).count();
                 let key = (rule.clone(), version_hash.clone(), factor_group.clone());
-                let not_needed = *assumed
-                    && oracle.needs_calibration(&key, hold.calibration_runs) == Some(false);
+                // The history shows enough runs (e.g. it was read only after
+                // the need was assumed): done; a pure function of the
+                // replayed state, so a restarted co-process agrees.
+                let not_needed =
+                    oracle.needs_calibration(&key, hold.calibration_runs) == Some(false);
                 if left == 0 || timed_out || not_needed {
                     out.messages.push((
                         Level::Info,
@@ -636,7 +635,7 @@ impl Planner {
                 }
             }
         }
-        let mut drawn: Vec<(GroupKey, Vec<TaskId>, bool)> = Vec::new();
+        let mut drawn: Vec<(GroupKey, Vec<TaskId>)> = Vec::new();
         for (key, members) in pending {
             let need = needs.get(&key).copied().flatten();
             if need == Some(false) {
@@ -662,10 +661,10 @@ impl Planner {
                 let mut ids: Vec<&TaskId> = members.iter().map(|m| m.0).collect();
                 ids.sort_by_key(|id| (shuffle_key(id), (*id).clone()));
                 ids.truncate(hold.calibration_runs as usize);
-                drawn.push((key, ids.into_iter().cloned().collect(), need.is_none()));
+                drawn.push((key, ids.into_iter().cloned().collect()));
             }
         }
-        for (key, mut sample, assumed) in drawn {
+        for (key, mut sample) in drawn {
             sample.sort();
             out.messages.push((
                 Level::Debug,
@@ -704,7 +703,6 @@ impl Planner {
                     outstanding: sample.iter().cloned().collect(),
                     sample,
                     started_at: now,
-                    assumed,
                 },
             );
         }
@@ -727,7 +725,8 @@ impl Planner {
             workers.push(self.worker(w, &[id], PackReason::LongRun));
         }
         let sample = packable(Class::Sample);
-        for (w, ids) in self.pack_pool(&sample, Cores::OneWave) {
+        // Fallback sample tasks one per worker, so each one is short.
+        for (w, ids) in self.pack_pool(&sample, Cores::OneWave, 1) {
             workers.push(self.worker(w, &ids, PackReason::Calibration));
         }
         let normal = packable(Class::Normal);
@@ -737,7 +736,8 @@ impl Planner {
                 .filter_map(|id| self.tasks[*id].packable_since)
                 .fold(f64::INFINITY, f64::min);
             let rule2 = now - oldest >= hold.hold_time_s;
-            let planned = self.pack_pool(&normal, Cores::Shape);
+            let planned =
+                self.pack_pool(&normal, Cores::Shape, self.pack.fallback_tasks_per_worker);
             let (fb, shell): (Vec<_>, Vec<_>) = planned
                 .into_iter()
                 .partition(|(_, ids)| self.tasks[ids[0]].task.flags.fallback);

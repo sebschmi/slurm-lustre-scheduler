@@ -953,7 +953,7 @@ fn assumed_calibration_ends_when_the_history_says_none_is_needed() {
         .state_changes
         .iter()
         .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
-    // A sample drawn on a known need is not ended that way.
+    // Any sampling group ends that way (also one drawn on a known need).
     let mut p = planner_with(|s| s.calibration_runs = 2);
     for n in 0..4 {
         add(&mut p, n, 1, 60.0);
@@ -961,10 +961,69 @@ fn assumed_calibration_ends_when_the_history_says_none_is_needed() {
     p.pack(T0, &BUSY, false, &CAL);
     p.pack(T0 + 30.0, &BUSY, false, &CAL);
     let out = p.pack(T0 + 31.0, &IDLE, true, &NO_CAL);
-    assert!(!out
+    assert!(out
         .state_changes
         .iter()
         .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
+}
+
+/// N3-1: a sample drawn on an assumed need, replayed into a fresh
+/// co-process, ends the same way as in the original.
+#[test]
+fn assumed_sample_replays_exactly() {
+    let s = {
+        let mut s = settings();
+        s.calibration_runs = 2;
+        s
+    };
+    let mut p = Planner::new(&s);
+    let mut mirror = Mirror::default();
+    for n in 0..5 {
+        let mut t = task(n, "r0", 1);
+        t.features.params = vec![("planned".into(), "60".into())];
+        mirror
+            .tasks
+            .insert(t.task_id.clone(), (t.clone(), HeldState::Held));
+        p.add(t.clone(), predict(&t));
+    }
+    let unknown = FixedOracle(None);
+    mirror.apply(&p.pack(T0, &BUSY, false, &unknown));
+    let out = p.pack(T0 + 30.0, &BUSY, false, &unknown);
+    assert_eq!(reasons(&out), [PackReason::Calibration]);
+    mirror.apply(&out);
+    let mut q = mirror.replay(&s, &predict);
+    assert_eq!(q.calibration_groups(), p.calibration_groups());
+    let a = p.pack(T0 + 31.0, &IDLE, true, &NO_CAL);
+    let b = q.pack(T0 + 31.0, &IDLE, true, &NO_CAL);
+    assert_eq!(a.workers, b.workers);
+    assert_eq!(a.state_changes, b.state_changes);
+    assert!(a
+        .state_changes
+        .iter()
+        .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
+    assert_eq!(packed_ids(&a).len(), 3);
+}
+
+/// N3-2: fallback sample tasks go one per worker, whatever
+/// `fallback_tasks_per_worker` says.
+#[test]
+fn fallback_sample_tasks_one_per_worker() {
+    let mut p = planner_with(|s| {
+        s.calibration_runs = 3;
+        s.fallback_tasks_per_worker = 5;
+    });
+    for n in 0..3 {
+        let mut t = task(n, "report", 1);
+        t.flags.fallback = true;
+        p.add(t, prediction(60.0, MIB));
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    let out = p.pack(T0 + 30.0, &BUSY, false, &CAL);
+    assert_eq!(out.workers.len(), 3);
+    assert!(out
+        .workers
+        .iter()
+        .all(|w| w.tasks.len() == 1 && w.reason == PackReason::Calibration));
 }
 
 /// R2-1: the sample worker is short: one wave, all sample tasks at once.
