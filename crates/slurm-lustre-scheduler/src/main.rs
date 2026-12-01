@@ -69,6 +69,9 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match &cli.command {
         Command::Check { file } => check(file),
+        Command::Run { worker_dir } => {
+            ExitCode::from(u8::try_from(sls_worker::run(worker_dir)).unwrap_or(1))
+        }
         _ => {
             eprintln!(
                 "slurm-lustre-scheduler {}: not implemented yet",
