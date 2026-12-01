@@ -476,7 +476,9 @@ pub enum PlanRequest {
         task_ids: Vec<TaskId>,
     },
     /// These tasks were collected (whatever their outcome); rule 5 counts
-    /// collected sample tasks. Sent for every collected task.
+    /// collected sample tasks. Sent for every collected task of this run
+    /// only: orphans of dead runs are reported through `observe`, because
+    /// task ids are not unique across runs.
     Collected {
         id: u64,
         task_ids: Vec<TaskId>,
@@ -693,6 +695,12 @@ impl Validate for PlanSettings {
         check_seconds("term_lead_s", self.term_lead_s)?;
         check_quantile("time_quantile", self.time_quantile)?;
         check_quantile("mem_quantile", self.mem_quantile)?;
+        for shape in &self.shapes {
+            check_whole_mib("shapes.mem_bytes", shape.mem_bytes)?;
+        }
+        check_whole_mib("max_worker_mem_bytes", self.max_worker_mem_bytes)?;
+        check_whole_mib("mem_floor_bytes", self.mem_floor_bytes)?;
+        check_whole_mib("default_mem_bytes", self.default_mem_bytes)?;
         check_seconds("time_floor_s", self.time_floor_s)?;
         check_seconds("calibration_max_wait_s", self.calibration_max_wait_s)?;
         check_positive_seconds("cold_start_runtime_s", self.cold_start_runtime_s)

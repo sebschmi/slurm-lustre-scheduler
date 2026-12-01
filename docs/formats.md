@@ -17,7 +17,7 @@ Every file and stream that slurm-lustre-scheduler reads or writes (plan §2, §3
 - **Identifiers.**
   - run id: UTC start time and 64 random bits, `20261201T143005Z-0123456789abcdef` (W4);
   - worker name (= Slurm job name): `sls-<run-id>-<seq>`;
-  - task id: `<snakemake jobid>-<try>`; the try starts at 1 and is incremented each time the plugin packs the job into a new worker, so a task id names one placement of a job in one worker;
+  - task id: `<snakemake jobid>-<try>`; the try starts at 1 and is incremented only when the job is added to `plan` again after a worker that may have run it (for example when a task is re-held at collection). A task released after an abandoned worker keeps its id, since no task can have run there. Task ids are unique within a run, not across runs;
   - Slurm job id: decimal.
 - **Error kinds** (Rust `ErrorKind`, Python `FormatError.kind`): `json`, `format`, `version`, `schema`, `semantic`, `io`. The invalid fixtures are grouped by them.
 
@@ -96,14 +96,14 @@ JSON lines; every request has an `id` and gets exactly one reply with the same `
 | `calibration` | `groups[] {rule, version_hash, factor_group?, state, sample, outstanding, started_at}` (replay; `outstanding` ⊆ `sample` are the sample tasks not collected yet) | `ack` |
 | `pack` | `now`, `running {pending, running}`, `inbox_quiet` | `pack {workers[] {cores, mem_bytes, admission_cores, admission_mem_bytes, walltime_s, reason, tasks[] {task_id, time_limit_s, mem_limit_bytes, admission_mem_bytes, planned_time_s, order}}, changed_predictions[], model_token, state_changes[]}` |
 | `submitted` | `task_ids` | `ack` |
-| `collected` | `task_ids`: collected tasks, whatever their outcome; sent for every collected task (rule 5 counts collected sample tasks) | `ack` |
+| `collected` | `task_ids`: collected tasks, whatever their outcome; sent for every collected task of **this run** (rule 5 counts collected sample tasks). Orphans of dead runs are reported only through `observe`, because task ids are not unique across runs | `ack` |
 | `release` | `task_ids`, `not_before?` | `release {unknown}` |
 | `predict` | `features`, `escalated?` | `predict {prediction}` |
 | `shutdown` | | `ack` |
 
 `state_changes` (tag `change`) let the plugin keep its replay mirror without re-implementing the holding rules: `calibration_sampled {rule, version_hash, factor_group?, sample, started_at}`, `calibration_done {rule, version_hash, factor_group?, at}`, `packable_since {task_id, packable_since?}` (absent: no longer packable). The Python `ReplayMirror` applies them, tracks `outstanding` from the plugin's `collected` sends (`ReplayMirror.collected`), and rebuilds the `calibration` replay request.
 
-A failed request gets `error {id?, message}` (`id` absent if the line was unreadable). A `prediction` has `time_limit_s`, `mem_limit_bytes`, `planned_time_s`, `admission_mem_bytes`, `time` and `mem` (`{mean, median, sd_log}`), `cold_start`.
+After the `hello` exchange, a failed request gets `error {id?, message}` (`id` absent if the line was unreadable). A failed `hello` gets no reply line: the server reports it on stderr and exits non-zero. So the plugin validates its settings (with the same rules as the server) before it sends them. The memory settings (`shapes[].mem_bytes`, `max_worker_mem_bytes`, `mem_floor_bytes`, `default_mem_bytes`) are whole MiB. A `prediction` has `time_limit_s`, `mem_limit_bytes`, `planned_time_s`, `admission_mem_bytes`, `time` and `mem` (`{mean, median, sd_log}`), `cold_start`.
 
 ## Changing a format
 

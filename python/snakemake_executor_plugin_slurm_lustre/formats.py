@@ -208,7 +208,9 @@ class WorkerName(_CheckedStr):
 
 class TaskId(_CheckedStr):
     """``<snakemake jobid>-<try>``: the try starts at 1 and is incremented
-    each time the plugin packs the job into a new worker."""
+    only when the job is added to ``plan`` again after a worker that may have
+    run it (e.g. re-held at collection); a task released after an abandoned
+    worker keeps its id. Unique within a run, not across runs."""
 
     PATTERN = f"^{_DECIMAL}-[1-9][0-9]*$"
     WHAT = "task id (<snakemake jobid>-<try>, try >= 1)"
@@ -1157,6 +1159,11 @@ class PlanSettings(_Record):
         _seconds("term_lead_s", self.term_lead_s)
         _quantile("time_quantile", self.time_quantile)
         _quantile("mem_quantile", self.mem_quantile)
+        for shape in self.shapes:
+            _whole_mib("shapes.mem_bytes", shape.mem_bytes)
+        _whole_mib("max_worker_mem_bytes", self.max_worker_mem_bytes)
+        _whole_mib("mem_floor_bytes", self.mem_floor_bytes)
+        _whole_mib("default_mem_bytes", self.default_mem_bytes)
         _seconds("time_floor_s", self.time_floor_s)
         _seconds("calibration_max_wait_s", self.calibration_max_wait_s)
         _positive_seconds("cold_start_runtime_s", self.cold_start_runtime_s)
