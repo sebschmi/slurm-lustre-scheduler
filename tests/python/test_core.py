@@ -562,3 +562,29 @@ def test_fatal_pending_reason_needs_confirmation(rig: Rig) -> None:
     rig.cycle()
     ((_, message),) = rig.host.kinds("error")
     assert "BadConstraints" in message
+
+
+def test_squeue_at_most_once_per_poll_interval(rig: Rig) -> None:
+    """A4: one squeue per slurm_poll_interval (60 s), also right after a
+    submission."""
+    rig.submit(*jobs(2))
+    for _ in range(10):
+        rig.cycle(advance=5)
+    squeues = [c for c in rig.cluster.calls if c[0] == "squeue"]
+    assert len(squeues) == 1 + 50 // 60
+    assert len(rig.cluster.scripts) == 1
+
+
+def test_squeue_filtered_by_name_prefix(rig: Rig) -> None:
+    """R1: other jobs of the user (other runs, other workflows) are ignored."""
+    rig.cluster.jobs["7"] = {
+        "name": "sls-other-run-1",
+        "state": "RUNNING",
+        "reason": "",
+    }
+    rig.cluster.jobs["8"] = {"name": "my-job", "state": "PENDING", "reason": "x"}
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    assert rig.host.kinds("success") == []
+    assert len(rig.engine.workers) == 1

@@ -487,8 +487,10 @@ class Engine:
         drained = self._drain_inbox()
         ended: list[Worker] = []
         if self.poll_due or self._poll_interval_passed():
+            # At most one squeue per slurm_poll_interval (A4); inconclusive
+            # existence checks are repeated at the same rate.
             ended = self._poll()
-        ended += self._recheck_tombstones()
+            ended += self._recheck_tombstones()
         if ended:
             self._collect(ended)
         self._check_stopping()
@@ -1218,7 +1220,6 @@ class Engine:
 
     def _mark_submitted(self, w: Worker) -> None:
         w.state = "submitted"
-        self.poll_due = True
         ids = list(w.task_ids)
         self._ack(lambda i: SubmittedRequest(id=i, task_ids=ids))
         self.mirror.forget(ids)
