@@ -2,17 +2,19 @@
 
 The requirements of slurm-lustre-scheduler, one file per part of the plan (`docs/plan.md` §6), as required by plan §7. Each file lists the requirements its part implements, each with the test that covers it.
 
-| Part | File | Contents |
-|---|---|---|
-| P0 | [P0.md](P0.md) | skeleton, packaging, settings, refusals, self-test, CI |
-| P1 | [P1.md](P1.md) | formats, versions, `check` |
-| P2 | [P2.md](P2.md) | worker (`run`), admission |
-| P3 | [P3.md](P3.md) | fake Slurm |
-| P4 | [P4.md](P4.md) | resource prediction |
-| P5 | [P5.md](P5.md) | holding, packing, `plan --serve` |
-| P6 | [P6.md](P6.md) | plugin core |
-| P7 | [P7.md](P7.md) | restart, recovery, history |
-| P8 | [P8.md](P8.md) | documentation, benchmarks, pilot plan |
+| Part | Issue | File | Contents |
+|---|---|---|---|
+| P0 | #11 | [P0.md](P0.md) | skeleton, packaging, settings, refusals, self-test, CI |
+| P1 | #12 | [P1.md](P1.md) | formats, versions, `check` |
+| P2 | #13 | [P2.md](P2.md) | worker (`run`), admission |
+| P3 | #14 | [P3.md](P3.md) | fake Slurm |
+| P4 | #15 | [P4.md](P4.md) | resource prediction |
+| P5 | #16 | [P5.md](P5.md) | holding, packing, `plan --serve` |
+| P6 | #17 | [P6.md](P6.md) | plugin core |
+| P7 | #18 | [P7.md](P7.md) | restart, recovery, history |
+| P8 | #19 | [P8.md](P8.md) | documentation, benchmarks, pilot plan |
+
+Each part's issue holds its checklist, its review findings and their resolutions. The tracking issue is #2.
 
 ## Sources
 
@@ -23,6 +25,11 @@ Every row has one source:
 - **plan review round 1**, #4: findings `P1`–`P30`, written `#4 P3` here to keep them apart from the part names;
 - **plan review round 2**, #5: findings `R1`–`R26`;
 - **plan review round 3**, #6: findings `S1`–`S22`;
+- **plan review round 4**, #7: findings `T1`–`T14`;
+- **plan review round 5**, #8: findings `U1`–`U9`;
+- **plan review round 6**, #9: findings `V1`–`V5`;
+- **plan review round 7**, #10: findings `W1`–`W8` (verdict: OK to implement; plan v8 is the accepted plan);
+- **part reviews**: e.g. P0 review round 1 (#11): findings `C1`–`C12`, written `#11 C1`;
 - **the plan** itself (`docs/plan.md`, §n), where a requirement comes from a plan choice.
 
 ## Row ids
@@ -39,14 +46,15 @@ Every row has one source:
 | `M` | design: resource prediction (model) |
 | `K` | design: cluster facts (turso) |
 | `D` | design review round 1 (#3) |
-| `#4 P`, `R`, `S` | plan reviews rounds 1–3 (#4, #5, #6) |
+| `#4 P`, `R`, `S`, `T`, `U`, `V`, `W` | plan reviews rounds 1–7 (#4–#10) |
+| `#11 C` | P0 review round 1 (#11), in P0.md |
 | `X` | plan choices without a review id |
 
 Ids are unique within a file. A design requirement is listed in the part that implements its core, and the column **also** names the other parts. A review finding whose resolution touches several parts can appear in several files, each row with that part's aspect of it.
 
 ## Columns
 
-- **requirement:** a short statement, as the plan (v4) implements it.
+- **requirement:** a short statement, as the plan (v8) implements it.
 - **source:** see above.
 - **also:** other parts that contribute.
 - **test:** the covering test. Written tests are in `code`, with their file. Planned tests are in *italics*; their part turns them into real tests.
@@ -72,4 +80,4 @@ Ids are unique within a file. A design requirement is listed in the part that im
 
 ## Updating
 
-Every part updates its file (and rows of others it touches): it turns planned test names into real ones and adds the requirements its review rounds add. P8 reviews all files against #1, #3, #4, #5 and #6.
+Every part updates its file (and rows of others it touches): it turns planned test names into real ones and adds the requirements its review rounds add. P8 reviews all files against #1 and #3–#10.

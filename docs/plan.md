@@ -1,6 +1,6 @@
 # Implementation plan: slurm-lustre-scheduler
 
-Status: **v4**. This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5) and round 3 (#6).
+Status: **v8 (accepted: round 7 verdict "OK to implement", #10)**. This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
 
 The plan does not change any agreed decision:
 - Where the design is silent, the plan makes a choice, marked **[plan choice]**.
@@ -50,11 +50,20 @@ The plan does not change any agreed decision:
   No lock and no Slurm call. Held jobs are not reported as submitted (D2).
 - **Snakemake callbacks.** The plugin takes no lock inside `handle_job_success`/`handle_job_error`.
 - **Subprocesses.** Every Slurm CLI subprocess, and `plan --serve`, is started with `start_new_session=True`, so Ctrl-C does not kill them midway (R2). Every Slurm CLI call has a timeout (`slurm_cmd_timeout`, default 120 s, S2). A timeout counts as a failure of that call.
-- **Liveness and claims via `flock`** (S1, S11). turso mounts Lustre with `flock`, so locks are coherent across nodes.
-  - For its whole life, a run holds `flock(LOCK_EX)` on its own index file `runs/<run-id>.jsonl`.
-  - At start-up the plugin tests that `flock` works on the state dir. If it does not, it falls back to two mechanisms:
-    - an `alive` heartbeat line, written every 5 min by a dedicated timer thread, never by the status cycle;
-    - a claim file `runs/<dead-id>.recovering.<n>`, created with `O_EXCL`. It contains the claimant's run-id, and the claim is stale when the claimant fails the liveness test.
+- **Liveness and claims via `flock`** (S1, S11, T2, T5). turso mounts every Lustre filesystem with `flock`, so locks are coherent across nodes. Python fds are non-inheritable and `Popen` uses `close_fds=True`, so child processes never inherit a lock.
+  - **Mode.** At start-up the plugin decides its liveness mode.
+    - `flock` mode: `flock` works on the state dir, and `/proc/mounts` shows the filesystem without `localflock` (Lustre) or `local_lock=flock|all` (NFS).
+    - `heartbeat` mode: anything else. A heartbeat-mode run still tries to hold the flock.
+    - The mode is recorded in the run's index header.
+  - **Start-up order** (T5):
+    1. create `runs/<run-id>.jsonl` with `O_CREAT|O_EXCL`;
+    2. take `flock(LOCK_EX)` on it and keep it for the whole life of the run;
+    3. write and fsync the header;
+    4. only then append `start <run-id>` to `active.jsonl`.
+  - **Heartbeat mode** adds:
+    - an `alive` line every 5 min, written by a dedicated timer thread, never by the status cycle;
+    - claims made with a claim file `runs/<dead-id>.recovering.<n>`, created with `O_EXCL`. It contains the claimant's run-id, and a claim is stale when its claimant fails the liveness test.
+  - **Index writes.** They use `os.write` on the locked fd. A failed index write (EIO, for example after a Lustre eviction drops the lock) is fatal for submission: the plugin stops submitting and reports its held jobs as errors (T12).
 
 **Start-up (first status cycle, before the first inbox drain; R23).**
 1. Run the self-test of the internal attributes (D21). The scheduler does not exist yet when the executor is created, so this happens here. The checked attributes:
@@ -77,7 +86,7 @@ Only then is the inbox drained.
    - Every other job enters the conflict map (§4.3) and the held set, and `plan` gets an `add`.
 2. **Slurm poll**, at most every `slurm_poll_interval` (default 60 s). Run one `squeue --me --noheader -o '%i|%j|%T|%r'` and filter in the plugin on the name prefix `sls-<run-id>-` and on adopted workers' names (R1).
    - A submitted worker that is not listed has ended.
-   - A pending reason in `fatal_pending_reasons` (default `BadConstraints`, `PartitionConfig`, `QOSMax*PerJob`; these can never resolve) → `scancel`, then report its jobs as errors [owner acknowledgement requested in #6, since D19 said "never a failure"].
+   - A pending reason in `fatal_pending_reasons` (default `BadConstraints`, `PartitionConfig`, `QOSMax*PerJob*`; these can never resolve) → tombstone the worker, `scancel` it, and report its jobs as errors only once the worker has left squeue [owner acknowledgement requested in #6, since D19 said "never a failure"] (U1, U6).
    - Any other pending reason only means the worker is waiting. That includes `ReqNodeNotAvail`, which appears for maintenance reservations and drained nodes (S5). A reason that persists for more than 1 h is logged once as a warning.
 3. **Collect** each ended worker once (§3.4).
    - Run one batched `sacct --jobs=<ids> -X` for diagnostics.
@@ -93,21 +102,43 @@ Only then is the inbox drained.
    7. append `submitted <seq> <id>` and fsync;
    8. send `submitted` to `plan`.
 
-   **If `sbatch` fails or times out** (S2), a non-zero exit does not prove that no job was created. So the plugin:
-   1. runs `squeue --me` and looks for the exact worker name;
-   2. if the job is listed: records its id and treats the worker as submitted;
-   3. otherwise: runs `scancel --name=<worker name>` defensively, appends `abandoned <seq>`, and sends `release` to `plan` with a `not_before` backoff (30 s … 5 min). The tasks get a new worker seq.
+   **If `sbatch` fails or times out** (S2, T1): a non-zero exit does not prove that no job was created, and slurmctld may still create it later.
+   1. Run the **existence check** (below) for the worker.
+      - **Found, not ended** (any squeue state that is not terminal, COMPLETING and SUSPENDED included): append `submitted <seq> <id>` and fsync, rename `batch.abandoned` back to `batch.json`, and send `submitted` to `plan`. The worker is treated as submitted.
+      - **Found ended** (a terminal state COMPLETED, FAILED, CANCELLED, TIMEOUT, NODE_FAIL, PREEMPTED, OUT_OF_MEMORY, BOOT_FAIL or DEADLINE in `squeue -t all`; or a sacct-only hit; or a manifest exists while squeue does not list the job) (W1): record the id if known and collect the worker normally (§3.4). If the job started after the rename and exited empty, collection sees no manifest lines and re-holds the tasks, which is correct.
+      - **Not found:** no task can have run. Run `scancel --me --name=<worker name>` (best effort), append `abandoned <seq>`, and send `release` to `plan` with a `not_before` backoff (30 s … 5 min). The tasks get a new worker seq, and the old `SubmittedJobInfo`s are no longer yielded.
+      - **Inconclusive:** the worker stays `submitting` (tombstoned), and the check is repeated next cycle. The tasks are never released or reported as errors on an inconclusive check.
+   2. **Existence check** (V1). It is used here, on the sbatch-failure budget path, and in recovery (§2 step 4):
+      1. **Tombstone:** rename `batch.json` to `batch.abandoned` and fsync the directory. The rename is idempotent: ENOENT with `batch.abandoned` present counts as done. The worker refuses to run when `batch.json` is missing, so any job that ever runs these tasks read `batch.json` before this rename. Such a job therefore exists in Slurm's records from now on.
+      2. `squeue --me -t all --noheader -o '%i|%j|%T'`, filtered on the exact name. It covers pending, running and recently ended jobs (within MinJobAge).
+      3. `sacct --name=<name> -S <start time from the header of the worker's own run> -X -n -o JobID,State` (W2). It covers jobs that ended longer ago.
+      4. Whether `<worker dir>/manifest.jsonl` exists. Reading it is go-dark-safe, since the job is in no running state.
 
-   After `sbatch_failure_budget` (default 15 min) of consecutive failures, the jobs are reported as errors.
+      A positive answer from any source wins, even if another call failed, and the remaining calls can then be skipped (W6). If all three answered and none shows the job, it is **not found**. Otherwise (squeue or sacct failed or timed out, nothing found), it is **inconclusive**. This deliberately stays conservative during a slurmdbd outage (W3).
 
-   The stop flag (cancel) is checked before every `sbatch` (S12).
+   **Batching** (W8): after the first `sbatch` failure in a cycle, no more workers are submitted in that cycle. The existence checks of all failed workers are batched into one `squeue -t all` and one `sacct --name=a,b,…`.
+
+   **The worker state rule** (W1) applies everywhere, also to the Slurm poll and to recovery:
+   - **ended:** a terminal state, or the job is absent from the default squeue listing;
+   - **not ended:** every other listed state, CG and SUSPENDED included. Such a worker is never collected and never re-held.
+   3. **Abandoned names** stay in a set. A later poll that lists one of them `scancel`s it at once.
+   4. **Lifecycle:** abandoned workers do not count as uncollected for writing `end <run-id>`. Recovery skips them like `collected` ones, after a defensive `scancel --me --name`. Their dirs and `.tasks.json` files are deleted when `end` is written (U5).
+
+   After `sbatch_failure_budget` (default 15 min) of consecutive failures, the jobs are reported as errors, but only for workers whose existence check said **not found**. Found or inconclusive workers are handled as above.
+
+   The stop flag (cancel) is checked before every `sbatch` (S12). If an `sbatch` returns a job id while the stop flag is set, the cycle `scancel`s that id itself (T8).
 - **Cycle errors** (D11): logged, then retried with backoff. After `max_cycle_error_time` (default 30 min) of continuous failure, the held jobs are reported as errors. Submitted workers are kept.
 - **Stopping submission** (D22): when the scheduler is in its error state without keep-going, or `_user_kill` is set, the plugin stops submitting and reports its held jobs as errors.
-- **`cancel_jobs` / `cancel()`** (R2). `RemoteExecutor.cancel()` calls `cancel_jobs` before `shutdown()`. So `cancel_jobs`:
-  1. sets a stop flag;
-  2. waits up to 60 s for the `idle` event, which returns at once if no cycle is running;
-  3. `scancel`s this run's uncollected workers by id, and workers in state `submitting` without an id by `--name`, plus adopted orphans;
-  4. appends `cancelled`.
+- **`cancel_jobs` / `cancel()`** (R2, U4). `RemoteExecutor.cancel()` calls `cancel_jobs` before `shutdown()`. So:
+  - `cancel_jobs` sets a stop flag and waits for an acknowledgement from the status thread, for up to 4 × `slurm_cmd_timeout` + 30 s. This bound does not cover a long cancel pass; `shutdown()` joins the status thread anyway (V5).
+  - The status thread does the cancel work itself, so state keeps a single owner. When it sees the stop flag, it stops submitting, then:
+    1. tombstones the workers in state `submitting` that have no id;
+    2. `scancel`s this run's uncollected workers by id, the tombstoned ones by `--me --name`, and the adopted orphans;
+    3. appends `cancelled`;
+    4. acknowledges.
+
+    A cycle that starts with the stop flag already set does only this.
+  - If the acknowledgement times out, `cancel_jobs` runs a best-effort `scancel` of the ids in a snapshot and catches all exceptions, so that `shutdown()` still runs.
 - **`shutdown()`:**
   1. `super().shutdown()`, which joins the status thread;
   2. the conflict summary, including possible conflicts with local jobs (§4.3);
@@ -132,7 +163,7 @@ Only then is the inbox drained.
   #SBATCH --no-requeue
   #SBATCH --signal=B:USR1@<grace>             (grace default 300 s)
   #SBATCH --output=<dir>/slurm-%j.out
-  #SBATCH --job-name=sls-<run-id>-<seq>
+  #SBATCH --job-name=sls-<run-id>-<seq>      (run-id = UTC timestamp + 64 random bits in hex, globally unique, W4)
   exec <abs binary> run <dir>
   ```
   With `exec`, the worker is the batch shell and receives `B:USR1`.
@@ -156,27 +187,44 @@ Only then is the inbox drained.
 
 **Recovery at start-up.** It never lists a directory; all names come from `active.jsonl` and the run indexes.
 1. Read `active.jsonl`. Every run with a `start` and no `end` is a candidate.
-2. **Is the candidate dead, and can we claim it?** Try `flock(LOCK_EX|LOCK_NB)` on its index (S1).
-   - **Lock acquired:** the run is dead, and we hold the claim for the whole recovery. If we die, the lock is released, so the claim can never go stale.
-   - **Lock busy:** the run is alive, or another run is recovering it. Skip it.
-   - An `ended` line without an `end` in `active.jsonl` means dead (cancelled), whatever the host.
-   - The heartbeat fallback (no flock) uses the liveness rules of v3 (same host: pid + start time; foreign: silent > 15 min) and the `.recovering.<n>` claims of §1.1.
+2. **Is the candidate dead, and can we claim it?** The plugin skips its own run-id. It opens the candidate's index **without** `O_CREAT` and skips the candidate on ENOENT. It then judges the candidate by the liveness mode in the candidate's header (T2):
+   - **`flock` mode:** try `flock(LOCK_EX|LOCK_NB)` (S1).
+     - Lock acquired: the run is dead, and we hold the claim for the whole recovery. If we die, the lock is released, so the claim never goes stale.
+     - Lock busy: the run is alive, or another run is recovering it. Skip it, even if its index has an `ended` line.
+     - A recoverer that is itself in heartbeat mode does not recover a flock-mode run, unless a same-host pid + start-time check proves it dead.
+   - **`heartbeat` mode:**
+     - The run is dead when, on the same host, its pid is gone or has a different start time; or, on a foreign host, it has been silent for more than 15 min.
+     - The claim is always **both** a `.recovering.<n>` file (§1.1) **and** the flock, whatever the recoverer's own mode (U3). A busy flock or a live claim file means skip.
+   - **Mounts without coherent `flock`:** `localflock` (Lustre) and NFS `local_lock=flock|all` count as "no flock".
    - The setting `recover_foreign_runs = auto|never|always` overrides this.
-3. **Workers to recover:** all workers of the dead run, including the ones it had adopted (its `adopted` lines point to the original run's `.tasks.json`).
+3. **Workers to recover:** all workers of the dead run, including the ones it had adopted. Its `adopted` lines point to the original run's `.tasks.json`. Workers are deduplicated by (run, seq). A worker whose index shows `collected` is skipped, and ENOENT on such a worker's files means it was already collected (T6).
 4. **Each uncollected worker:**
-   - found in `squeue` (by id, or by job name when it has no id) → adopt it. Its tasks' paths (from `.tasks.json`) enter the conflict map as an earlier job, so overlapping new jobs block.
-   - ended → collect it now.
-   - no id and not in squeue: check `sacct --name=<name> -S <run start>` and whether its `manifest.jsonl` exists (reading it is allowed, since the job is not in squeue). If neither shows it, it was never submitted (S14).
+   Cases are checked in this order (V2):
+   1. **`collected`:** skip.
+   2. **`abandoned`:** skip, after a defensive `scancel --me --name` (U5).
+   3. **No id:** run the existence check (§1.1).
+      - Found running or pending → rename back and adopt.
+      - Found ended → collect.
+      - Not found → `scancel --me --name`, and treat it as never submitted (S14).
+      - Inconclusive (squeue or sacct failed) → treat it as adopted: its tasks block overlapping jobs, and the check is repeated later. Never conclude "never submitted" from an inconclusive check (T13).
+   4. **Has an id:**
+      - Listed by `squeue` in a pending or running state → **adopt** it: append `adopted <run>/<seq>` to our own index and fsync. Its tasks' paths (from `.tasks.json`) enter the conflict map as an earlier job, so overlapping new jobs block.
+      - Listed in a terminal state, or not listed → collect it. Any other state (CG and SUSPENDED included) → adopt it (W1).
+      - squeue failed → inconclusive: adopted, re-checked later.
 5. **Orphan match map.** For every `shell` orphan task with outcome `ok` (collected now, or collected later from an adopted worker, R4), key = (sorted output paths, `sha256(job.shellcmd)` as rendered in `run_jobs`, before the tmpdir substitution). Fallback orphans are never reused: their commands contain a random path and the attempt number (S14). A new job with the same key is reported successful without running, if:
    - the orphan task started later than the mtime of every input (one stat per input);
    - all its outputs exist.
 
    A held job that was blocked by an adopted orphan is checked against the map again when the orphan is collected, before it is unblocked.
-6. Append `ended recovered_by=<run-id>` to the dead run's index (we hold its lock, so we are its only writer). Adopted workers are now tracked in our own index. Append `end <dead-id>` to `active.jsonl`.
-7. **`--rerun-incomplete` is required** [I2]. Orphaned outputs carry incomplete markers, and without the flag Snakemake stops before the plugin starts. The docs say so.
+6. **Write order** (T6):
+   1. `adopted` lines in our own index (fsync);
+   2. `ended recovered_by=<run-id>` in the dead run's index (we hold its claim, so we are its only writer);
+   3. `end <dead-id>` in `active.jsonl`.
+7. **History:** observations from orphans collected during recovery are queued and sent to `plan` once it has started (T10). The escalation state of orphan tasks that did not succeed is not recovered; their jobs start from fresh predictions.
+8. **`--rerun-incomplete` is required** [I2]. Orphaned outputs carry incomplete markers, and without the flag Snakemake stops before the plugin starts. The docs say so.
 
 **Retention.**
-- After collection, the main process unlinks the known files (task files as recorded in the manifest), then rmdirs the known dirs, unless a task failed. If an rmdir fails (for example `tmp/` is not empty because the worker was killed during clean-up), the dir is left in place. Such dirs are counted, and their number is reported at shutdown (S22).
+- After collection, and only once the `collected` line is fsynced (T6), the main process unlinks the known files (task files as recorded in the manifest), then rmdirs the known dirs, unless a task failed. If an rmdir fails (for example `tmp/` is not empty because the worker was killed during clean-up), the dir is left in place. Such dirs are counted, and their number is reported at shutdown (S22).
 - Setting `keep_worker_dirs = never|failed|always`, default `failed`.
 
 **Go-dark.**
@@ -190,7 +238,7 @@ Every JSON document, and the first line of every JSONL file, carries `"format"` 
 ### 3.1 `batch.json`
 **`worker`:**
 - name, seq, run_id;
-- cores, mem_bytes, walltime_s (rounded to whole minutes, as submitted), grace_s, `term_lead_s` (default 45);
+- cores, mem_bytes, `admission_cores`, `admission_mem_bytes` (T4), walltime_s (rounded to whole minutes, as submitted), grace_s, `term_lead_s` (default 45);
 - plugin_version;
 - watchdog_interval_s;
 - `memory_events_path` (override for tests);
@@ -237,7 +285,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
 - a warning if `--retries` is 0.
 
 ### 3.3 Worker, per task
-1. **Admission.** One shared Rust function, in a small crate `sls-admission` that depends only on `sls-schema` (S19), is used by both the worker and the packing simulation (R15). The worker's admission capacity is `mem_bytes − worker_overhead` (§4.2). It goes through the tasks in `order` and starts each one that fits (skip-ahead, first fit):
+1. **Admission.** One shared Rust function, in a small crate `sls-admission` that depends only on `sls-schema` (S19), is used by both the worker and the packing simulation (R15). The worker uses the explicit `admission_cores` and `admission_mem_bytes` from `batch.json`. These are the simulated peak usage, which is exact for first-fit (T4, U2). The worker never recomputes them from `--mem`. A worker without `batch.json` (tombstoned, T1) exits 0 without running anything. It goes through the tasks in `order` and starts each one that fits (skip-ahead, first fit):
    - free cores ≥ threads;
    - free memory ≥ `admission_mem_bytes`;
    - remaining walltime − grace − 60 s ≥ `planned_time_s` (D3, R6).
@@ -272,7 +320,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
      - `oom_killed`: exit 137, or SIGKILL not sent by the worker, **and** the `oom_kill` counter in the leaf cgroup's `memory.events` rose during the task's lifetime;
      - `interrupted`: the worker is terminating, or **any non-zero exit** is followed within 2 s by a SIGTERM to the worker (R16);
      - `error` / `error_sigkill`: everything else.
-8. **Manifest:**
+8. **Manifest** (W7): the worker creates `manifest.jsonl` (with its format line, fsynced) before it spawns the first task. It never creates it when `batch.json` is missing. A P2 test checks both.
    - lines `started`, `finished` (with wall, cpu, peak, overhead), `not_started`, `interrupted`, `worker_done`;
    - one `write()` per line;
    - fsync every `fsync_interval_s` (30 s) and at exit;
@@ -300,7 +348,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
 | `update` | task id, flags, `not_before`, escalated limits | ack |
 | `remove` | task ids | |
 | `observe` | records | returns at once; refit runs asynchronously |
-| `pack` | `now`, running workers summary, `inbox_quiet` (rule 3, R14) | `{workers[] {cores, mem, walltime, reason, tasks[] {id, time_limit_s, mem_limit_bytes, admission_mem_bytes, planned_time_s, order}}, changed_predictions[], model_token}` |
+| `pack` | `now`, running workers summary, `inbox_quiet` (rule 3, R14) | `{workers[] {cores, mem, admission_cores, admission_mem_bytes, walltime, reason, tasks[] {id, time_limit_s, mem_limit_bytes, admission_mem_bytes, planned_time_s, order}}, changed_predictions[], model_token}` |
 | `submitted` | ids | marks them done |
 | `release` | ids, `not_before` | puts them back to held (for an unknown id, the plugin sends `add` instead) |
 | `predict` | features (+ escalated limits) | limits, mean, median, sd |
@@ -309,7 +357,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
 - Tasks returned by `pack` become `submitting` in the co-process. `submitted` marks them done; `release` puts them back.
 - The `model_token` is an opaque string, compared only for inequality.
 - **Escalated limits:** each limit is the max of the escalated value and the current prediction (S9).
-- **Replay after a co-process restart:** `hello`, then `add` for all held tasks and all `submitting` tasks with their flags, times and escalations, then `pack`-state for the `submitting` tasks, then the calibration state.
+- **Replay after a co-process restart:** `hello`; then `add` for all held tasks and all `submitting` tasks with their flags, times and escalations (`add` has a `state: held|submitting` field, T11); then the calibration state.
 
 ### 3.6 History record
 | Field group | Fields |
@@ -353,20 +401,25 @@ Records are deduplicated on read by (run_id, worker, task_id).
   - Tasks are taken in planned core-seconds, largest first.
   - The worker's admission is simulated with the shared `admission` function (R5, S3). Its capacity:
     - cores = max(the shape's cores, the largest threads in the worker);
-    - memory = max(the shape's memory, the largest single limit).
+    - memory = C, as defined under memory accounting below (W5).
   - A task is added while makespan × `slack` (1.3) + 360 s ≤ `target_worker_time` (1 h).
   - Every task that is not a long run fits into an empty worker.
   - **Cost** (S20): the simulation is not re-run after each added task. While the core-seconds lower bound of the makespan is below 90 % of the target, tasks are added without simulating. After that, the plugin bisects on the number of tasks. Each worker therefore needs O(n log n) simulations at most.
 - **Worker size.**
   - Cores: the capacity for full workers. A partial last worker shrinks to max(largest threads, the simulated peak of concurrent cores).
-  - Admission memory: min(capacity, the simulated peak sum of concurrent admission memory).
-  - `--mem` = admission memory + `worker_overhead`, rounded up to 1 GB and at most 500 GB (S15). `worker_overhead` = 512 MB + tasks × 2 × `io_buffer_bytes`, capped at 4 GB, plus 3 % margin.
+  - **Memory accounting** (S15, T4):
+    - `worker_overhead` = 512 MiB + min(tasks, cores) × 2 × `io_buffer_bytes` + 3 % of the admission memory, at most `max_worker_overhead` (4 GiB + 3 % of 500 GiB = 19 GiB).
+    - Every per-task `admission_mem_bytes` is rounded **up** to whole MiB, then clamped to the cap.
+    - The simulation's memory capacity C = min(max(shape memory, the largest per-task `admission_mem_bytes` after rounding), floor_MiB(500 GiB − `max_worker_overhead`)) (V3). It uses the worst-case overhead, which avoids a circular definition (U2).
+    - The worker-level `admission_mem_bytes` = the simulated peak P ≤ C, a whole number of MiB. P is exact for first-fit. `admission_cores` likewise. Both are returned by `pack` (U7) and written into `batch.json`.
+    - The actual `worker_overhead` is computed from P and the task count, and is used only for `--mem`.
+    - `--mem` = P + `worker_overhead`, emitted in MiB (Slurm's G is GiB), at most 500 GiB (U9).
 - **`max_tasks_per_worker`** [Q10 provisional, default 2000] (R18).
 - **Walltime.**
   - Normal workers: makespan × slack + 360 s, rounded up to whole minutes.
   - Long runs: kill limit + grace + 60 s, capped at `max_walltime` (11 h 30 min) [Q7 provisional].
 - **Caps.**
-  - Initial limits are clamped to 500 GB minus `worker_overhead`, and to the **task time cap** = `max_walltime` − grace − 60 s − `term_lead` (S4). A task at the cap therefore hits its own limit (`time_limit`) before the worker's walltime ends.
+  - Initial limits are clamped to 500 GiB minus `max_worker_overhead` (T4), and to the **task time cap** = `max_walltime` − grace − 60 s − `term_lead` (S4). A task at the cap therefore hits its own limit (`time_limit`) before the worker's walltime ends.
   - Only an escalated limit beyond a cap, or a hit at the cap, produces an error. Such runs are never moved to other nodes.
 - **Properties tested:**
   - no task is lost or duplicated;
@@ -393,7 +446,10 @@ Records are deduplicated on read by (run_id, worker, task_id).
 
 ## 5. Resource prediction (sls-predict)
 ### 5.1 Model (fully specified, R12)
-**Columns per rule.** The input key comes first, then the wildcards in rule order, then the params (as strings), then threads. Levels are coded as dense `u32`. If a column's level partition duplicates an earlier column's, it is dropped.
+**Columns per rule.**
+- The **parameter** columns are the wildcards in rule order, then the params (as strings), then threads. Levels are coded as dense `u32`.
+- A parameter column whose level partition duplicates an earlier parameter column's, or the input key's, is dropped.
+- The input key is **not** a parameter. It enters only through the `b`, `c` and `d` blocks, never through the main or pair blocks (T7).
 
 **Blocks:**
 - one block per parameter (main effects);
@@ -406,14 +462,22 @@ Records are deduplicated on read by (run_id, worker, task_id).
 
 **Fitting on sufficient statistics, two levels** (R7, S6). TSE has about one run per (param set, input, version), so cells alone barely compress the data.
 - **Level 1, cells** (param set, input, version), stored as (n, Σy, Σy²). Censored records are imputed at the **start** of each sweep, then aggregated.
-- **Level 2, param sets.** The main, pair and `u` blocks depend only on the param set. Their updates use per-param-set sums of the cell residuals, recomputed once per sweep after the `b`, `c`, `d`, `v` updates. The cost per sweep is O(cells + param sets × blocks).
+- **Level 2, param sets.** The main, pair and `u` blocks depend only on the param set. The `c` and `d` blocks (and `v`, when the factor group is a function of the param set) depend on the cell, so collapsing loses nothing.
+  - The per-param-set sums of the cell residuals are recomputed after steps 1–2 of each sweep.
+  - Within step 3 they are kept current Gauss–Seidel style: a per-param-set fitted vector is updated after each block, at O(param sets) per block (T7).
+  - The cost per sweep is O(cells + param sets × blocks).
+- **Censored records** are stored per record (limit and current imputed value). Only they are revisited by the imputation.
+- **σ²** is re-estimated at the end of each sweep.
 - **Initialisation:** mu = mean y, all effects 0.
 - **One sweep:**
   1. impute;
   2. mu = mean residual;
-  3. the param-set blocks in a fixed order (mains in column order, then pairs in lexicographic order, then `u`), each effect_l = Σresid_l / (n_l + σ²/τ²_block);
+  3. the param-set blocks in a fixed order (mains in column order, then pairs in lexicographic order, then `u`), each effect_l = Σ(partial resid)_l / (n_l + σ²/τ²_block);
   4. `b`, `c`, `d`, `v` (cell level).
-- **τ²_block** = max(Σ_l n_l·(raw mean_l)² / Σ_l n_l − Σ_l σ²/ L, 1e-4) (n-weighted, method of moments), re-estimated each sweep. L is the number of levels.
+- **τ²_block** = max(var(m_l) − mean_l(σ²/n_l), 1e-4), re-estimated each sweep (T3).
+  - m_l is the raw (unshrunk) mean **partial** residual of level l, with the block's own current effect added back.
+  - var is the unweighted variance over the levels with ddof = 1. A block with a single level uses τ² = 1e-2 (as models.py) (U8).
+  - This is the unweighted method of moments of models.py:24.
 - **Noise σ²** = max(0.05, the pooled within-cell variance when the cells provide ≥ 100 within-cell degrees of freedom, else the variance of the final residuals) (S17).
 - **Convergence:** max |Δ| < 1e-8, or 200 sweeps.
 - **Versions** are ordered by first-seen time. The `v` block is shrunk like the others; there is no reference level. Its prior is `tau2_v = max(mean squared consecutive difference of the version effects, 0.25)`, as in models.py:114.
@@ -454,7 +518,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
 ### 5.3 History store
 - **Files:** `history/<rule>/<run-id>.jsonl`. The run-ids come from `active.jsonl`; the compacted files from `compacted.json`. No listing (R10).
 - **Readers** tolerate ENOENT, ignore a torn last line, and deduplicate. They read the run files first and `compacted.json` last (S18).
-- **Compaction** at start-up, only by the holder of `history/<rule>/.compacting` (created with `O_CREAT|O_EXCL`; stale after 1 h):
+- **Compaction** at start-up, only by the holder of `flock(LOCK_EX|LOCK_NB)` on `history/<rule>/.compacting`. In heartbeat mode, an `O_EXCL` claim file is used instead, with the same staleness test as run claims (T9).
   1. merge the files of ended runs;
   2. drop versions older than the latest 3;
   3. write, fsync, rename;
@@ -485,11 +549,11 @@ Requirements live in `docs/requirements/<part>.md`.
 | P0 | Skeleton + CI + docs | workspace, stub crates (including `sls-admission`), binary `--version`, wheel, plugin skeleton (settings per this plan, CommonSettings, refusals, self-test incl. the scheduler part callable in the first cycle, binary lookup), CI (Rust; Python 3.11/3.14 ruff, mypy, pytest; manylinux_2_34 wheel via maturin-action plus smoke test), docs/plan.md (this plan), docs/requirements/ | CI green |
 | P1 | Formats | sls-schema, JSON Schema, Python mirrors, fixtures, versions, `check` | round-trip in both languages |
 | P2 | Worker | §1.3, §3.3, shared `admission` (crate sls-admission, implemented in P2). Tests: admission; time limit; watchdog with a memory hog and a forking hog; setsid/double-fork tracking; untagged orphans; classification with an injectable `memory.events`; pipeline exit 137; early USR1; term lead; SIGTERM-all + KillWait; lazy files; a high-output task (100 MB/s) with slow writes; torn manifest; kill -9 | tests + review |
-| P3 | Fake Slurm | sbatch, squeue (exact-match `--name`, `--me`, `-o`, `--noheader`), sacct (`--name`, `-S`), scancel (incl. `--name`), state dir. Failure modes: an sbatch that fails although the job exists, and an sbatch that hangs (S2). Jobs run as local subprocesses, tracked by subreaper + `SLURM_JOB_ID` tag (R22). Emulates pending time, fatal reasons, USR1 at a random point in [−60 s, 0], SIGTERM-all + SIGKILL after KillWait, scancel, preemption, NODE_FAIL, injected sacct states, MinJobAge, sbatch failures | self-tests incl. "prefix --name returns nothing" |
+| P3 | Fake Slurm | sbatch, squeue (exact-match `--name`, `--me`, `-o`, `--noheader`), sacct (`--name`, `-S`), scancel (incl. `--name`), state dir. Failure modes: an sbatch that fails although the job exists, an sbatch that hangs, a job that appears only after the client gave up (S2, T1), `squeue -t all`; failing or hanging squeue/sacct. Jobs run as local subprocesses, tracked by subreaper + `SLURM_JOB_ID` tag (R22). Emulates pending time, fatal reasons, USR1 at a random point in [−60 s, 0], SIGTERM-all + SIGKILL after KillWait, scancel, preemption, NODE_FAIL, injected sacct states, MinJobAge, sbatch failures | self-tests incl. "prefix --name returns nothing" |
 | P4 | Prediction | §5, reference model, parity + statistical test, property tests, `import-history`, benchmark | tests + bench |
 | P5 | Packing + `plan --serve` | §3.5, §4.1, §4.2, async fit, replay, static-packing simulation (D15) | tests + bench (pack 50k < 200 ms) + simulation report |
-| P6 | Plugin core | §1.1, §3.2, §3.4, §4.3, and the write side of §2/§5.3 (S19): `active.jsonl` start/end, the run index with its flock, `.tasks.json`, history appends. e2e on real Snakemake 9.27.1 + fake Slurm + a fake conda prefix: shell rules; `shell.prefix`; `shell_exec`; `run:` fallback; `directory()`; `touch()`; failures; limit hit + retry; `--retries` with a `{resources}`-rendering rule; `size_mb` param; `<TBD>` tmpdir; walltime interruption; conflict blocking; `--keep-going`; Ctrl-C; Ctrl-C during submit (R2); graceful SIGTERM (D22); `-R`; sbatch backoff; fatal pending reason; co-process crash + replay; cycle-error budget | e2e green |
-| P7 | Restart + history | §2 recovery (flock claims, heartbeat fallback), history reading, compaction. Additional e2e: the claimant is killed during recovery (S1); a cancelled run is recovered (S10); an sbatch that failed but created the job (S2). e2e: SIGKILL of the main process with workers finished, running (an orphan finishes later and is not rerun, R4) and unsubmitted; restart on the "same" and a simulated foreign host; two concurrent runs; two simultaneous recoveries | e2e green |
+| P6 | Plugin core | §1.1, §3.2, §3.4, §4.3, and the write side of §2/§5.3 (S19): `active.jsonl` start/end, the run index with its flock, `.tasks.json`, history appends. e2e on real Snakemake 9.27.1 + fake Slurm + a fake conda prefix: shell rules; `shell.prefix`; `shell_exec`; `run:` fallback; `directory()`; `touch()`; failures; limit hit + retry; `--retries` with a `{resources}`-rendering rule; `size_mb` param; `<TBD>` tmpdir; walltime interruption; conflict blocking; `--keep-going`; Ctrl-C; Ctrl-C during submit (R2); graceful SIGTERM (D22); `-R`; sbatch backoff; sbatch failure with a late-created job, including one that runs to completion before sbatch reports failure (U1, V1); fatal pending reason; co-process crash + replay; cycle-error budget | e2e green |
+| P7 | Restart + history | §2 recovery (flock claims, heartbeat fallback), history reading, compaction. Additional e2e: a late job appearing during recovery of a crashed sbatch (U1); the claimant is killed during recovery (S1); a cancelled run is recovered (S10); an sbatch that failed but created the job (S2). e2e: SIGKILL of the main process with workers finished, running (an orphan finishes later and is not rerun, R4) and unsubmitted; restart on the "same" and a simulated foreign host; two concurrent runs; two simultaneous recoveries | e2e green |
 | P8 | Docs, benchmarks, pilot plan | user guide + TSE profile; hot-path benchmarks; review of all requirement files against #1/#3/#4/#5; real-cluster test plan issue (cgroup-delegation probe, main-process throughput, D14) | review OK |
 
 **Parallel work:** P2, P3 and P4 are developed in parallel after P1, then stacked P2 → P3 → P4. On each rebase, `Cargo.lock` is regenerated and the shared files (workspace `Cargo.toml`, `main.rs`, CI) are merged by hand.

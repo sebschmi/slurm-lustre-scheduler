@@ -20,6 +20,25 @@ Use this for example in your snakemake pipeline to reduce pressure on slurm's da
 * `python/snakemake_executor_plugin_slurm_lustre/`: the Snakemake executor plugin `slurm-lustre`.
 * `docs/plan.md`: the implementation plan; `docs/requirements/`: the requirements checklist, one file per part.
 
+## Settings
+
+`snakemake --executor slurm-lustre --help` lists every plugin setting (`--slurm-lustre-<name>`, or `slurm-lustre-<name>` in a profile). Memory settings are in GiB/MiB.
+
+Per-rule settings are **one string** in the form `rule:name,name;rule2:name`, and list settings are comma-separated. In a profile, write them as quoted strings, and write an empty value as `none`:
+
+```yaml
+executor: slurm-lustre
+slurm-lustre-input-wildcards: "tsalign:pair_a,pair_b;fpa_scan:pair_a,pair_b"
+slurm-lustre-version-factor-by: "tsalign:alignment_method"
+slurm-lustre-shared-dirs-ok: none
+```
+
+Snakemake's profile loader silently drops a YAML mapping given for a plugin setting, and turns an empty string into the profile directory's path. The plugin detects both in the profiles Snakemake used and stops with an error.
+
+Rule names in per-rule settings must exist in the workflow.
+
+The settings are validated when the executor starts. `snakemake -n` (dry run) uses Snakemake's own dry-run executor, so it does **not** validate them.
+
 ## Build and test
 
 One wheel contains the plugin and the binary (built with [maturin](https://www.maturin.rs/)):
