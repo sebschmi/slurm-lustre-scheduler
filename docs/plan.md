@@ -1,6 +1,6 @@
 # Implementation plan: slurm-lustre-scheduler
 
-Status: **v9** = accepted v8 (#10) + amendment from the P3 review (#14 F1: sacct alone never means ended). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
+Status: **v9** = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB). This plan implements the design in #1. It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
 
 The plan does not change any agreed decision:
 - Where the design is silent, the plan makes a choice, marked **[plan choice]**.
@@ -409,7 +409,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
   - Cores: the capacity for full workers. A partial last worker shrinks to max(largest threads, the simulated peak of concurrent cores).
   - **Memory accounting** (S15, T4):
     - `worker_overhead` = 512 MiB + min(tasks, cores) × 2 × `io_buffer_bytes` + 3 % of the admission memory, at most `max_worker_overhead` (4 GiB + 3 % of 500 GiB = 19 GiB).
-    - Every per-task `admission_mem_bytes` is rounded **up** to whole MiB, then clamped to the cap.
+    - Every per-task kill limit `mem_limit_bytes` and `admission_mem_bytes` is rounded **up** to whole MiB, then clamped to the cap (#12 H1).
     - The simulation's memory capacity C = min(max(shape memory, the largest per-task `admission_mem_bytes` after rounding), floor_MiB(500 GiB − `max_worker_overhead`)) (V3). It uses the worst-case overhead, which avoids a circular definition (U2).
     - The worker-level `admission_mem_bytes` = the simulated peak P ≤ C, a whole number of MiB. P is exact for first-fit. `admission_cores` likewise. Both are returned by `pack` (U7) and written into `batch.json`.
     - The actual `worker_overhead` is computed from P and the task count, and is used only for `--mem`.
