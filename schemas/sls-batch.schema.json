@@ -59,6 +59,16 @@
         "argv0": {
           "type": "string"
         },
+        "env_prepend": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Variables to prefix, as a `:`-separated search path: the worker sets\n`NAME=<value>:<inherited value>`, or `NAME=<value>` if the variable is\nunset or empty in the worker's environment. Used for a conda env's\n`PATH` (`{\"PATH\": \"<env>/bin\"}`), whose inherited value is known only\non the compute node. Values are literal.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "env_set": {
           "additionalProperties": {
             "type": "string"
@@ -225,6 +235,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "kill_delay_s": {
+          "description": "Delay between SIGTERM and SIGKILL at a task's time limit (default\n[`WorkerSpec::DEFAULT_KILL_DELAY_S`]; tests scale it down).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
         "mem_bytes": {
           "description": "`--mem`, in bytes (a whole number of MiB).",
           "format": "uint64",
@@ -259,6 +277,22 @@
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
+        },
+        "sigterm_wait_s": {
+          "description": "After a SIGTERM to the worker, how long it waits for its tasks before\nSIGKILL (default [`WorkerSpec::DEFAULT_SIGTERM_WAIT_S`], below Slurm's\nKillWait of 30 s).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "term_lead_kill_delay_s": {
+          "description": "Delay between SIGTERM and SIGKILL at walltime − `term_lead_s`\n(default [`WorkerSpec::DEFAULT_TERM_LEAD_KILL_DELAY_S`]).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
         },
         "term_lead_s": {
           "description": "The worker interrupts its tasks at walltime − `term_lead_s`.",
