@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.14"]
+        python: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -51,24 +51,43 @@ jobs:
         env:
           PYTHONPATH: python
 
-  wheel:
+  wheel-build:
+    name: Wheel (manylinux_2_34)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Built in the manylinux_2_34 container, so the wheel runs on turso
+      # (EL9, glibc 2.34).
+      - uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: "1.16.0"
+          manylinux: "2_34"
+          args: --release --locked --out dist
+      - name: Check the wheel tag
+        run: ls dist/*-manylinux_2_34_x86_64.whl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: dist/*.whl
+          if-no-files-found: error
+
+  wheel-smoke:
     name: Wheel smoke test (Python ${{ matrix.python }})
+    needs: wheel-build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.14"]
+        python: ["3.11", "3.14"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-          cache: pip
-          cache-dependency-path: requirements-dev.txt
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: pip install maturin==1.16.0
-      - run: maturin build --release --locked --out dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel
+          path: dist
       - name: Install the wheel into a fresh venv together with Snakemake
         run: |
           python -m venv "$RUNNER_TEMP/wheel-venv"
