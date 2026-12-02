@@ -39,6 +39,14 @@ Measured (from /proc, sampled every 0.5 s, and Snakemake's log time stamps,
   kept for comparison), total CPU seconds and peak RSS of Snakemake and of
   ``plan --serve``, the number of workers.
 
+Stopping: at ``--timeout``, or on Ctrl-C of the bench (Snakemake runs in its
+own session and does not see a terminal's Ctrl-C), the bench sends SIGINT to
+Snakemake's process group, again every 10 s until Snakemake logs that it is
+terminating (Snakemake 9.27.1 can lose a SIGINT), waits up to 60 s in all
+(600 s with ``--slurm real``, while Snakemake cancels its workers) and then
+writes the result with ``timed_out`` or ``interrupted`` set. A second Ctrl-C
+SIGKILLs Snakemake.
+
 The workdir is created and must not exist.
 """
 
@@ -105,6 +113,10 @@ def _cmdline(pid: int) -> list[str]:
             return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
     except OSError:
         return []
+
+
+#: Snakemake's log line once it handles a SIGINT.
+TERMINATING = b"Terminating processes on user request"
 
 
 def _default_sigint() -> None:
@@ -247,6 +259,7 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
     main = ProcStats()
     children_cpu = 0.0
     timed_out = False
+    interrupted = False
     serve = ProcStats()
     serve_cpu: dict[int, float] = {}
     cpu_samples: list[tuple[float, float]] = []
@@ -262,6 +275,33 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+            grace = 60 if args.slurm == "fake" else 600
+
+            def stop() -> None:
+                # SIGINT, as a Ctrl-C would: Snakemake cancels its workers
+                # (with real Slurm that takes a while), then exits. Snakemake
+                # 9.27.1 can lose a SIGINT that arrives while it runs a
+                # coroutine (asyncio.Runner turns it into a cancellation,
+                # which may be absorbed), so it is sent again every 10 s
+                # until the log shows that Snakemake is terminating.
+                deadline = time.monotonic() + grace
+                with open(log_path, "rb") as follow:
+                    follow.seek(0, os.SEEK_END)
+                    seen = b""
+                    while True:
+                        if TERMINATING not in seen:
+                            os.killpg(proc.pid, signal.SIGINT)
+                        left = deadline - time.monotonic()
+                        try:
+                            proc.wait(max(0.1, min(10.0, left)))
+                            return
+                        except subprocess.TimeoutExpired:
+                            if left <= 10.0:
+                                raise
+                        if TERMINATING not in seen:
+                            # the new log lines; a tail is enough for the marker
+                            seen = (seen + follow.read())[-4096:]
+
             try:
                 while proc.poll() is None:
                     cpu = _cpu(proc.pid)
@@ -280,11 +320,21 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
                             serve.peak_rss = max(serve.peak_rss, _rss(child))
                     if time.monotonic() - start > args.timeout:
                         timed_out = True
-                        os.killpg(proc.pid, signal.SIGINT)
-                        # With real Slurm, Snakemake cancels its workers first.
-                        proc.wait(60 if args.slurm == "fake" else 600)
+                        stop()
                         break
                     time.sleep(0.5)
+            except KeyboardInterrupt:
+                # Ctrl-C reaches only the bench (Snakemake has its own
+                # session): pass it on and wait, so that Snakemake cancels
+                # its workers and the result is still written (review
+                # P8R5-3). A second Ctrl-C or the grace's end SIGKILLs it.
+                interrupted = True
+                try:
+                    stop()
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    raise
             except BaseException:
                 with contextlib.suppress(OSError):
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -316,6 +366,7 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
         "scheduler": args.scheduler,
         "scheduler_subsample": args.scheduler_subsample,
         "timed_out": timed_out,
+        "interrupted": interrupted,
         "returncode": proc.returncode,
         "wall_s": round(wall, 2),
         "finished_jobs": finished,
