@@ -169,7 +169,7 @@ _JOB_ID = re.compile(r"^\d+(\+\d+)?(_\S+)?$")
 
 
 def parse_squeue(
-    text: str, with_reason: bool, ours: str = WORKER_PREFIX
+    text: str, with_reason: bool, ours: str | Iterable[str] = WORKER_PREFIX
 ) -> list[QueueRow]:
     """Parses ``%i|%T|%r|%j`` (or ``%i|%T|%j``) lines: the job name last,
     so a name containing ``|`` stays in one field.
@@ -180,6 +180,7 @@ def parse_squeue(
     never "the worker is not listed". Other lines that do not parse belong
     to other jobs of the user and are skipped; they can never stand for one
     of the run's workers."""
+    prefixes = (ours,) if isinstance(ours, str) else tuple(ours)
     rows = []
     head = 3 if with_reason else 2
     for line in text.splitlines():
@@ -191,7 +192,7 @@ def parse_squeue(
             or not _JOB_ID.match(parts[0])
             or not _STATE.match(parts[1])
         ):
-            if ours in line:
+            if any(p in line for p in prefixes):
                 raise ParseError(f"unexpected squeue line {line!r}")
             continue
         reason = parts[2] if with_reason else ""
@@ -242,6 +243,13 @@ class SlurmCli:
         self.calls: list[tuple[str, ...]] = []
         #: The name prefix of the run's workers (fail-closed parsing).
         self.worker_prefix = WORKER_PREFIX
+        #: The prefixes of dead runs whose workers this run recovers or
+        #: adopted (P7): their garbled lines fail closed too.
+        self.adopted_prefixes: set[str] = set()
+
+    def prefixes(self) -> tuple[str, ...]:
+        """The worker name prefixes whose garbled squeue lines fail a poll."""
+        return (self.worker_prefix, *sorted(self.adopted_prefixes))
 
     def _run(self, argv: Sequence[str], stdin: str | None = None) -> CmdResult:
         self.calls.append(tuple(argv))
@@ -266,7 +274,7 @@ class SlurmCli:
             return None, result
         try:
             return (
-                parse_squeue(result.stdout, True, self.worker_prefix),
+                parse_squeue(result.stdout, True, self.prefixes()),
                 result,
             )
         except ParseError as e:
@@ -293,7 +301,7 @@ class SlurmCli:
             return None, result
         wanted = set(names)
         try:
-            parsed = parse_squeue(result.stdout, False, self.worker_prefix)
+            parsed = parse_squeue(result.stdout, False, self.prefixes())
         except ParseError as e:
             return None, dataclasses.replace(result, error=str(e))
         return [r for r in parsed if r.name in wanted], result

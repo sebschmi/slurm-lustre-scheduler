@@ -284,3 +284,13 @@ def test_existence_checks_are_batched() -> None:
     assert verdicts["sls-w-3"].job_id == "6"
     # B5: the manifest is looked at only for names squeue answered without.
     assert asked == ["sls-w-1", "sls-w-3"]
+
+
+def test_parse_squeue_fails_closed_for_every_given_prefix() -> None:
+    """P7: the prefixes of adopted runs' workers fail closed as well."""
+    from snakemake_executor_plugin_slurm_lustre.slurm import ParseError, parse_squeue
+
+    text = "garbled|sls-B-1\n"
+    assert parse_squeue(text, False, "sls-A-") == []
+    with pytest.raises(ParseError):
+        parse_squeue(text, False, ("sls-A-", "sls-B-"))

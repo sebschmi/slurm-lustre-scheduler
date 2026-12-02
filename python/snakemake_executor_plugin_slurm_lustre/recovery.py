@@ -99,7 +99,6 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from . import outcomes
 from .conflicts import JobDirs
-from .coprocess import PlanCrash
 from .formats import (
     ActiveLine,
     Batch,
@@ -494,6 +493,9 @@ class Orphan:
     status: OrphanStatus = "adopted"
     tombstoned: bool = False
     keys: list[Hashable] = field(default_factory=list)
+    #: Tasks whose history line is written (a retried collection writes
+    #: none twice, as ``Worker.recorded``).
+    recorded: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -798,6 +800,10 @@ class Recovery:
 
     def _recover(self, claimed: list[Claimed]) -> None:  # noqa: PLR0912
         refs = worker_refs(c.view for c in claimed)
+        # Garbled squeue lines of the dead runs' workers fail closed.
+        self.engine.slurm.adopted_prefixes |= {
+            WorkerName.prefix(r.run_id) for r in refs.values()
+        }
         started = {
             str(c.view.run_id): c.view.header.started_at
             for c in claimed
@@ -853,10 +859,17 @@ class Recovery:
                 self._adopt(orphan)
         if check:
             self._existence_check(check)
+        self._update_prefixes()
         if self.counts:
             summary = ", ".join(f"{n} {what}" for what, n in self.counts.items())
             runs = ", ".join(f"{c.view.run_id} ({c.reason})" for c in claimed)
             self._log(f"recovered runs {runs}: workers: {summary}.")
+
+    def _update_prefixes(self) -> None:
+        """Only runs with an orphan still in Slurm keep their prefix."""
+        self.engine.slurm.adopted_prefixes = {
+            WorkerName.prefix(o.run_id) for o in self.orphans.values()
+        }
 
     def _count(self, what: str) -> None:
         self.counts[what] = self.counts.get(what, 0) + 1
@@ -995,6 +1008,7 @@ class Recovery:
                     other.unblock_pending = True
                 released.append(other_key)
         o.keys = []
+        self._update_prefixes()
         self._release_blocked(released)
 
     def _release_blocked(self, keys: Iterable[Any]) -> None:
@@ -1017,9 +1031,10 @@ class Recovery:
         ``plan`` (best-effort: a restarted co-process never sees it again)
         and reported successful. Returns the released keys."""
         task_id = entry.task_id
-        if self.engine.plan is not None and self.engine.plan.alive():
-            with contextlib.suppress(PlanCrash):
-                self.engine._ack(lambda i: RemoveRequest(id=i, task_ids=[task_id]))
+        self.engine._soft(
+            "remove",
+            lambda: self.engine._ack(lambda i: RemoveRequest(id=i, task_ids=[task_id])),
+        )
         return self.engine._finish_success(entry)
 
     def _batch(self, o: Orphan) -> Batch | None:
@@ -1065,7 +1080,12 @@ class Recovery:
                 engine.caps,
                 1 << 30,
             )
-            if d.history is not None and d.measured is not None:
+            if (
+                d.history is not None
+                and d.measured is not None
+                and str(t.task_id) not in o.recorded
+            ):
+                o.recorded.add(str(t.task_id))
                 m = d.measured
                 records.append(
                     HistoryRecord(
@@ -1123,8 +1143,13 @@ class Recovery:
 
     def _observe(self, records: list[HistoryRecord]) -> None:
         engine = self.engine
-        if engine.started and engine.plan is not None and engine.plan.alive():
-            engine._ack(lambda i: ObserveRequest(id=i, records=records))
+        if engine.started:
+            # A lost observe is repaired: a restarted plan --serve reads
+            # these records from this run's history files.
+            engine._soft(
+                "observe",
+                lambda: engine._ack(lambda i: ObserveRequest(id=i, records=records)),
+            )
         else:
             self.observations += records
 
@@ -1191,7 +1216,12 @@ class Recovery:
         then the background compaction."""
         if self.observations:
             records, self.observations = self.observations, []
-            self.engine._ack(lambda i: ObserveRequest(id=i, records=records))
+            self.engine._soft(
+                "observe",
+                lambda: self.engine._ack(
+                    lambda i: ObserveRequest(id=i, records=records)
+                ),
+            )
         self.start_compaction(self.engine.rule_names)
 
     def match(self, rec: JobRecord) -> OrphanSuccess | None:

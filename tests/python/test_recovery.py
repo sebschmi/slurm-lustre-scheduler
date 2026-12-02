@@ -69,6 +69,8 @@ class Slurm(Cluster):
     def __init__(self) -> None:
         super().__init__()
         self.acct = True
+        #: Names whose squeue line comes out garbled.
+        self.garble: set[str] = set()
 
     def __call__(
         self, argv: Sequence[str], stdin: str | None, timeout: float
@@ -96,7 +98,16 @@ class Slurm(Cluster):
                 if j["name"] in names.split(",") and self.acct
             ]
             return CmdResult(argv, 0, "\n".join(rows) + "\n", "")
-        return super().__call__(argv, stdin, timeout)
+        result = super().__call__(argv, stdin, timeout)
+        if argv[0] == "squeue" and self.garble:
+            lines = [
+                ln
+                for ln in result.stdout.splitlines()
+                if not any(ln.endswith(f"|{n}") for n in self.garble)
+            ]
+            lines += [f"garbled|{n}" for n in sorted(self.garble)]
+            result = CmdResult(argv, 0, "\n".join(lines) + "\n", "")
+        return result
 
     def add(self, name: str, state: str = "RUNNING") -> str:
         job_id = str(self.next_id)
@@ -1029,3 +1040,62 @@ def test_dead_run_stays_open_when_our_index_fails(
     dead = index_events(a.engine.state, a.engine.run_id)
     assert not any(isinstance(e, RunIndexEnded) for e in dead)
     assert "recovered again" in b.host.messages("error")
+
+
+def test_garbled_squeue_line_of_an_adopted_worker_fails_the_poll(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """Fail closed (P6 #17 B3) also for adopted workers of dead runs: a
+    garbled squeue line carrying their prefix is a failed poll, never "the
+    worker has left the queue"; once it reads again, the worker is still
+    adopted, and is collected only when it has really ended."""
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    slurm = slurm_of(a)
+    name = str(WorkerName.make(a.engine.run_id, 1))
+    slurm.garble.add(name)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    # Also during recovery: the worker is adopted, not collected.
+    assert b.engine.adopted_names == {name}
+    assert "squeue failed during recovery" in b.host.messages("warning")
+    b.cycle()
+    assert b.engine.adopted_names == {name}
+    assert "status cycle failed" in b.host.messages("warning")
+    slurm.garble.clear()
+    b.cycle(advance=400)
+    assert b.engine.adopted_names == {name}
+    a.finish(worker, {})
+    b.cycle(advance=400)
+    assert b.engine.adopted_names == set()
+    # The dead run's prefix is dropped once it has no orphan left.
+    assert b.engine.slurm.adopted_prefixes == set()
+
+
+def test_collection_retry_writes_history_once(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A collection that fails after the history was written and is retried
+    writes each task's history line once (as Worker.recorded)."""
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    a.finish(worker, {})
+    assert b.engine.recovery is not None
+    real = recovery.Recovery._retention
+    calls = []
+
+    def failing_once(self: Any, *args: Any) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("injected")
+        real(self, *args)
+
+    monkeypatch.setattr(recovery.Recovery, "_retention", failing_once)
+    b.cycle()
+    b.cycle(advance=400)
+    assert b.engine.adopted_names == set()
+    path = b.engine.state.history_dir("r") / f"{b.engine.run_id}.jsonl"
+    records = read_self_describing(HistoryRecord, path.read_bytes()).lines
+    assert len(records) == 2
