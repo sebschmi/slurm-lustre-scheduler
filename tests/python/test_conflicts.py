@@ -319,6 +319,9 @@ def _check_against_reference(  # noqa: PLR0915
     assert not new._dirs
     assert not new._index.wd.members
     assert not new._index.rd.members
+    for index in (new._index, new._quiet):
+        for p in (index.wd, index.wt, index.rd, index.rt):
+            assert not p.members
 
 
 def test_conflict_map_matches_reference_plain_dirs() -> None:
