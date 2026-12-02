@@ -161,8 +161,13 @@ class PlanProcess:
 
     def request(self, make: Callable[[int], _Request], expect: type[R]) -> R:
         """Sends ``make(id)`` and returns its reply, which must be ``expect``."""
-        request = make(self._take_id())
-        self._write(to_line(request))
+        return self.request_line(lambda i: to_line(make(i)), expect)
+
+    def request_line(self, make: Callable[[int], bytes], expect: type[R]) -> R:
+        """Sends the request line ``make(id)`` (already serialized, with its
+        newline) and returns its reply, which must be ``expect``."""
+        request_id = self._take_id()
+        self._write(make(request_id))
         text = self._read_line()
         try:
             reply: Any = parse_line(PlanReply, text)
@@ -170,8 +175,8 @@ class PlanProcess:
             raise PlanCrash(f"invalid reply: {e}: {text[:200]}") from e
         if isinstance(reply, ErrorReply):
             raise PlanError(reply.message)
-        if reply.id != request.id:
-            raise PlanCrash(f"reply id {reply.id} for request {request.id}")
+        if reply.id != request_id:
+            raise PlanCrash(f"reply id {reply.id} for request {request_id}")
         if not isinstance(reply, expect):
             raise PlanCrash(f"unexpected reply {type(reply).__name__}")
         return reply

@@ -228,10 +228,15 @@ fn ended_runs(state_dir: &Path) -> std::io::Result<Vec<(sls_schema::RunId, f64)>
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
+    // The latest `end` of each run counts (as in the plugin's check).
     let mut ended: Vec<(sls_schema::RunId, f64)> = Vec::new();
     for line in sls_schema::jsonl::read_self_describing::<ActiveLine>(&bytes).lines {
-        if line.event == ActiveEvent::End && !ended.iter().any(|(r, _)| *r == line.run_id) {
-            ended.push((line.run_id, line.at));
+        if line.event != ActiveEvent::End {
+            continue;
+        }
+        match ended.iter_mut().find(|(r, _)| *r == line.run_id) {
+            Some((_, at)) => *at = at.max(line.at),
+            None => ended.push((line.run_id, line.at)),
         }
     }
     Ok(ended)
