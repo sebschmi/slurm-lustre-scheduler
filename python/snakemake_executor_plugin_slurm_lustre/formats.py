@@ -1881,8 +1881,14 @@ def _is_int(value: object) -> bool:
 _HINTS: dict[type, dict[str, Any]] = {}
 
 
+_FIELDS: dict[type, tuple[dataclasses.Field[Any], ...]] = {}
+
+
 def _fields(cls: type) -> tuple[dataclasses.Field[Any], ...]:
-    return dataclasses.fields(typing.cast(Any, cls))
+    fields = _FIELDS.get(cls)
+    if fields is None:
+        fields = _FIELDS[cls] = dataclasses.fields(typing.cast(Any, cls))
+    return fields
 
 
 def _hints(cls: type) -> dict[str, Any]:
@@ -2037,21 +2043,54 @@ def _decode_record(cls: type[_Record], value: Any, where: str) -> Any:  # noqa: 
     return cls(**kwargs)
 
 
+#: Per record class: the envelope/tag items and, per field, its name and
+#: whether its hint is f64 (written as a float).
+_ENCODE_PLANS: dict[
+    type, tuple[tuple[tuple[str, Any], ...], tuple[tuple[str, bool], ...]]
+] = {}
+
+
+def _encode_plan(
+    cls: type[_Record],
+) -> tuple[tuple[tuple[str, Any], ...], tuple[tuple[str, bool], ...]]:
+    plan = _ENCODE_PLANS.get(cls)
+    if plan is None:
+        head: list[tuple[str, Any]] = []
+        if cls.TAG_FIELD is not None:
+            head.append((cls.TAG_FIELD, cls.TAG))
+        if cls.FORMAT is not None:
+            head.append(("format", cls.FORMAT))
+            head.append(("version", FORMAT_VERSIONS[cls.FORMAT]))
+        hints = _hints(cls)
+        fields = tuple(
+            (
+                f.name,
+                hints[f.name] is float
+                or (_is_union(hints[f.name]) and float in get_args(hints[f.name])),
+            )
+            for f in _fields(cls)
+        )
+        plan = _ENCODE_PLANS[cls] = (tuple(head), fields)
+    return plan
+
+
 def _encode(value: Any) -> Any:
     if isinstance(value, _Record):
-        cls = type(value)
-        out: dict[str, Any] = {}
-        if cls.TAG_FIELD is not None:
-            out[cls.TAG_FIELD] = cls.TAG
-        if cls.FORMAT is not None:
-            out["format"] = cls.FORMAT
-            out["version"] = FORMAT_VERSIONS[cls.FORMAT]
-        hints = _hints(cls)
-        for f in _fields(cls):
-            v = getattr(value, f.name)
+        head, fields = _encode_plan(type(value))
+        out: dict[str, Any] = dict(head)
+        for name, is_float in fields:
+            v = getattr(value, name)
             if v is None:
                 continue
-            out[f.name] = _encode_hinted(hints[f.name], v)
+            if is_float:
+                # f64 fields are always written as floats (3.0, not 3).
+                if isinstance(v, bool) or not isinstance(v, int | float):
+                    raise FormatError("schema", f"expected a number, got {v!r}")
+                out[name] = float(v)
+            elif isinstance(v, _CheckedStr):
+                out[name] = str(v)
+            else:
+                out[name] = _encode(v)
         return out
     if isinstance(value, list | tuple):
         return [_encode(v) for v in value]
@@ -2059,17 +2098,6 @@ def _encode(value: Any) -> Any:
         # Maps are written with sorted keys (Rust BTreeMap / serde_json Map).
         return {k: _encode(value[k]) for k in sorted(value)}
     return value
-
-
-def _encode_hinted(hint: Any, value: Any) -> Any:
-    # f64 fields are always written as floats (3.0, not 3).
-    if hint is float or (_is_union(hint) and float in get_args(hint)):
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            raise FormatError("schema", f"expected a number, got {value!r}")
-        return float(value)
-    if isinstance(value, _CheckedStr):
-        return str(value)
-    return _encode(value)
 
 
 def format_float(value: float) -> str:
@@ -2133,17 +2161,54 @@ def _dumps(value: _Record) -> str:
     return "".join(out)
 
 
-def to_canonical(value: _Record) -> str:
+#: Whether :func:`to_canonical` checks what it writes by reading it back
+#: (``SLS_VALIDATE_WRITES=1``; the tests set it). Off by default: the read
+#: back costs about 2/3 of the writers' time and only catches bugs of the
+#: writers themselves (P9).
+VALIDATE_WRITES = os.environ.get("SLS_VALIDATE_WRITES", "") not in ("", "0")
+
+#: A float in Python's exponent notation (``1e-05``, ``1.5e+16``), which
+#: Rust writes differently (``0.00001``, ``1.5e16``). Also matches such text
+#: inside strings: then the slow path writes it, with the same result.
+_PY_EXPONENT = re.compile(r"\de[+-]\d")
+
+
+def _dumps_fast(value: _Record) -> str:
+    """``_dumps`` through the C JSON encoder; falls back to ``_dumps`` when
+    the text may contain a float that Rust formats differently."""
+    try:
+        text = json.dumps(
+            _encode(value), ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        )
+    except (TypeError, ValueError) as e:
+        if isinstance(e, FormatError):
+            raise
+        raise FormatError("schema", str(e)) from None
+    if _PY_EXPONENT.search(text):
+        return _dumps(value)
+    return text
+
+
+def to_canonical(value: _Record, *, validate: bool | None = None) -> str:
     """The canonical JSON text (no trailing newline), byte-identical to
     Rust's ``to_canonical``.
 
-    The value is checked first, so writers never write what readers refuse:
-    the text must parse back (types, integer ranges, enum values,
-    identifier syntax, no lone surrogates: ``schema``), pass the semantic
-    rules (``semantic``) and re-serialize to the same text (e.g. integers
-    beyond u64 in the model would not)."""
+    Always checked: the semantic rules (``semantic``), no NaN or infinity,
+    no lone surrogates (``schema``). With ``validate`` (default:
+    :data:`VALIDATE_WRITES`) the text must also parse back (types, integer
+    ranges, enum values, identifier syntax: ``schema``) and re-serialize to
+    the same text (e.g. integers beyond u64 in the model would not), so
+    writers never write what readers refuse."""
     if not isinstance(value, _Record):
         raise FormatError("schema", f"not a format record: {value!r}")
+    if not (VALIDATE_WRITES if validate is None else validate):
+        _validated(value)
+        text = _dumps_fast(value)
+        try:
+            text.encode()
+        except UnicodeEncodeError:
+            raise FormatError("schema", "lone surrogate in a string") from None
+        return text
     text = _dumps(value)
     try:
         parsed = _loads_or_not_json(text)

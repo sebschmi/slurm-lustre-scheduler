@@ -1,11 +1,17 @@
 """Directory conflicts (plan §4.3)."""
 
 import random
+from collections import Counter
 
+from conflicts_reference import ConflictMap as ReferenceMap
+from conflicts_reference import _SortedIndex as ReferenceIndex
+from conflicts_reference import local_conflicts as reference_local_conflicts
 from snakemake_executor_plugin_slurm_lustre.conflicts import (
     FORBIDDEN_LAYOUT_HINT,
+    Conflict,
     ConflictMap,
     JobDirs,
+    _PathIndex,
     local_conflicts,
     normalize,
 )
@@ -129,3 +135,258 @@ def test_summary_lists_possible_local_conflicts() -> None:
     ]
     found = local_conflicts(local, remote)
     assert found == {("/w/r/a", "merge"): 1}
+
+
+# ---------------------------------------------------------------------------
+# P9: the per-directory queues and the trie index against the P8 map
+# (tests/python/conflicts_reference.py) and a brute-force pairwise model.
+
+_DIRS = [
+    "/w",
+    "/w/a",
+    "/w/a/b",
+    "/w/a/b/c",
+    "/w/a/c",
+    "/w/ab",
+    "/w/b",
+    "/w/b/x",
+    "/v",
+    "/v/a",
+]
+
+
+def _below(p: str, root: str) -> bool:
+    """``p`` is ``root`` or inside it."""
+    return p == root or p.startswith(root.rstrip("/") + "/")
+
+
+def _reasons(new: JobDirs, old: JobDirs) -> set[Conflict]:
+    """Every (dir, kind) in which the job ``new`` conflicts with ``old``
+    (the rule of the module docstring, pair by pair)."""
+    found: set[Conflict] = set()
+    for d in new.write_dirs:
+        found |= {Conflict(d, "write-write") for p in old.write_dirs if p == d}
+        found |= {Conflict(d, "read-write") for p in old.read_dirs if p == d}
+        found |= {Conflict(p, "write-write") for p in old.write_trees if _below(d, p)}
+        found |= {Conflict(p, "read-write") for p in old.read_trees if _below(d, p)}
+    for t in new.write_trees:
+        found |= {Conflict(p, "write-write") for p in old.write_dirs if _below(p, t)}
+        found |= {Conflict(p, "read-write") for p in old.read_dirs if _below(p, t)}
+        found |= {
+            Conflict(p, "write-write")
+            for p in old.write_trees
+            if _below(p, t) or _below(t, p)
+        }
+        found |= {
+            Conflict(p, "read-write")
+            for p in old.read_trees
+            if _below(p, t) or _below(t, p)
+        }
+    for d in new.read_dirs:
+        found |= {Conflict(d, "read-write") for p in old.write_dirs if p == d}
+        found |= {Conflict(p, "read-write") for p in old.write_trees if _below(d, p)}
+    for t in new.read_trees:
+        found |= {Conflict(p, "read-write") for p in old.write_dirs if _below(p, t)}
+        found |= {
+            Conflict(p, "read-write")
+            for p in old.write_trees
+            if _below(p, t) or _below(t, p)
+        }
+    return found
+
+
+def _plain(d: JobDirs) -> JobDirs:
+    return JobDirs(d.write_dirs, frozenset(), d.read_dirs, frozenset())
+
+
+def _random_job(rng: random.Random, k: int, trees: bool) -> JobDirs:
+    def some(n: int) -> list[str]:
+        return [f"{rng.choice(_DIRS)}/f{k}_{i}" for i in range(rng.randrange(n))]
+
+    out = some(3)
+    logs = some(2)
+    inp = some(4)
+    outdirs = indirs = []
+    if trees and rng.random() < 0.15:
+        outdirs = [f"{rng.choice(_DIRS)}/t{k}"]
+    if trees and rng.random() < 0.15:
+        indirs = [rng.choice(_DIRS)]
+    if trees and rng.random() < 0.1:
+        outdirs = [*outdirs, rng.choice(_DIRS)]
+    return dirs(out=out, outdirs=outdirs, logs=logs, inp=inp, indirs=indirs)
+
+
+def _check_against_reference(  # noqa: PLR0915
+    seed: int, trees: bool, steps: int, brute: bool = True, p_add: float = 0.5
+) -> None:
+    rng = random.Random(seed)
+    new = ConflictMap()
+    ref = ReferenceMap()
+    jobs: dict[int, JobDirs] = {}  # in the map, in age order
+    k = 0
+    for _ in range(steps):
+        op = rng.random()
+        if op < p_add or not jobs:
+            d = _random_job(rng, k, trees)
+            older = dict(jobs)
+            got = new.add(k, d)
+            want = ref.add(k, d)
+            assert bool(got) == bool(want)
+            assert len(set(got)) == len(got)
+            if not brute:
+                jobs[k] = d
+                k += 1
+                continue
+            every = {o: _reasons(d, od) for o, od in older.items()}
+            every = {o: r for o, r in every.items() if r}
+            assert bool(every) == bool(got)
+            union = set().union(*every.values()) if every else set()
+            assert set(got) <= union
+            assert {c for c in want} <= union
+            # Every plain dir with a conflict is reported (a job that reads
+            # and writes a dir counts as its writer there; subtree reasons:
+            # one per blocker, as before).
+            plain = {
+                c.dir for od in older.values() for c in _reasons(_plain(d), _plain(od))
+            }
+            assert plain <= {c.dir for c in got}
+            # Each conflicting older job is covered by a reported reason.
+            assert all(r & set(got) for r in every.values())
+            jobs[k] = d
+            k += 1
+        else:
+            if op < p_add + (1 - p_add) * 0.6:
+                # A job finishes: it was running, so it is not blocked.
+                candidates = [j for j in jobs if not ref.is_blocked(j)]
+            else:
+                # An error or a cancel: any job, blocked or not.
+                candidates = list(jobs)
+            if not candidates:
+                continue
+            j = rng.choice(candidates)
+            got_r = new.remove(j)
+            want_r = ref.remove(j)
+            assert set(got_r) == set(want_r)
+            ages = [int(str(x)) for x in got_r]
+            assert ages == sorted(ages)  # oldest first
+            assert len(got_r) == len(set(got_r))
+            del jobs[j]
+            assert new.remove(j) == []
+        assert len(new) == len(ref) == len(jobs)
+        for j, jd in jobs.items():
+            blocked = new.is_blocked(j)
+            assert blocked == ref.is_blocked(j)
+            # Blocked exactly while an older job it conflicts with is in the
+            # map (the brute-force definition).
+            assert not brute or blocked == any(
+                _reasons(jd, od) for o, od in jobs.items() if o < j
+            ), (
+                seed,
+                j,
+            )
+    # Draining the map (oldest unblocked first) leaves no state behind.
+    while jobs:
+        j = next(j for j in jobs if not new.is_blocked(j))
+        assert set(new.remove(j)) == set(ref.remove(j))
+        del jobs[j]
+    assert not new._dirs
+    assert not new._index.wd.members
+    assert not new._index.rd.members
+
+
+def test_conflict_map_matches_reference_plain_dirs() -> None:
+    for seed in range(150):
+        _check_against_reference(seed, trees=False, steps=120)
+
+
+def test_conflict_map_matches_reference_with_subtrees() -> None:
+    for seed in range(150):
+        _check_against_reference(1000 + seed, trees=True, steps=120)
+
+
+def test_conflict_map_matches_reference_long_runs() -> None:
+    """Long runs with many jobs per dir (the queues compact their fronts)."""
+    for seed in range(4):
+        _check_against_reference(
+            2000 + seed, trees=seed % 2 == 1, steps=3000, brute=False, p_add=0.55
+        )
+
+
+def test_conflict_map_released_oldest_first() -> None:
+    m = ConflictMap()
+    m.add("w", dirs(out=["/w/d/x"]))
+    for i in range(5):
+        m.add(f"r{i}", dirs(inp=[f"/w/d/y{i}"]))
+    m.add("w2", dirs(out=["/w/d/z"]))
+    # The writer left: every reader runs, the next writer still waits.
+    assert m.remove("w") == [f"r{i}" for i in range(5)]
+    assert m.is_blocked("w2")
+    for i in range(4):
+        assert m.remove(f"r{i}") == []
+    assert m.remove("r4") == ["w2"]
+
+
+def test_conflict_map_shared_dir_is_linear() -> None:
+    """G3: n jobs writing into one dir (a forbidden layout) cost O(n) in
+    total, not O(n^2): no blocker edges, each removal releases one job."""
+    n = 20000
+    m = ConflictMap()
+    for i in range(n):
+        m.add(i, dirs(out=[f"/w/logs/{i}.log"], inp=[f"/w/in/{i}"]))
+    assert sum(len(e.blockers) + len(e.blocking) for e in m._entries.values()) == 0
+    assert m.pairs[Conflict("/w/logs", "write-write")] == n * (n - 1) // 2
+    for i in range(n - 1):
+        assert m.remove(i) == [i + 1]
+    assert m.remove(n - 1) == []
+
+
+def test_path_index_matches_sorted_list() -> None:
+    rng = random.Random(3)
+    paths = [*_DIRS, "/", "/w/a/b/c/d", "/wa", "/w/a b", "/v/a/b"]
+    for _ in range(100):
+        new = _PathIndex()
+        ref = ReferenceIndex()
+        for step in range(60):
+            p = rng.choice(paths)
+            j = rng.randrange(4)
+            if rng.random() < 0.6:
+                new.add(p, j)
+                ref.add(p, j)
+            else:
+                new.remove(p, j)
+                ref.remove(p, j)
+            if step % 7 == 0 or rng.random() < 0.3:
+                q = rng.choice(paths)
+                # (The sorted list yields the entries of "/" twice for "/".)
+                below = list(new.at_or_below(q))
+                assert len(below) == len(set(below))
+                assert set(below) == set(ref.at_or_below(q))
+                assert sorted(new.at_or_above(q)) == sorted(ref.at_or_above(q))
+                assert set(new.at(q)) == ref.at(q)
+        assert set(new.members) == set(ref.keys)
+
+
+def test_local_conflicts_match_reference() -> None:
+    rng = random.Random(11)
+    for _ in range(100):
+        trees = rng.random() < 0.5
+        remote = [(k, _random_job(rng, k, trees)) for k in range(30)]
+        local = []
+        for i in range(5):
+            d = dirs(
+                out=[f"{rng.choice(_DIRS)}/l{i}"], inp=[f"{rng.choice(_DIRS)}/m{i}"]
+            )
+            related = frozenset(rng.sample(range(30), rng.randrange(10)))
+            local.append((f"rule{i}", d, related))
+        got = local_conflicts(local, remote)
+        want = reference_local_conflicts(local, remote)
+        by_rule: Counter[str] = Counter()
+        for (_, r), n in want.items():
+            by_rule[r] += n
+        got_by_rule: Counter[str] = Counter()
+        for (_, r), n in got.items():
+            got_by_rule[r] += n
+        assert got_by_rule == by_rule
+        for (d_, r), _n in got.items():
+            rule_dirs = next(ld for name, ld, _ in local if name == r)
+            assert any(c.dir == d_ for _, rd in remote for c in _reasons(rule_dirs, rd))

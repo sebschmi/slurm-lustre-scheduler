@@ -11,6 +11,11 @@ import stat
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
+# The writers check what they write by reading it back (P9: off by default
+# for speed). Set before the plugin is imported, and inherited by the
+# Snakemake processes the tests start.
+os.environ["SLS_VALIDATE_WRITES"] = "1"
+
 import pytest
 
 from snakemake_executor_plugin_slurm_lustre._version import DIST_NAME, __version__

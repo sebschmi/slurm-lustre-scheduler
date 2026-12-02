@@ -6,6 +6,7 @@ re-serialize the fixtures identically."""
 
 import dataclasses
 import json
+import math
 import os
 import types
 import typing
@@ -1052,3 +1053,70 @@ def test_replay_mirror_removed_sample_tasks_are_not_outstanding() -> None:
     # forget (submitted) keeps it outstanding.
     mirror.forget([f.TaskId("1-1")])
     assert mirror.calibration_request(2).groups[0].outstanding == ["1-1"]
+
+
+# ---------------------------------------------------------------------------
+# P9: the fast (non-validating) writer path writes the same bytes.
+
+
+def test_tests_run_with_validating_writers() -> None:
+    assert f.VALIDATE_WRITES
+
+
+def _records(path: Path) -> list[Any]:
+    result = f.check_bytes(path.read_bytes())
+    read = result.read
+    return ([read.header] if read.header is not None else []) + list(read.lines)
+
+
+@pytest.mark.parametrize("path", VALID, ids=lambda p: p.name)
+def test_fast_writer_matches_validating_writer(path: Path) -> None:
+    for record in _records(path):
+        assert f.to_canonical(record, validate=False) == f.to_canonical(
+            record, validate=True
+        )
+
+
+def _float_field(record: Any) -> str:
+    hints = typing.get_type_hints(type(record))
+    return next(
+        fld.name
+        for fld in dataclasses.fields(record)
+        if hints[fld.name] is float and getattr(record, fld.name) is not None
+    )
+
+
+def test_fast_writer_formats_floats_like_rust() -> None:
+    record = _records(FIXTURES / "valid/sls-history.jsonl")[0]
+    name = _float_field(record)
+    lines = (FIXTURES / "floats.txt").read_text().split()
+    for line in lines:
+        value = float(line)
+        if value < 0:
+            continue
+        changed = dataclasses.replace(record, **{name: value})
+        try:
+            slow = f.to_canonical(changed, validate=True)
+        except f.FormatError:
+            # The semantic rules refuse the value: so does the fast path.
+            with pytest.raises(f.FormatError):
+                f.to_canonical(changed, validate=False)
+            continue
+        assert f.to_canonical(changed, validate=False) == slow
+        assert f'"{name}":{line}' in slow
+
+
+def test_fast_writer_refuses_what_json_cannot_hold() -> None:
+    record = _records(FIXTURES / "valid/sls-history.jsonl")[0]
+    name = _float_field(record)
+    for bad in (math.nan, math.inf):
+        with pytest.raises(f.FormatError):
+            f.to_canonical(dataclasses.replace(record, **{name: bad}), validate=False)
+    hints = typing.get_type_hints(type(record))
+    text_field = next(
+        fld.name for fld in dataclasses.fields(record) if hints[fld.name] is str
+    )
+    with pytest.raises(f.FormatError, match="surrogate"):
+        f.to_canonical(
+            dataclasses.replace(record, **{text_field: "a\ud800b"}), validate=False
+        )
