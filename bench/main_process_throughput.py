@@ -107,6 +107,16 @@ def _cmdline(pid: int) -> list[str]:
         return []
 
 
+def _default_sigint() -> None:
+    """A bench started from a non-interactive background shell inherits
+    SIGINT ignored, and Python keeps that; so would Snakemake, which then
+    ignores the timeout's SIGINT (review P8R4-7). A handled signal is reset
+    to its default at exec, so handling it here gives the child SIGINT's
+    default (no preexec_fn, which is unsafe with the fake Slurm's threads)."""
+    if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
 def _cpu(pid: int, children: bool = False) -> float | None:
     """utime + stime of ``pid``; with ``children`` also the CPU of its
     waited-for children (cutime + cstime: the ILP solver, Slurm commands)."""
@@ -243,6 +253,7 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
     start = time.monotonic()
     try:
         with open(log_path, "w") as log:
+            _default_sigint()
             proc = subprocess.Popen(
                 argv,
                 cwd=workdir,
@@ -270,7 +281,8 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
                     if time.monotonic() - start > args.timeout:
                         timed_out = True
                         os.killpg(proc.pid, signal.SIGINT)
-                        proc.wait(60)
+                        # With real Slurm, Snakemake cancels its workers first.
+                        proc.wait(60 if args.slurm == "fake" else 600)
                         break
                     time.sleep(0.5)
             except BaseException:

@@ -28,10 +28,10 @@ rerun-incomplete: true
 # Every held, queued or running job counts against `jobs` until it finishes,
 # and a worker packs up to 2000 runs: keep it high, or workers stay half
 # empty. Keep it above the total number of jobs of the target you run
-# (`snakemake -n <target>`): when `jobs` jobs are in flight and more are ready,
-# Snakemake's scheduler loop spins and starves the plugin's status thread, so
-# the run can stall for many minutes (D14, docs/benchmarks.md; measured on the
-# fake Slurm). Larger targets: split them or raise `jobs` (~20 KB of Snakemake
+# (`snakemake -n --quiet rules <target> | grep -m1 '^total'`): when `jobs`
+# jobs are in flight and more are ready, Snakemake's scheduler loop spins and
+# starves the plugin's status thread, so the run can stall for many minutes
+# (D14, docs/benchmarks.md; measured on the fake Slurm). Larger targets: split them or raise `jobs` (~20 KB of Snakemake
 # memory per job). `jobs` does not cap local jobs here (see local_slots below).
 jobs: 100000
 # Snakemake hands over at most 100 jobs per second by default; raise it so
@@ -45,6 +45,11 @@ cores: 100000
 # parsed but never read), and `jobs` above does not cap them either, so they
 # are capped by a resource of their own: at most 2 local jobs at a time
 # (every TSE local rule takes one `local_slots`; remote jobs take none).
+# The cap has a cost: while more local jobs are ready than slots, Snakemake's
+# scheduler loop spins at 100 % CPU and local jobs pass at only ~10/s, which
+# also slows the remote jobs (status thread starved). TSE's
+# tsalign_statistics_files (~48,000 per build) makes such a backlog; how to
+# avoid it is an open decision (docs/user-guide.md, "Cap the local jobs").
 # A rule made local later (e.g. compare_ts, tsverify) must be added here too.
 resources:
   - local_slots=2
