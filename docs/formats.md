@@ -12,7 +12,7 @@ Every file and stream that slurm-lustre-scheduler reads or writes (plan §2, §3
 - **Optional fields** are left out when absent; readers also accept `null`.
 - **Canonical form.** Compact JSON, fields in declaration order, map keys sorted, floats in Rust's shortest round-trip notation (`3.0`, `1e-7`, `0.00001`, `1e+16`). Rust and Python produce the same bytes (`to_canonical`).
 - **What is JSON** (serde_json's `Value` rules, mirrored in Python): no `NaN`/`Infinity`, no lone surrogates, numbers within the f64 range, nesting depth below 128. `-0` reads as the float `-0.0`, and integers outside i64/u64 read as floats (this matters only inside the opaque `model`).
-- **Writers validate.** `to_canonical`, `to_line` and `append_line` refuse values that readers would refuse (Rust: the semantic rules; Python also types, ranges, enum values, identifier syntax, lone surrogates, and that the text reads back identically).
+- **Writers validate.** `to_canonical`, `to_line` and `append_line` refuse values that readers would refuse (Rust: the semantic rules). Python checks the semantic rules, NaN/infinity and lone surrogates on every write; with `SLS_VALIDATE_WRITES=1` (set by the tests) it also checks types, ranges, enum values, identifier syntax and that the text reads back identically. That read-back costs about 9/10 of a write, so it is off by default (P9).
 - **Paths** are UTF-8 strings without NUL bytes.
 - **Identifiers.**
   - run id: UTC start time and 64 random bits, `20261201T143005Z-0123456789abcdef` (W4);

@@ -2163,8 +2163,8 @@ def _dumps(value: _Record) -> str:
 
 #: Whether :func:`to_canonical` checks what it writes by reading it back
 #: (``SLS_VALIDATE_WRITES=1``; the tests set it). Off by default: the read
-#: back costs about 2/3 of the writers' time and only catches bugs of the
-#: writers themselves (P9).
+#: back (with the slow serializer) makes a write about 10x slower and only
+#: catches bugs of the writers themselves (P9).
 VALIDATE_WRITES = os.environ.get("SLS_VALIDATE_WRITES", "") not in ("", "0")
 
 #: A float in Python's exponent notation (``1e-05``, ``1.5e+16``), which
@@ -2174,18 +2174,21 @@ _PY_EXPONENT = re.compile(r"\de[+-]\d")
 
 
 def _dumps_fast(value: _Record) -> str:
-    """``_dumps`` through the C JSON encoder; falls back to ``_dumps`` when
+    """``_dumps`` through the C JSON encoder; falls back to ``_dump`` when
     the text may contain a float that Rust formats differently."""
     try:
+        encoded = _encode(value)
         text = json.dumps(
-            _encode(value), ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            encoded, ensure_ascii=False, separators=(",", ":"), allow_nan=False
         )
+        if _PY_EXPONENT.search(text):
+            out: list[str] = []
+            _dump(encoded, out)
+            text = "".join(out)
     except (TypeError, ValueError) as e:
         if isinstance(e, FormatError):
             raise
         raise FormatError("schema", str(e)) from None
-    if _PY_EXPONENT.search(text):
-        return _dumps(value)
     return text
 
 

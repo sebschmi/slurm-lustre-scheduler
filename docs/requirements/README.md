@@ -13,6 +13,7 @@ The requirements of slurm-lustre-scheduler, one file per part of the plan (`docs
 | P6 | #17 | [P6.md](P6.md) | plugin core |
 | P7 | #18 | [P7.md](P7.md) | restart, recovery, history |
 | P8 | #19 | [P8.md](P8.md) | documentation, benchmarks, pilot plan |
+| P9 | #30 | [P9.md](P9.md) | main-process performance of the plugin |
 
 Each part's issue holds its checklist, its review findings and their resolutions. The tracking issue is #2.
 
