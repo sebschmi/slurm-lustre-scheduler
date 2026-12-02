@@ -42,7 +42,7 @@ Every file and stream that slurm-lustre-scheduler reads or writes (plan §2, §3
 | `sls-history` | `history/<rule>/<run-id>.jsonl`, compacted files | every line enveloped | `sls-history.schema.json` |
 | `sls-history-compacted` | `history/<rule>/compacted.json` | document | `sls-history-compacted.schema.json` |
 | `sls-model` | `history/<rule>/model.json` | document | `sls-model.schema.json` |
-| `sls-claim` | `runs/<dead-id>.recovering.<n>`, the compaction claim in `history/<rule>/` | document | `sls-claim.schema.json` |
+| `sls-claim` | `runs/<dead-id>.recovering.<n>`, `history/<rule>/.compacting.<n>` | document | `sls-claim.schema.json` |
 | `sls-plan-request` | `plan --serve` stdin | header `hello` + request lines | `sls-plan-request.header.schema.json`, `sls-plan-request.schema.json` |
 | `sls-plan-reply` | `plan --serve` stdout | header `hello` + reply lines | `sls-plan-reply.header.schema.json`, `sls-plan-reply.schema.json` |
 
@@ -83,7 +83,7 @@ So that a crash cannot leak a compacted file, a compactor first updates the poin
 `rule`, `fitted_at`, `n_records`, `model_token` (opaque), `model` (an object owned by `sls-predict`, P4). `sls-predict` writes `model` with a `layout` number (1) and refuses other layouts and inconsistent objects (`RuleModel::from_snapshot`); the object holds the kept columns, the level dictionaries, per target `mu`, `sigma2`, `tau2_v`, every block's τ², counts and effects, and the calibration residuals of the newest versions.
 
 ### Claim file (`sls-claim`)
-Created with `O_EXCL` in heartbeat mode: `runs/<dead-id>.recovering.<n>` (`purpose` `recovery`, `target` the dead run's id, never the claimant itself) and the compaction claim in `history/<rule>/` (`purpose` `compaction`, `target` the rule). Fields: `purpose`, `target`, `claimant` (run id), `host`, `boot_id?`, `pid`, `pid_start_ticks`, `at`. A claim is stale when its claimant fails the liveness test, judged from these fields as for a run index header.
+Created with `O_EXCL` in heartbeat mode: `runs/<dead-id>.recovering.<n>` (`purpose` `recovery`, `target` the dead run's id, never the claimant itself) and the compaction claim in `history/<rule>/` (`purpose` `compaction`, `target` the rule). Fields: `purpose`, `target`, `claimant` (run id), `host`, `boot_id?`, `pid`, `pid_start_ticks`, `at`. A claim is stale when its claimant fails the liveness test, judged from these fields as for a run index header. Claims are numbered: a claimant creates the first `<n>` whose lower claims are all stale, with the complete content at once (a temporary file `link()`ed to the name, which fails if it exists); it unlinks its own claim when done, stale ones stay. See [recovery.md](recovery.md).
 
 ### `plan --serve` protocol (`sls-plan-request`, `sls-plan-reply`)
 JSON lines; every request has an `id` and gets exactly one reply with the same `id` (tag `op`). The first line of each stream is `hello` (types `HelloRequest`/`HelloReply`, the stream header) and carries `format`/`version`. A stream whose first line is not `hello` is a `format` error; `hello` is not a valid later line (`schema`).
