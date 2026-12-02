@@ -11,7 +11,8 @@
 #
 # TSE change still needed (Q6): rule compare_ts is a `run:` rule, so each of
 # its ~5,800 jobs runs an inner Snakemake in its own Slurm job. Make it a
-# local rule (`localrules: compare_ts`) or turn it into a `shell:` rule.
+# local rule (`localrules: compare_ts`, then also `compare_ts:local_slots=1`
+# under set-resources below) or turn it into a `shell:` rule; Sebastian's call.
 
 executor: slurm-lustre
 software-deployment-method: "conda"
@@ -24,10 +25,14 @@ software-deployment-method: "conda"
 # (docs/user-guide.md, "Restarts and recovery").
 rerun-incomplete: true
 
-# Every held or submitted job counts against `jobs`, and a worker packs up to
-# 2000 runs: keep it high, or workers stay half empty. Keep it above the number
-# of jobs that can be ready at once (after build_tsalign ~48,000): with more
-# ready jobs than `jobs`, Snakemake's main loop can stall (D14, benchmarks.md).
+# Every held, queued or running job counts against `jobs` until it finishes,
+# and a worker packs up to 2000 runs: keep it high, or workers stay half
+# empty. Keep it above the total number of jobs of the target you run
+# (`snakemake -n --quiet rules <target> | grep -m1 '^total'`): when `jobs`
+# jobs are in flight and more are ready, Snakemake's scheduler loop spins and
+# starves the plugin's status thread, so the run can stall for many minutes
+# (D14, docs/benchmarks.md; measured on the fake Slurm). Larger targets: split them or raise `jobs` (~20 KB of Snakemake
+# memory per job). `jobs` does not cap local jobs here (see local_slots below).
 jobs: 100000
 # Snakemake hands over at most 100 jobs per second by default; raise it so
 # the plugin sees enough ready jobs to fill workers (D12). The pilot measures
@@ -36,8 +41,42 @@ max-jobs-per-timespan: "2000/1s"
 # Snakemake's own resource bookkeeping: cores must not limit the jobs above.
 cores: 100000
 # Local rules run on the login node (4 cores, 31 GB, shared with Snakemake
-# and plan --serve).
-local-cores: 2
+# and plan --serve). `local-cores` does nothing in Snakemake 9.27 (it is
+# parsed but never read), and `jobs` above does not cap them either, so they
+# are capped by a resource of their own: at most 2 local jobs at a time
+# (every TSE local rule takes one `local_slots`; remote jobs take none).
+# The cap has a cost: while more local jobs are ready than slots, Snakemake's
+# scheduler loop spins at 100 % CPU and local jobs pass at only ~10/s, which
+# also slows the remote jobs (status thread starved). TSE's
+# tsalign_statistics_files (~48,000 per build) makes such a backlog; how to
+# avoid it is an open decision (docs/user-guide.md, "Cap the local jobs").
+# A rule made local later (e.g. compare_ts, tsverify) must be added here too.
+resources:
+  - local_slots=2
+set-resources:
+  - report_all:local_slots=1
+  - report_ari_email:local_slots=1
+  - report_heli_email:local_slots=1
+  - report_preliminary_bench:local_slots=1
+  - report_bench:local_slots=1
+  - report_test:local_slots=1
+  - test_tschainalign:local_slots=1
+  - copy_show_svg:local_slots=1
+  - copy_show_png:local_slots=1
+  - tsalign_ari_window:local_slots=1
+  - tsalign_heli_window:local_slots=1
+  - tsalign_statistics_files:local_slots=1
+  - fpa_filter:local_slots=1
+  - fpa_extract_ts:local_slots=1
+  - fpa_combine_statistics:local_slots=1
+  - generate_named_sequence_pair:local_slots=1
+  - create_human_ngram_model:local_slots=1
+  - download_reference_genome:local_slots=1
+  - download_tsalign:local_slots=1
+  - download_tsgen:local_slots=1
+  - download_tsstat:local_slots=1
+  - download_tsverify:local_slots=1
+  - download_fpa:local_slots=1
 # Lustre is coherent across nodes, and outputs are checked only after the
 # worker left squeue: a short wait suffices (a missing output fails after it).
 latency-wait: 30
@@ -57,8 +96,9 @@ keep-going: false
 # Greedy: the ILP selector writes solver files into TMPDIR every selection
 # cycle (TSE: "ILP creates files in bad locations"). Greedy's cost per
 # selection cycle grows with the number of ready jobs (locally 51 jobs/s with
-# 40,000 ready); the subsample bounds it (155 jobs/s). See the guide,
-# "Running a workflow" and "Workflow size".
+# 40,000 ready); the subsample bounds it (155 jobs/s; it ignores rule
+# priorities, which TSE does not use). See the guide, "Running a workflow" and
+# "Workflow size".
 scheduler: "greedy"
 scheduler-subsample: 4000
 config: "datadir=/home/sebschmi/git/tsalign/data"

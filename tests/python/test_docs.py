@@ -37,6 +37,34 @@ TSE_RULES = (
     "build_tsalign",
 )
 
+#: The local rules of template-switch-experiments (``localrules:`` in its
+#: Snakefile at commit b1b60c8): the profile caps each with ``local_slots``.
+TSE_LOCAL_RULES = (
+    "report_all",
+    "report_ari_email",
+    "report_heli_email",
+    "report_preliminary_bench",
+    "report_bench",
+    "report_test",
+    "test_tschainalign",
+    "copy_show_svg",
+    "copy_show_png",
+    "tsalign_ari_window",
+    "tsalign_heli_window",
+    "tsalign_statistics_files",
+    "fpa_filter",
+    "fpa_extract_ts",
+    "fpa_combine_statistics",
+    "generate_named_sequence_pair",
+    "create_human_ngram_model",
+    "download_reference_genome",
+    "download_tsalign",
+    "download_tsgen",
+    "download_tsstat",
+    "download_tsverify",
+    "download_fpa",
+)
+
 ROW = re.compile(r"^\| `slurm-lustre-([a-z0-9-]+)` \| `([^`]*)` \|")
 
 
@@ -190,6 +218,81 @@ def test_rerun_incomplete_warning_without_the_key(
     profile = tse_profile_copy(tmp_path, "rerun-incomplete: true\n")
     output = run_with_tse_profile(tmp_path, fake_binary, profile)
     assert output.count(RERUN_WARNING) == 1, output
+
+
+def test_tse_profile_caps_every_local_rule() -> None:
+    """P8R3-1: every TSE local rule takes one of the login node's
+    ``local_slots``, and no remote rule does (it would be throttled)."""
+    profile = load_profile()
+    assert "local-cores" not in profile
+    assert profile["resources"] == ["local_slots=2"]
+    capped = {}
+    for entry in profile["set-resources"]:
+        rule, _, value = entry.partition(":")
+        capped[rule] = value
+    assert capped == {r: "local_slots=1" for r in TSE_LOCAL_RULES}
+    assert not set(capped) & set(TSE_RULES)
+
+
+LOCAL_RULE = "tsalign_statistics_files"
+
+
+def max_concurrent_local_jobs(tmp_path: Path, fake_binary: Path, profile: Path) -> int:
+    """Runs 6 local jobs of 1 s with the slurm-lustre executor and the given
+    profile; returns how many ran at the same time."""
+    pytest.importorskip("snakemake")
+    workdir = tmp_path / "local-wf"
+    workdir.mkdir()
+    (workdir / "Snakefile").write_text(
+        f"localrules: all, {LOCAL_RULE}\n"
+        'rule all:\n    input: expand("o/{i}.txt", i=range(6))\n'
+        f"rule {LOCAL_RULE}:\n"
+        '    output: "o/{i}.txt"\n'
+        '    shell: "date +%s.%N > {output}; sleep 1; date +%s.%N >> {output}"\n'
+        # TSE's remote rule names, which the profile's settings name (unused).
+        + "".join(
+            f'rule {r}:\n    output: "{r}/{{x}}.txt"\n    shell: "touch {{output}}"\n'
+            for r in TSE_RULES
+        )
+    )
+    args = ["--profile", str(profile), "--shadow-prefix", str(tmp_path)]
+    if not wheel_installed():
+        args += ["--slurm-lustre-binary", str(fake_binary)]
+    result = run_snakemake(args, workdir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    events: list[tuple[float, int]] = []
+    for out in (workdir / "o").glob("*.txt"):
+        start, end = (float(x) for x in out.read_text().split())
+        events += [(start, 1), (end, -1)]
+    assert len(events) == 12
+    running = peak = 0
+    for _, step in sorted(events):
+        running += step
+        peak = max(peak, running)
+    return peak
+
+
+@pytest.mark.usefixtures("require_wheel")
+def test_tse_profile_caps_local_jobs(tmp_path: Path, fake_binary: Path) -> None:
+    """P8R3-1: with the profile, Snakemake 9.27.1 runs at most 2 local jobs
+    at a time; without the local_slots resource (local-cores alone does
+    nothing) all 6 run at once, so the cap is what limits them. Needs the
+    wheel: the executor starts plan --serve even for local jobs."""
+    (tmp_path / "capped").mkdir()
+    capped = max_concurrent_local_jobs(
+        tmp_path / "capped", fake_binary, tse_profile_copy(tmp_path / "capped")
+    )
+    assert 1 <= capped <= 2
+    text = PROFILE.read_text()
+    uncapped_text = text[: text.index("resources:\n  - local_slots=2")] + (
+        "local-cores: 2\n" + text[text.index("# Lustre is coherent") :]
+    )
+    uncapped = tmp_path / "uncapped"
+    (uncapped / "profile").mkdir(parents=True)
+    (uncapped / "profile" / "config.yaml").write_text(
+        uncapped_text.replace(CONDA_LINE, "")
+    )
+    assert max_concurrent_local_jobs(uncapped, fake_binary, uncapped / "profile") > 2
 
 
 def _settings_lines(text: str) -> list[str]:

@@ -51,6 +51,7 @@ from snakemake_executor_plugin_slurm_lustre.recovery import (
     classify,
     match_key,
     process_state,
+    release_claim,
     reusable,
     worker_refs,
 )
@@ -2492,6 +2493,131 @@ def test_review_r7_2_listed_check_sees_claims_above_a_gap(tmp_path: Path) -> Non
     assert acquire_claim(base, me, alive, listed=True) is None
     assert not Path(f"{base}.1").exists()
     assert Path(f"{base}.3").exists()
+
+
+def test_review_r9_1_stale_claim_of_a_live_run_is_kept(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """A stale compaction claim (its child exited) of a run that still
+    lives is not deleted: that run may still release it by name. Once the
+    run is dead (or ended, or its index is gone), it may go."""
+    c = rig(tmp_path)
+    rigs.append(c)
+    c.engine.start()
+    b = rig(tmp_path, slurm_of(c))
+    rigs.append(b)
+    old = ended_history(b.engine.state)
+    directory = b.engine.state.history_dir("r")
+    child = Claim(
+        **{
+            **stale_compaction_claim(1).__dict__,
+            "claimant": c.engine.run_id,
+        }
+    )
+    (directory / ".compacting.1").write_text(to_canonical(child) + "\n")
+    b.engine.rule_names = ["r"]
+    b.engine.start()
+    assert b.engine.recovery is not None
+    b.engine.recovery.shutdown()
+    assert "not compacted" not in b.host.messages("warning")
+    assert not (directory / f"{old}.jsonl").exists()
+    assert sorted(p.name for p in directory.glob(".compacting.*")) == [".compacting.1"]
+    released = b.engine.recovery._run_released
+    assert not released(child, set())
+    assert released(child, {c.engine.run_id})
+    gone = stale_compaction_claim(2)  # no index
+    assert released(gone, set())
+    die(c)
+    assert released(child, set())
+
+
+def _set_header_host(r: Rig, host: str) -> None:
+    """Rewrites the header of ``r``'s index in place (same inode: its flock
+    stays held) to name another host."""
+    path = r.engine.state.run_index(r.engine.run_id)
+    first, rest = path.read_bytes().split(b"\n", 1)
+    header = parse_document(RunIndexHeader, first.decode())
+    import dataclasses
+
+    header = dataclasses.replace(header, host=host)
+    with open(path, "r+b") as f:
+        f.write(to_line(header) + rest)
+        f.truncate()
+
+
+def test_review_r10_5_run_released_on_another_host(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_run_released` for a run of another host: by its index flock when
+    both use flock, else by its heartbeat silence; an index without a
+    header keeps the claim."""
+    c = rig(tmp_path)
+    rigs.append(c)
+    c.engine.start()
+    b = rig(tmp_path, slurm_of(c))
+    rigs.append(b)
+    b.engine.start()
+    assert b.engine.recovery is not None
+    released = b.engine.recovery._run_released
+    child = Claim(**{**stale_compaction_claim(1).__dict__, "claimant": c.engine.run_id})
+    _set_header_host(c, "elsewhere")
+    assert not released(child, set())  # its flock is held
+    die(c, host="elsewhere")
+    assert released(child, set())  # its flock is free
+    # Heartbeat mode on another host: silence.
+    monkeypatch.setenv("SLS_TEST_LIVENESS", "heartbeat")
+    h = rig(tmp_path, slurm_of(c))
+    rigs.append(h)
+    h.engine.start()
+    assert h.engine.index is not None
+    assert h.engine.index.liveness == "heartbeat"
+    die(h, host="elsewhere")
+    monkeypatch.delenv("SLS_TEST_LIVENESS")
+    beat = Claim(**{**stale_compaction_claim(2).__dict__, "claimant": h.engine.run_id})
+    b.now = h.now + 600
+    assert not released(beat, set())
+    b.now = h.now + 901
+    assert released(beat, set())
+    # An index without a header (torn): kept.
+    torn = stale_compaction_claim(3)
+    b.engine.state.run_index(torn.claimant).write_bytes(b"")
+    assert not released(torn, set())
+
+
+def test_review_r10_3_reassign_skips_a_replaced_claim(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """`_reassign_claim` does not overwrite a claim that is no longer ours
+    (our number deleted and taken again)."""
+    b = rig(tmp_path)
+    rigs.append(b)
+    b.engine.start()
+    assert b.engine.recovery is not None
+    recovery_ = b.engine.recovery
+    base = tmp_path / ".compacting"
+    held = acquire_claim(
+        base, recovery_._claim_record("compaction", "r"), recovery_._claimant_alive
+    )
+    assert held is not None
+    os.link(held, tmp_path / "keep")  # keep our inode allocated
+    os.unlink(held)
+    other = stale_compaction_claim(4)
+    held.write_text(to_canonical(other) + "\n")
+    recovery_._reassign_claim(held, os.getpid())
+    assert parse_document(Claim, held.read_text().strip()) == other
+    assert not list(tmp_path.glob(".*.tmp.*"))
+    # Our own claim is rewritten with the child's pid.
+    release_claim(held)
+    assert held.exists()
+    held.unlink()
+    mine = acquire_claim(
+        base, recovery_._claim_record("compaction", "r"), recovery_._claimant_alive
+    )
+    assert mine is not None
+    recovery_._reassign_claim(mine, os.getppid())
+    assert parse_document(Claim, mine.read_text().strip()).pid == os.getppid()
+    release_claim(mine)
+    assert not mine.exists()
 
 
 def test_review_r7_3_oversized_blocker_releases_a_job_sent_blocked(
