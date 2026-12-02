@@ -439,3 +439,90 @@ def test_review_r9_4_error_in_the_check_releases_our_claim(tmp_path: Path) -> No
     assert not Path(f"{base}.1").exists()
     other = _claim(11)
     assert acquire_claim(base, other, lambda x: True, listed=True) == Path(f"{base}.1")
+
+
+def test_review_r10_1_stale_deletion_checks_the_inode(tmp_path: Path) -> None:
+    """P7R10-1 (seed 470 of the random model, made deterministic): we read
+    a stale claim at 1; before we delete it, another holder deletes it and
+    a newcomer links 1 again. We do not delete the newcomer's claim (it
+    would have to yield to ours anyway: defence in depth)."""
+    base = tmp_path / ".compacting"
+    _write(Path(f"{base}.1"), _claim(1))  # stale, its run is gone
+    me, newcomer = _claim(10), _claim(11)
+    live = {str(me.claimant), str(newcomer.claimant)}
+
+    def alive(x: Any) -> bool:
+        return str(x.claimant) in live
+
+    def released(x: Any) -> bool:
+        return not alive(x)
+
+    real_read = recovery.read_claim
+    swapped = {"done": False}
+
+    def read(path: Path) -> Any:
+        got = real_read(path)
+        if path.name == ".compacting.1" and not swapped["done"] and got != "missing":
+            swapped["done"] = True
+            # Keep the old inode allocated so the new link cannot reuse it.
+            os.link(path, tmp_path / "keep")
+            os.unlink(path)
+            _write(path, newcomer)
+        return got
+
+    mp = pytest.MonkeyPatch()
+    # The first read of 1 is in the acquire loop (stale, skipped); swap at
+    # the read inside the check.
+    calls = {"n": 0}
+
+    def read_second(path: Path) -> Any:
+        if path.name == ".compacting.1":
+            calls["n"] += 1
+            if calls["n"] == 2:
+                return read(path)
+        return real_read(path)
+
+    mp.setattr(recovery, "read_claim", read_second)
+    try:
+        got = acquire_claim(base, me, alive, listed=True, released=released)
+    finally:
+        mp.undo()
+    assert swapped["done"]
+    assert got == Path(f"{base}.2")
+    other = recovery.read_claim(Path(f"{base}.1"))
+    assert other != "missing"
+    assert other is not None
+    assert other.claimant == newcomer.claimant
+
+
+def test_review_r10_2_own_claim_reuse_takes_the_inode_first(tmp_path: Path) -> None:
+    """P7R10-2: our own leftover claim at 1 is replaced by another
+    claimant's between our read and our stat: we do not take it for ours
+    (and so never release theirs); their live claim makes us yield."""
+    base = tmp_path / ".compacting"
+    me, other = _claim(10), _claim(11)
+    _write(Path(f"{base}.1"), me)  # left by an earlier attempt of our run
+    real_read = recovery.read_claim
+    done = {"swap": False}
+
+    def read(path: Path) -> Any:
+        got = real_read(path)
+        if path.name == ".compacting.1" and not done["swap"]:
+            done["swap"] = True
+            os.link(path, tmp_path / "keep")
+            os.unlink(path)
+            _write(path, other)
+        return got
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(recovery, "read_claim", read)
+    try:
+        held = acquire_claim(base, me, lambda x: True, listed=True)
+    finally:
+        mp.undo()
+    assert held is None
+    theirs = recovery.read_claim(Path(f"{base}.1"))
+    assert theirs != "missing"
+    assert theirs is not None
+    assert theirs.claimant == other.claimant
+    assert not Path(f"{base}.2").exists()

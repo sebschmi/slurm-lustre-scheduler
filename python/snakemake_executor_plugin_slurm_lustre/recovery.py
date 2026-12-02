@@ -518,10 +518,20 @@ def _acquire(
             continue
         if existing.claimant == claim.claimant and existing.purpose == claim.purpose:
             # Our own claim (left by an earlier attempt of this run):
-            # it is ours to use (review P7R3-1).
+            # it is ours to use (review P7R3-1). Its inode is taken
+            # before a second read, so a name replaced meanwhile is never
+            # taken for ours (review P7R10-2).
             try:
                 ino = path.stat().st_ino
             except FileNotFoundError:
+                continue
+            again = read_claim(path)
+            if (
+                again is None
+                or again == "missing"
+                or again.claimant != claim.claimant
+                or again.purpose != claim.purpose
+            ):
                 continue
             return verified(n, path, ino)
         if alive(existing):
@@ -2129,7 +2139,10 @@ class Recovery:
     def _reassign_claim(self, path: ClaimFile, pid: int) -> None:
         """Rewrites our claim with the identity of the process doing the
         work (write a temporary file, then rename over our own claim; the
-        claim's inode becomes the temporary file's)."""
+        claim's inode becomes the temporary file's). Skipped if the name no
+        longer has our inode (review P7R10-3)."""
+        if os.stat(path).st_ino != path.ino:
+            return
         claim = parse_document(Claim, path.read_text().strip())
         new = Claim(
             purpose=claim.purpose,
@@ -2143,8 +2156,14 @@ class Recovery:
         )
         tmp = path.with_name(f".{path.name}.tmp.{self.run_id}")
         tmp.write_text(to_canonical(new) + "\n")
-        ino = os.stat(tmp).st_ino
-        os.replace(tmp, path)
+        try:
+            ino = os.stat(tmp).st_ino
+            if os.stat(path).st_ino != path.ino:
+                return
+            os.replace(tmp, path)
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
         path.ino = ino
 
     def _finish_compaction(self, c: Compaction, timeout: float | None = None) -> None:
