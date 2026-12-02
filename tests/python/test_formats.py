@@ -1120,3 +1120,22 @@ def test_fast_writer_refuses_what_json_cannot_hold() -> None:
         f.to_canonical(
             dataclasses.replace(record, **{text_field: "a\ud800b"}), validate=False
         )
+
+
+def test_fast_writer_refuses_unchecked_strings_with_format_error() -> None:
+    """A plain str where a checked identifier is expected: the fast path's
+    semantic rules may need the parsed type; it must raise FormatError, not
+    AttributeError (P9 review P9-2)."""
+    record = _records(FIXTURES / "valid/sls-history.jsonl")[0]
+    plain = dataclasses.replace(record, worker=str(record.worker))
+    with pytest.raises(f.FormatError):
+        f.to_canonical(plain, validate=False)
+
+
+def test_validating_writer_cross_checks_the_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = _records(FIXTURES / "valid/sls-history.jsonl")[0]
+    monkeypatch.setattr(f, "_dumps_fast", lambda value: "{}")
+    with pytest.raises(AssertionError, match="differs"):
+        f.to_canonical(record, validate=True)

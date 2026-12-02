@@ -227,9 +227,18 @@ def test_gpu_and_oversized_jobs_refused(tmp_path: Path) -> None:
     rec = ev.evaluate(Job(threads=200))
     assert rec.refused is not None
     assert "max_worker_cores" in rec.refused
-    # Declared memory never refuses a job.
+    # Declared memory never refuses a job, unless it cannot be represented
+    # (P9 review: such a record could never be planned and hung the run).
     rec = ev.evaluate(Job(resources={"mem_mb": 10_000_000}))
     assert rec.refused is None
+    rec = ev.evaluate(Job(resources={"mem_mb": 2**44 - 1}))
+    assert rec.refused is None
+    for huge in ({"mem_mb": 2**45}, {"mem_mib": 2**44}, {"mem_mb": float("inf")}):
+        rec = ev.evaluate(Job(resources=huge))
+        assert rec.refused is not None, huge
+    rec = ev.evaluate(Job(resources={"runtime": float("inf")}))
+    assert rec.refused is not None
+    assert "runtime" in rec.refused
     assert gpu_request({"gres": "gpu:a100:1"}) == "gres=gpu:a100:1"
     assert gpu_request({"gpu": 0}) is None
 

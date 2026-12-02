@@ -33,6 +33,7 @@ which is replaced by the worker's tmp dir at pack time (R8).
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 import secrets
@@ -42,7 +43,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .conflicts import JobDirs, normalize
-from .formats import ColdStartResources, Features, Output, TaskFlags
+from .formats import U64_MAX, ColdStartResources, Features, Output, TaskFlags
 from .settings import ParsedSettings
 from .statefiles import FileHashCache
 
@@ -167,6 +168,24 @@ def cold_start_resources(resources: dict[str, Any]) -> ColdStartResources:
         runtime_s=runtime * 60 if runtime is not None and runtime > 0 else None,
         mem_bytes=int(mem) << 20 if mem is not None and mem > 0 else None,
     )
+
+
+def unrepresentable_resources(resources: dict[str, Any]) -> str | None:
+    """Why the declared runtime or memory cannot be written to the formats
+    (memory beyond u64 bytes, a non-finite runtime), else None. Such a job
+    is refused at evaluation: the record could never be planned."""
+    try:
+        cold = cold_start_resources(resources)
+    except (OverflowError, ValueError) as e:
+        return f"its declared resources are not usable numbers ({e})"
+    if cold.mem_bytes is not None and cold.mem_bytes > U64_MAX:
+        return (
+            f"it declares {cold.mem_bytes >> 20} MiB of memory, more than "
+            "slurm-lustre can represent (2^64 bytes)"
+        )
+    if cold.runtime_s is not None and not math.isfinite(cold.runtime_s):
+        return f"its declared runtime is not finite ({cold.runtime_s})"
+    return None
 
 
 def gpu_request(resources: dict[str, Any]) -> str | None:
@@ -310,6 +329,8 @@ class Evaluator:
                 f"it has {threads} threads, more than the largest worker "
                 f"(max_worker_cores = {self.settings.raw.max_worker_cores})"
             )
+        else:
+            refused = unrepresentable_resources(resources)
         outputs = tuple(
             Output(
                 path=normalize(str(f), self.workdir),

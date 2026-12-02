@@ -2192,6 +2192,22 @@ def _dumps_fast(value: _Record) -> str:
     return text
 
 
+def _to_canonical_fast(value: _Record) -> str:
+    try:
+        value.validate()
+    except ValueError as e:
+        raise FormatError("semantic", str(e)) from None
+    except (TypeError, AttributeError, LookupError) as e:
+        # E.g. a plain str where a checked identifier type is expected.
+        raise FormatError("schema", f"{type(e).__name__}: {e}") from None
+    text = _dumps_fast(value)
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        raise FormatError("schema", "lone surrogate in a string") from None
+    return text
+
+
 def to_canonical(value: _Record, *, validate: bool | None = None) -> str:
     """The canonical JSON text (no trailing newline), byte-identical to
     Rust's ``to_canonical``.
@@ -2201,17 +2217,12 @@ def to_canonical(value: _Record, *, validate: bool | None = None) -> str:
     :data:`VALIDATE_WRITES`) the text must also parse back (types, integer
     ranges, enum values, identifier syntax: ``schema``) and re-serialize to
     the same text (e.g. integers beyond u64 in the model would not), so
-    writers never write what readers refuse."""
+    writers never write what readers refuse; and the fast path must write
+    the same bytes (an AssertionError otherwise: a bug of the writers)."""
     if not isinstance(value, _Record):
         raise FormatError("schema", f"not a format record: {value!r}")
     if not (VALIDATE_WRITES if validate is None else validate):
-        _validated(value)
-        text = _dumps_fast(value)
-        try:
-            text.encode()
-        except UnicodeEncodeError:
-            raise FormatError("schema", "lone surrogate in a string") from None
-        return text
+        return _to_canonical_fast(value)
     text = _dumps(value)
     try:
         parsed = _loads_or_not_json(text)
@@ -2220,6 +2231,16 @@ def to_canonical(value: _Record, *, validate: bool | None = None) -> str:
     record = _validated(_decode(type(value), parsed, "$"))
     if _dumps(record) != text:
         raise FormatError("schema", "the value does not read back identically")
+    try:
+        fast = _to_canonical_fast(value)
+    except FormatError as e:
+        raise AssertionError(
+            f"the fast writer refuses what the validating writer writes: {e}"
+        ) from None
+    if fast != text:
+        raise AssertionError(
+            f"the fast writer differs from the validating writer: {fast!r} != {text!r}"
+        )
     return text
 
 
