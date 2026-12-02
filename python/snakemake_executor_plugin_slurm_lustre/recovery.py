@@ -91,6 +91,7 @@ import errno
 import fcntl
 import os
 import subprocess
+import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable, Sequence
@@ -107,6 +108,7 @@ from .formats import (
     Batch,
     Claim,
     FormatError,
+    HistoryCompacted,
     HistoryRecord,
     ManifestFinished,
     ManifestHeader,
@@ -136,7 +138,7 @@ from .formats import (
     read_with_header,
     to_canonical,
 )
-from .slurm import Existence, ExistenceQuery, QueueRow, is_terminal
+from .slurm import Existence, ExistenceQuery, ExistenceVerdict, QueueRow, is_terminal
 from .statefiles import (
     ABANDONED,
     BATCH,
@@ -166,12 +168,7 @@ UNREADABLE_CLAIM_GRACE_S = 60.0
 #: I/O error, any exception) is tried again at every poll before the run
 #: stops (review P7R2-3, P7R3-5): longer than a Lustre failover.
 UNCLAIMED_STOP_S = 900.0
-#: errno values of a file system without flock support at all (ENOLCK and
-#: EINVAL may be transient or mean something else: they fail safe instead).
-FLOCK_UNSUPPORTED = frozenset({errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP})
-#: Above this many jobs released at once, plan --serve is restarted with a
-#: replay (one request) instead of one ``update`` each (review P7R3-6).
-UNBLOCK_BATCH = 500
+
 #: The highest claim number tried.
 MAX_CLAIMS = 1000
 #: How long ``shutdown`` waits for a compaction child.
@@ -233,16 +230,17 @@ def process_state(
     return ProcessState.ALIVE if started == who.pid_start_ticks else ProcessState.DEAD
 
 
-def try_flock(fd: int, optional: bool = False) -> bool:
-    """``flock(LOCK_EX|LOCK_NB)``: False if another holder has it. With
-    ``optional`` (heartbeat mode, where the claim files exclude), a file
-    system without flock support counts as acquired (review P7R2-1)."""
+def try_flock(fd: int, unsupported: Iterable[int] = ()) -> bool:
+    """``flock(LOCK_EX|LOCK_NB)``: False if another holder has it. An errno
+    in ``unsupported`` (the state dir's "no flock", seen by the run's own
+    index flock in heartbeat mode, where the claim files exclude) counts as
+    acquired (reviews P7R2-1, P7R4-3); any other error raises."""
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as e:
         if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
             return False
-        if optional and e.errno in FLOCK_UNSUPPORTED:
+        if e.errno is not None and e.errno in set(unsupported):
             return True
         raise
     return True
@@ -342,6 +340,26 @@ def read_manifest(path: Path) -> tuple[ManifestSummary | None, str, str | None]:
     return ManifestSummary.from_lines(read.lines), read.header.host, None
 
 
+def needs_compaction(directory: Path, ended: Iterable[RunId]) -> bool:
+    """Whether a rule's history has something to compact (a cheap check,
+    one stat per ended run): a history file or a ``model.json`` temporary
+    file of an ended run, or obsolete files in ``compacted.json``."""
+    try:
+        text = (directory / "compacted.json").read_text()
+        if parse_document(HistoryCompacted, text.strip()).obsolete:
+            return True
+    except FileNotFoundError:
+        pass
+    except (OSError, FormatError):
+        return True  # let the compactor report it
+    for run in ended:
+        if (directory / f"{run}.jsonl").exists():
+            return True
+        if (directory / f".model.json.{run}.tmp").exists():
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Claim files.
 
@@ -395,10 +413,13 @@ def acquire_claim(
     claim: Claim,
     alive: Callable[[Claim], bool],
     now: Callable[[], float] = time.time,
+    remove_stale: bool = False,
 ) -> Path | None:
     """Takes the claim ``<base>.<n>`` at the first free ``n`` after checking
     that every existing lower claim is stale. Returns its path, or None if
-    a live claim exists (busy)."""
+    a live claim exists (busy). With ``remove_stale`` (only for a caller
+    that also holds a coherent flock, so no other claimant races it), a
+    stale claim is deleted and its number taken (review P7R4-7)."""
     text = to_canonical(claim) + "\n"
     for n in range(1, MAX_CLAIMS + 1):
         path = base.with_name(f"{base.name}.{n}")
@@ -426,7 +447,14 @@ def acquire_claim(
             return path
         if alive(existing):
             return None
-    return None
+        if remove_stale:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+            if _write_linked(path, text, claim.claimant):
+                return path
+    # Every claim number is taken by a stale claim: never "busy" (that
+    # would skip the run): an error, which fails safe (review P7R4-7).
+    raise OSError(errno.EMLINK, f"{MAX_CLAIMS} stale claims at {base}.<n>")
 
 
 def release_claim(path: Path | None) -> None:
@@ -628,6 +656,13 @@ class Recovery:
         self.state: StateDir = engine.state
         assert engine.index is not None
         self.mode = engine.index.liveness
+        #: The state dir's "no flock" (P7R4-3): decided once, by the errno
+        #: of this run's own index flock; only in heartbeat mode.
+        self.no_flock: frozenset[int] = (
+            frozenset({engine.index.flock_errno})
+            if self.mode == "heartbeat" and engine.index.flock_errno is not None
+            else frozenset()
+        )
         self.me = Identity.me()
         self.orphans: dict[tuple[str, int], Orphan] = {}
         self.matches: dict[MatchKey, OrphanSuccess] = {}
@@ -636,6 +671,7 @@ class Recovery:
         #: History records of orphans not yet sent to ``plan`` (T10).
         self.observations: list[HistoryRecord] = []
         self.compaction: Compaction | None = None
+        self.compaction_thread: threading.Thread | None = None
         self.counts: dict[str, int] = {}
         #: Drained jobs by match key while orphans are adopted (P7-7): the
         #: jobs a collected orphan may have run, without scanning all.
@@ -645,6 +681,10 @@ class Recovery:
         #: Runs that could not be checked (I/O error): attempts so far and
         #: the `/` conflict key that blocks every job meanwhile (P7R2-3).
         self.unclaimed: dict[RunId, float] = {}
+        #: Claims held on dead runs, from the claim until their `end` line
+        #: is written (review P7R4-1); ``unended``: recovered, end pending.
+        self.claims: dict[RunId, Claimed] = {}
+        self.unended: set[RunId] = set()
         #: Workers already collected or found never submitted by an
         #: earlier (failed) attempt of a retried recovery.
         self.handled: set[tuple[str, int]] = set()
@@ -667,53 +707,67 @@ class Recovery:
     # ------------------------------------------------------------------
     # Start-up.
 
-    def run(self) -> None:  # noqa: PLR0912
-        """Plan §2 steps 1-6 for every dead run."""
+    def run(self) -> None:
+        """Plan §2 steps 1-6 for every dead run. A claim, once taken, is
+        held until the run's `end` line is written (review P7R4-1): for the
+        rest of this run if that never succeeds."""
         claimed: list[Claimed] = []
-        try:
-            for run_id in open_runs(read_active(self.state)):
-                if run_id == self.run_id:
-                    continue
-                try:
-                    got = self._claim(run_id)
-                except OSError as e:
-                    # Review P7-9, P7R2-3: an I/O error never stops the start,
-                    # but the run may have live workers: fail safe.
-                    self._unclaimed(run_id, e)
-                    continue
-                if got is not None:
-                    claimed.append(got)
-            if not claimed:
-                return
-            # Claimed runs that got their `end` meanwhile are left alone.
-            still_open = set(open_runs(read_active(self.state)))
-            for c in [c for c in claimed if c.view.run_id not in still_open]:
-                self._release(c)
-                claimed.remove(c)
-            if not claimed:
-                return
+        for run_id in open_runs(read_active(self.state)):
+            if run_id == self.run_id:
+                continue
             try:
-                self._recover(claimed)
-            except Exception as e:
-                # Review P7R3-2: never fail open. The dead runs stay open;
-                # every new job waits while they are tried again.
-                for c in claimed:
-                    self._unclaimed(c.view.run_id, e)
-                return
+                got = self._claim(run_id)
+            except OSError as e:
+                # Review P7-9, P7R2-3: an I/O error never stops the start,
+                # but the run may have live workers: fail safe.
+                self._unclaimed(run_id, e)
+                continue
+            if got is not None:
+                claimed.append(got)
+        if not claimed:
+            return
+        # Claimed runs that got their `end` meanwhile are left alone.
+        still_open = set(open_runs(read_active(self.state)))
+        for c in [c for c in claimed if c.view.run_id not in still_open]:
+            self._release(c)
+            claimed.remove(c)
+        for c in claimed:
+            self.claims[c.view.run_id] = c
+        if claimed:
+            self._recover_and_end(claimed)
+
+    def _recover_and_end(self, claimed: list[Claimed]) -> bool:
+        """Recovers claimed runs together, then ends them (T6). On any
+        exception (review P7R3-2) every new job waits and they are tried
+        again; their claims stay held. Returns whether they were
+        recovered."""
+        try:
+            self._recover(claimed)
             if self.engine.index_failed:
-                # T6: our `adopted`/`collected` lines may be missing: the
-                # dead runs stay open and are recovered again later.
-                self.engine.host.error(
-                    "slurm-lustre: the run index cannot be written; the dead runs "
-                    "are not marked as recovered."
-                )
-                return
-            _test_hold(self.run_id)
+                # T6: our `adopted`/`collected` lines may be missing.
+                raise IndexWriteError(errno.EIO, "the run index cannot be written")
+        except Exception as e:
             for c in claimed:
-                self._end(c)
-        finally:
-            for c in claimed:
-                self._release(c)
+                if c.view.run_id in self.unclaimed:
+                    self._unclaimed_failed(c.view.run_id, e)
+                else:
+                    self._unclaimed(c.view.run_id, e)
+            return False
+        _test_hold(self.run_id)
+        for c in claimed:
+            self._finish_claim(c)
+        return True
+
+    def _finish_claim(self, c: Claimed) -> None:
+        """Ends a recovered run and releases its claim; if the `end` cannot
+        be written, the claim stays held and the end is tried again at
+        every poll (review P7R4-1)."""
+        if self._end(c):
+            self._release(c)
+            self.claims.pop(c.view.run_id, None)
+            self.unended.discard(c.view.run_id)
+        else:
+            self.unended.add(c.view.run_id)
 
     def _claim(self, run_id: RunId) -> Claimed | None:  # noqa: PLR0911, PLR0912
         view = open_index(self.state, run_id, write=True)
@@ -740,9 +794,8 @@ class Recovery:
                 view.close()
                 return None
             reason = "its process is gone"
-            optional = self.mode == "heartbeat"
             if header.liveness == "flock":
-                if not try_flock(view.fd, optional):
+                if not try_flock(view.fd, self.no_flock):
                     view.close()
                     return None
                 if (
@@ -772,7 +825,7 @@ class Recovery:
                         view.close()
                         return None
                     reason = f"it has been silent for {silent:.0f} s"
-                if not try_flock(view.fd, optional):
+                if not try_flock(view.fd, self.no_flock):
                     view.close()
                     return None
             # The claim file in every mode (review P7R3-3): it is what a
@@ -826,44 +879,79 @@ class Recovery:
             f"run {run_id} of this state dir could not be checked or recovered "
             f"for {UNCLAIMED_STOP_S / 60:.0f} min ({type(error).__name__}: {error})"
         )
+        workers = self._worker_names(run_id)
+        end = to_canonical(
+            ActiveLine(event="end", run_id=run_id, at=self.now(), by=self.run_id)
+        )
         self.engine.host.error(
             f"slurm-lustre: {reason}; no more jobs are started, since its workers "
-            "may run the same jobs. Remedy (docs/recovery.md): check the file "
-            f"system; if run {run_id} is dead, cancel its workers (squeue --me "
-            f"lists them as sls-{run_id}-<n>), then move "
-            f"{self.state.run_index(run_id)} aside and restart."
+            "may run the same jobs. Remedy (docs/recovery.md): 1. check the file "
+            f"system; 2. if run {run_id} is dead, cancel its workers ("
+            + (
+                ", ".join(workers)
+                if workers
+                else f"squeue --me lists them as sls-{run_id}-<n>, and those of "
+                "runs it had adopted"
+            )
+            + f"); 3. mark it as ended by appending the line '{end}' to "
+            f"{self.state.active}; 4. restart."
         )
         self.engine.predicted_stop = reason
 
+    def _worker_names(self, run_id: RunId) -> list[str]:
+        """The uncollected workers named by a run's index (its own and the
+        ones it adopted), if the index can be read."""
+        try:
+            view = open_index(self.state, run_id, write=False)
+        except OSError:
+            return []
+        if view is None:
+            return []
+        return sorted(
+            str(r.name)
+            for r in worker_refs([view]).values()
+            if r.state not in ("collected", "abandoned")
+        )
+
     def _retry_unclaimed(self) -> None:
+        """Every poll: runs whose recovery failed or that could not be
+        checked are claimed (or their held claim is reused) and recovered
+        again, all together (their workers are merged, review P7R4-6)."""
+        for run_id in list(self.unended):
+            c = self.claims.get(run_id)
+            if c is not None:
+                self._finish_claim(c)
+        retry: list[Claimed] = []
         for run_id in list(self.unclaimed):
             key = ("orphan-unclaimed", str(run_id))
-            try:
-                got = self._claim(run_id)
-            except OSError as e:
-                self._unclaimed_failed(run_id, e)
-                continue
+            got = self.claims.get(run_id)
             if got is None:
-                # Proven alive, or claimed by another live run.
-                del self.unclaimed[run_id]
-                self._release_keys([key])
-                continue
-            try:
-                if got.view.run_id in set(open_runs(read_active(self.state))):
-                    self._recover([got])
-                    if self.engine.index_failed:
-                        raise IndexWriteError(errno.EIO, "the run index failed")
-                    self._end(got)
-            except Exception as e:
-                # Never fail open (review P7R3-2): keep `/`, try again.
-                self._unclaimed_failed(run_id, e)
-                continue
-            finally:
-                self._release(got)
-            del self.unclaimed[run_id]
-            self._reenter_held(key)
+                try:
+                    got = self._claim(run_id)
+                except OSError as e:
+                    self._unclaimed_failed(run_id, e)
+                    continue
+                if got is not None and got.view.run_id not in set(
+                    open_runs(read_active(self.state))
+                ):
+                    self._release(got)
+                    got = None
+                if got is None:
+                    # Proven alive, claimed by another live run, or ended.
+                    del self.unclaimed[run_id]
+                    self._release_keys([key])
+                    continue
+                self.claims[run_id] = got
+            retry.append(got)
+        if not retry or not self._recover_and_end(retry):
+            return
+        blocks = []
+        for c in retry:
+            self.unclaimed.pop(c.view.run_id, None)
+            blocks.append(("orphan-unclaimed", str(c.view.run_id)))
+        self._reenter_held(blocks)
 
-    def _reenter_held(self, block: Hashable) -> None:
+    def _reenter_held(self, blocks: Sequence[Hashable]) -> None:
         """After a retried recovery adopted orphans (they are younger than
         the held jobs), the held jobs are entered into the conflict map
         again, in their order, so that each now waits only for what it
@@ -873,7 +961,8 @@ class Recovery:
         pairs = Counter(engine.conflicts.pairs)
         for e in held:
             engine.conflicts.remove(e.rec.job)
-        engine.conflicts.remove(block)
+        for block in blocks:
+            engine.conflicts.remove(block)
         released: list[Any] = []
         for e in held:
             blocked = bool(engine.conflicts.add(e.rec.job, e.rec.dirs))
@@ -907,6 +996,11 @@ class Recovery:
     def _release_keys(self, keys: Iterable[Hashable]) -> None:
         """Removes conflict keys of orphans (as Engine._leave_conflicts) and
         releases the jobs they blocked (R4 first)."""
+        self._release_blocked(self._remove_keys(keys))
+
+    def _remove_keys(self, keys: Iterable[Hashable]) -> list[Any]:
+        """Removes conflict keys; the jobs no longer blocked get their flag
+        cleared at once (as Engine._leave_conflicts). Returns them."""
         released: list[Any] = []
         for key in keys:
             for other_key in self.engine.conflicts.remove(key):
@@ -915,7 +1009,7 @@ class Recovery:
                     other.blocked = False
                     other.unblock_pending = True
                 released.append(other_key)
-        self._release_blocked(released)
+        return released
 
     def _claim_record(
         self, purpose: Literal["recovery", "compaction"], target: str
@@ -958,8 +1052,9 @@ class Recovery:
         c.claim_file = None
         c.view.close()
 
-    def _end(self, c: Claimed) -> None:
-        """T6 steps 2 and 3 (step 1, the adopted lines, is done)."""
+    def _end(self, c: Claimed) -> bool:
+        """T6 steps 2 and 3 (step 1, the adopted lines, is done). Returns
+        whether both lines were written."""
         view = c.view
         dead = view.run_id
         try:
@@ -971,13 +1066,22 @@ class Recovery:
             )
         except OSError as e:
             self.engine.host.warning(
-                f"slurm-lustre: cannot mark run {dead} as recovered ({e}); a later "
-                "run recovers it again."
+                f"slurm-lustre: cannot mark run {dead} as recovered ({e}); this run "
+                "keeps its claim and tries again."
             )
-            return
+            return False
         remove_known(
             [], [self.state.run_tasks_dir(dead), self.state.run_workers_dir(dead)]
         )
+        # Review P7R4-7: the run is ended, so its stale claims of crashed
+        # recoverers can go (anyone checking later sees the `end`).
+        if c.claim_file is not None:
+            mine = int(c.claim_file.name.rsplit(".", 1)[1])
+            base = self.state.runs / f"{dead}.recovering"
+            remove_known(
+                [base.with_name(f"{base.name}.{n}") for n in range(1, mine)], []
+            )
+        return True
 
     def _recover(self, claimed: list[Claimed]) -> None:  # noqa: PLR0912
         self.counts = {}
@@ -1147,7 +1251,6 @@ class Recovery:
         self.engine._scancel_workers([w], self.now())
 
     def _existence_check(self, orphans: list[Orphan]) -> None:  # noqa: PLR0912
-        checkable = []
         for o in orphans:
             if not o.tombstoned:
                 try:
@@ -1155,20 +1258,14 @@ class Recovery:
                 except FileNotFoundError:
                     pass
                 except OSError as e:
-                    # Review P7R3-2: without the tombstone, "not found" would
-                    # not be safe: inconclusive (it blocks), checked again.
+                    # Reviews P7R3-2, P7R4-9: without the tombstone only "not
+                    # found" is unsafe; that verdict counts as inconclusive.
                     self.engine.host.warning(
                         f"slurm-lustre: cannot tombstone worker {o.name} of a "
                         f"dead run ({e}); checking it again at the next poll."
                     )
-                    if (str(o.run_id), o.seq) not in self.orphans:
-                        self._adopt(o, "unknown")
                     continue
                 o.tombstoned = True
-            checkable.append(o)
-        if not checkable:
-            return
-        orphans = checkable
         dirs = {str(o.name): o.dir for o in orphans}
         query = ExistenceQuery(
             names=[str(o.name) for o in orphans],
@@ -1179,6 +1276,8 @@ class Recovery:
         for o in orphans:
             v = verdicts[str(o.name)]
             known = (str(o.run_id), o.seq) in self.orphans
+            if v.kind is Existence.NOT_FOUND and not o.tombstoned:
+                v = ExistenceVerdict(Existence.INCONCLUSIVE)
             if v.kind is Existence.INCONCLUSIVE:
                 if not known:
                     self._adopt(o, "unknown")
@@ -1253,8 +1352,10 @@ class Recovery:
         keys = list(o.keys)
         o.keys = []
         self._update_prefixes()
+        # The conflict map first (it cannot fail), then plan --serve
+        # (review P7R4-5).
+        released += self._remove_keys(keys)
         self._release_blocked(released)
-        self._release_keys(keys)
 
     def _release_blocked(self, keys: Iterable[Any]) -> None:
         """Released jobs: those an orphan already ran are done (R4), the
@@ -1272,17 +1373,8 @@ class Recovery:
             else:
                 unblock.append(key)
         self._flush_removals()
-        if len(unblock) > UNBLOCK_BATCH and engine.plan is not None:
-            # Review P7R3-6: one replay instead of one update per job.
-            for key in unblock:
-                entry = engine.entries.get(key)
-                if entry is not None:
-                    entry.unblock_pending = False
-            engine.plan.close()
-            engine.plan = None
-            engine._ensure_plan()
-        else:
-            engine._unblock(unblock)
+        # One `unblock` request for all of them (Engine._unblock, P7R4-2).
+        engine._unblock(unblock)
 
     def _succeed(self, entry: Any) -> list[Any]:
         """A held job whose result an orphan produced: reported successful
@@ -1502,7 +1594,28 @@ class Recovery:
                     lambda i: ObserveRequest(id=i, records=records)
                 ),
             )
-        self.start_compaction(self.engine.rule_names)
+        # Review P7R4-4: the claims and the spawn run off the start path.
+        rules = list(self.engine.rule_names)
+        if not rules:
+            return
+        self.compaction_thread = threading.Thread(
+            target=self._start_compaction_safely,
+            args=(rules,),
+            name="slurm-lustre-compaction",
+            daemon=True,
+        )
+        self.compaction_thread.start()
+
+    def _start_compaction_safely(self, rules: list[str]) -> None:
+        try:
+            self.start_compaction(rules)
+        except Exception as e:
+            self.engine.host.warning(f"slurm-lustre: history not compacted: {e}")
+
+    def compaction_started(self, timeout: float | None = None) -> None:
+        """Waits until the background start of the compaction is done."""
+        if self.compaction_thread is not None:
+            self.compaction_thread.join(timeout)
 
     def match(self, rec: JobRecord) -> OrphanSuccess | None:
         """A drained job whose result an orphan already produced (R4): the
@@ -1587,7 +1700,7 @@ class Recovery:
             self.engine._scancel_workers(recancel, now)
         if unknown:
             self._existence_check(unknown)
-        if self.unclaimed:
+        if self.unclaimed or self.unended:
             self._retry_unclaimed()
 
     def _pending_state(self, o: Orphan) -> Worker:
@@ -1659,6 +1772,8 @@ class Recovery:
 
     def tick(self) -> None:
         """Every cycle: finishes the background compaction once it ended."""
+        if self.compaction_thread is not None and self.compaction_thread.is_alive():
+            return
         c = self.compaction
         if c is None or c.proc.poll() is None:
             return
@@ -1667,19 +1782,29 @@ class Recovery:
     # ------------------------------------------------------------------
     # Compaction (plan §5.3).
 
-    def start_compaction(self, rules: Iterable[str]) -> None:
+    def start_compaction(self, rules: Iterable[str]) -> None:  # noqa: PLR0912
         engine = self.engine
         fds: list[int] = []
         claims: list[Path] = []
         locked: list[str] = []
+        ended = [line.run_id for line in read_active(self.state) if line.event == "end"]
+        for run in ended:
+            # Compaction logs of ended runs (review P7R2-8), by name.
+            with contextlib.suppress(OSError):
+                if run != self.run_id:
+                    (self.state.runs / f"{run}.compact.log").unlink()
         for rule in sorted(set(rules)):
             directory = self.state.history_dir(rule)
             if "/" in rule or rule in ("", ".", "..") or not directory.is_dir():
                 continue
+            if not needs_compaction(directory, ended):
+                # Review P7R4-4: no claims (and their metadata cost) for a
+                # rule with nothing to do.
+                continue
             fd = -1
             try:
                 fd = os.open(directory / COMPACTION_LOCK, os.O_RDWR | os.O_CREAT, 0o644)
-                if not try_flock(fd, self.mode == "heartbeat"):
+                if not try_flock(fd, self.no_flock):
                     os.close(fd)
                     continue
                 # The claim file in every mode (review P7R3-3): a compactor
@@ -1688,6 +1813,7 @@ class Recovery:
                     directory / COMPACTION_LOCK,
                     self._claim_record("compaction", rule),
                     self._claimant_alive,
+                    remove_stale=self.mode == "flock",
                 )
                 if claim is None:
                     os.close(fd)
@@ -1794,7 +1920,12 @@ class Recovery:
         self.compaction = None
 
     def shutdown(self) -> None:
-        """Waits for the compaction child (it holds the rule locks)."""
+        """Waits for the compaction child (it holds the rule locks); gives
+        up the claims still held (dead runs whose `end` failed)."""
+        for c in list(self.claims.values()):
+            self._release(c)
+        self.claims.clear()
+        self.compaction_started(COMPACTION_WAIT_S)
         if self.compaction is not None:
             self._finish_compaction(self.compaction, timeout=COMPACTION_WAIT_S)
 

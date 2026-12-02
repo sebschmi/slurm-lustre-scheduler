@@ -94,6 +94,7 @@ JSON lines; every request has an `id` and gets exactly one reply with the same `
 | `add` | `tasks[] {task_id, state: held\|submitting, features, flags, not_before?, packable_since?, escalated?}` | `add {predictions[]}` |
 | `update` | `task_id`, `flags`, `not_before?`, `escalated?` (replaces them) | `ack` |
 | `remove` | `task_ids` | `ack` |
+| `unblock` | `task_ids`: held tasks whose `blocked` flag is cleared (unknown ids are ignored); one line instead of one `update` each, for releases of many jobs at once | `ack` |
 | `observe` | `records[]` (history records) | `ack` |
 | `calibration` | `groups[] {rule, version_hash, factor_group?, state, sample, outstanding, started_at}` (replay; `outstanding` ⊆ `sample` are the sample tasks not collected yet) | `ack` |
 | `pack` | `now`, `running {pending, running}`, `inbox_quiet` | `pack {workers[] {cores, mem_bytes, admission_cores, admission_mem_bytes, walltime_s, reason, tasks[] {task_id, time_limit_s, mem_limit_bytes, admission_mem_bytes, planned_time_s, order}}, changed_predictions[], model_token, state_changes[]}` |

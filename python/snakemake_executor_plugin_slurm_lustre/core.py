@@ -80,12 +80,13 @@ from .formats import (
     Task,
     TaskId,
     TaskPaths,
-    UpdateRequest,
+    UnblockRequest,
     WorkerName,
     WorkerShape,
     WorkerSpec,
     WorkerTasks,
     read_with_header,
+    to_canonical,
 )
 from .settings import ParsedSettings
 from .slurm import Existence, ExistenceQuery, SlurmCli, is_terminal
@@ -125,6 +126,18 @@ TIME_FLOOR_S = 60.0
 MEM_FLOOR_BYTES = 1 << 28
 #: Snakemake's default mem_mb (R11).
 DEFAULT_MEM_BYTES = 1000 << 20
+#: The largest ``add`` line sent to plan --serve (its limit: 64 MiB); the
+#: test hook SLS_TEST_PLAN_CHUNK_BYTES lowers it.
+PLAN_CHUNK_BYTES = 8 << 20
+#: Task ids per ``unblock`` line (about 20 bytes each).
+UNBLOCK_CHUNK = 100_000
+
+
+def plan_chunk_bytes() -> int:
+    value = os.environ.get("SLS_TEST_PLAN_CHUNK_BYTES")
+    return int(value) if value else PLAN_CHUNK_BYTES
+
+
 #: Group jobs have no numeric Snakemake jobid; they get one from here.
 GROUP_JOBID_BASE = 1 << 40
 
@@ -346,6 +359,10 @@ def rebuild_task_file(
                 left -= len(chunk)
     os.replace(tmp, path)
     return True
+
+
+def _unblock_request(ids: list[TaskId]) -> Callable[[int], Any]:
+    return lambda i: UnblockRequest(id=i, task_ids=ids)
 
 
 def _with_id(request: Any) -> Callable[[int], Any]:
@@ -673,9 +690,7 @@ class Engine:
 
     def _replay(self) -> None:
         tasks = [self._plan_task(e) for e in self.entries.values() if e.state == "held"]
-        if tasks:
-            reply = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
-            self._store_predictions(reply, tasks)
+        self._add_tasks(tasks)
         groups = self.mirror.calibration_request(0).groups
         if groups:
             from .formats import CalibrationRequest
@@ -868,11 +883,27 @@ class Engine:
         restarted co-process adds them."""
         tasks = [self._plan_task(e) for e in entries]
 
-        def add() -> None:
-            reply = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
-            self._store_predictions(reply, tasks)
+        self._soft("add", lambda: self._add_tasks(tasks))
 
-        self._soft("add", add)
+    def _add_tasks(self, tasks: list[PlanTask]) -> None:
+        """``add`` in chunks of at most :func:`plan_chunk_bytes`, far below
+        plan --serve's 64 MiB line limit (P7 review P7R4-2: a replay or a
+        drain may hold 10^5-10^6 jobs)."""
+        limit = plan_chunk_bytes()
+        chunk: list[PlanTask] = []
+        size = 0
+        for task in [*tasks, None]:
+            n = len(to_canonical(task)) + 1 if task is not None else 0
+            if chunk and (task is None or size + n > limit):
+                self._add_chunk(chunk)
+                chunk, size = [], 0
+            if task is not None:
+                chunk.append(task)
+                size += n
+
+    def _add_chunk(self, tasks: list[PlanTask]) -> None:
+        reply = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
+        self._store_predictions(reply, tasks)
 
     def _accept(self, rec: JobRecord) -> Entry:
         """Enters one job into the registry and the conflict map."""
@@ -1390,6 +1421,7 @@ class Engine:
         plugin's flags were cleared by :meth:`_leave_conflicts` already).
         Best-effort: if the co-process dies, the next cycle restarts it and
         the replay carries the right flags (#17 R2-1)."""
+        ids: list[TaskId] = []
         for key in keys:
             entry = self.entries.get(key)
             if entry is None or not entry.unblock_pending:
@@ -1397,22 +1429,17 @@ class Engine:
             entry.unblock_pending = False
             if entry.state != "held" or entry.blocked:
                 continue
-            if self.plan is None or not self.plan.alive():
-                continue  # replayed with the right flags
-            flags = entry.rec.flags(False, entry.own_worker)
-            escalation = self.escalations.get(entry.rec.outputs_key())
-            esc = escalation.limits if escalation and escalation.retries else None
-            request = UpdateRequest(
-                id=0,
-                task_id=entry.task_id,
-                flags=flags,
-                not_before=entry.not_before,
-                escalated=esc,
-            )
+            ids.append(entry.task_id)
+        if not ids or self.plan is None or not self.plan.alive():
+            return  # replayed with the right flags
+        # One `unblock` line per chunk instead of one `update` per job (P7
+        # review P7R4-2: a released `/` block can free 10^5 jobs at once).
+        for start in range(0, len(ids), UNBLOCK_CHUNK):
             try:
-                self._ack(_with_id(request))
+                self._ack(_unblock_request(ids[start : start + UNBLOCK_CHUNK]))
             except PlanCrash as e:
                 self.host.warning(f"slurm-lustre: {e}; plan --serve is restarted.")
+                return
 
     def _retention(self, w: Worker, failed: bool) -> None:
         policy = self.raw.keep_worker_dirs

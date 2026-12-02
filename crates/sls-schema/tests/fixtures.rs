@@ -325,7 +325,7 @@ fn protocol_messages_round_trip() {
     let hello = requests.header.unwrap();
     assert_eq!(hello.id, 0);
     let ids: Vec<u64> = requests.lines.iter().map(PlanRequest::id).collect();
-    assert_eq!(ids, (1..=11).collect::<Vec<_>>());
+    assert_eq!(ids, (1..=12).collect::<Vec<_>>());
     let mut text = to_canonical(&hello) + "\n";
     text += &requests
         .lines

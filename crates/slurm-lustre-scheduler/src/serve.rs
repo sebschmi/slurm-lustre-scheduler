@@ -434,6 +434,10 @@ impl<W: Write> Server<W> {
                 self.planner.remove(&task_ids);
                 ack
             }
+            PlanRequest::Unblock { task_ids, .. } => {
+                self.planner.unblock(&task_ids);
+                ack
+            }
             PlanRequest::Observe { records, .. } => {
                 if !self.no_history {
                     for r in &records {

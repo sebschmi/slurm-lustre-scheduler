@@ -1586,6 +1586,17 @@ class RemoveRequest(_Request):
 
 
 @dataclass(frozen=True, kw_only=True)
+class UnblockRequest(_Request):
+    """Clears the ``blocked`` flag of many held tasks (P7R4-2)."""
+
+    TAG = "unblock"
+    task_ids: list[TaskId]
+
+    def validate(self) -> None:
+        _unique("task_id", self.task_ids)
+
+
+@dataclass(frozen=True, kw_only=True)
 class ObserveRequest(_Request):
     TAG = "observe"
     records: list[HistoryRecord]
@@ -1668,6 +1679,7 @@ PlanRequest = Union[  # noqa: UP007
     AddRequest,
     UpdateRequest,
     RemoveRequest,
+    UnblockRequest,
     ObserveRequest,
     CalibrationRequest,
     PackRequest,

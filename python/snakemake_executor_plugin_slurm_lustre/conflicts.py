@@ -187,6 +187,12 @@ class ConflictMap:
         def hit(job: int, path: str, kind: Kind) -> None:
             found.setdefault(job, Conflict(path, kind))
 
+        if not dirs.all_dirs():
+            # A job without outputs, logs or inputs: only a writer of the
+            # whole tree (an orphan whose jobs are unknown, P7) blocks it.
+            for j in self._wt.at("/"):
+                hit(j, "/", "write-write")
+
         for d in dirs.write_dirs:
             for j in self._wd.at(d):
                 hit(j, d, "write-write")
