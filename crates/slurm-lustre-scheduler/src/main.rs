@@ -259,6 +259,13 @@ fn compact(state_dir: &Path, writer: &str, rules: &[String]) -> ExitCode {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
+    // The compaction logs of ended runs (left when a run died during its
+    // compaction, or kept for its errors), by name (P7R2-8).
+    for run in &ended {
+        if *run != writer {
+            let _ = std::fs::remove_file(state_dir.join("runs").join(format!("{run}.compact.log")));
+        }
+    }
     let mut ok = true;
     for rule in rules {
         if !sls_predict::import::is_rule_dir_name(rule) {

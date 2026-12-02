@@ -64,7 +64,7 @@ Every line: `format`, `version`, `event` (`start` | `end`), `run_id`, `at`, and 
 
 ### Run index `runs/<run-id>.jsonl` (`sls-run-index`)
 Header: `run_id`, `host`, optional `boot_id`, `pid`, `pid_start_ticks` (field 22 of `/proc/<pid>/stat`), `started_at`, `plugin_version`, `snakemake_version`, `liveness` (`flock` | `heartbeat`). Event lines (tag `event`), each with `at`:
-`submitting {seq}`, `submitted {seq, slurm_job_id, run_id?}`, `abandoned {seq, run_id?}`, `collected {seq, run_id?}` (`run_id` for an adopted worker of another run), `cancelled` (the run was cancelled), `worker_cancelled {seq, worker, slurm_job_id?, reason, sacct?, submitted_at, first_seen_at, last_seen_at, jobs[]}` (one worker was cancelled for a fatal pending reason, A1; `reason` exactly as squeue reported it, `jobs` with rule, job id and wildcards per affected job, so that a wrong cancel can be traced; the run goes on), `adopted {run_id, seq, slurm_job_id?}`, `alive`, `ended {recovered_by?}`.
+`submitting {seq}`, `submitted {seq, slurm_job_id, run_id?}`, `abandoned {seq, run_id?}`, `collected {seq, run_id?}` (`run_id` for an adopted worker of another run), `cancelled` (the run was cancelled), `worker_cancelled {seq, worker, slurm_job_id?, reason, sacct?, submitted_at, first_seen_at, last_seen_at, jobs[], run_id?}` (`run_id` for an adopted worker of another run; one worker was cancelled for a fatal pending reason, A1; `reason` exactly as squeue reported it, `jobs` with rule, job id and wildcards per affected job (for an adopted worker: rule and outputs per task), so that a wrong cancel can be traced; the run goes on), `adopted {run_id, seq, slurm_job_id?}`, `alive`, `ended {recovered_by?}`.
 
 ### `runs/<run-id>/<seq>.tasks.json` (`sls-tasks`)
 `run_id`, `seq`, `worker`, `tasks[]` (at least one): `task_id`, `rule`, `kind`, `outputs[] {path, is_directory}`, `logs[]`, `inputs[] {path, is_directory}` (all absolute; `directory()` inputs are conflict subtrees), `shellcmd_sha256` for `shell` tasks only, and the history identity of the run — `version_hash`, `version_first_seen`, `factor_group?`, `wildcards`, `params`, `input_key?`, `attempt`, `threads` — so recovery can write history records for orphans (plan §2 step 7).
@@ -94,6 +94,7 @@ JSON lines; every request has an `id` and gets exactly one reply with the same `
 | `add` | `tasks[] {task_id, state: held\|submitting, features, flags, not_before?, packable_since?, escalated?}` | `add {predictions[]}` |
 | `update` | `task_id`, `flags`, `not_before?`, `escalated?` (replaces them) | `ack` |
 | `remove` | `task_ids` | `ack` |
+| `unblock` | `task_ids`: held tasks whose `blocked` flag is cleared (unknown ids are ignored); one line instead of one `update` each, for releases of many jobs at once | `ack` |
 | `observe` | `records[]` (history records) | `ack` |
 | `calibration` | `groups[] {rule, version_hash, factor_group?, state, sample, outstanding, started_at}` (replay; `outstanding` ⊆ `sample` are the sample tasks not collected yet) | `ack` |
 | `pack` | `now`, `running {pending, running}`, `inbox_quiet` | `pack {workers[] {cores, mem_bytes, admission_cores, admission_mem_bytes, walltime_s, reason, tasks[] {task_id, time_limit_s, mem_limit_bytes, admission_mem_bytes, planned_time_s, order}}, changed_predictions[], model_token, state_changes[]}` |

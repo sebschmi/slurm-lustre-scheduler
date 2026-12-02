@@ -232,10 +232,15 @@ class RunIndex:
     a lock, because the heartbeat thread (heartbeat mode only) also appends.
     """
 
-    def __init__(self, path: Path, fd: int, liveness: Liveness) -> None:
+    def __init__(
+        self, path: Path, fd: int, liveness: Liveness, flock_errno: int | None = None
+    ) -> None:
         self.path = path
         self.fd = fd
         self.liveness = liveness
+        #: The errno of this run's own flock attempt, if it failed: the
+        #: state dir's "no flock" (P7 review P7R4-3).
+        self.flock_errno = flock_errno
         self._lock = threading.Lock()
         self.failed: OSError | None = None
 
@@ -258,8 +263,10 @@ class RunIndex:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 flock_works = True
-            except OSError:
+                flock_errno = None
+            except OSError as e:
                 flock_works = False
+                flock_errno = e.errno
             liveness = liveness_mode(state.root, flock_works, mounts_text)
             pid = os.getpid()
             header = RunIndexHeader(
@@ -280,7 +287,7 @@ class RunIndex:
         except BaseException:
             os.close(fd)
             raise
-        index = cls(path, fd, liveness)
+        index = cls(path, fd, liveness, flock_errno)
         index.header = header
         # 4. only then: start in active.jsonl.
         append_and_sync(

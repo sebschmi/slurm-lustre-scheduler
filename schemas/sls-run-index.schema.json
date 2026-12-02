@@ -207,6 +207,17 @@
           "description": "The pending reason exactly as squeue reported it.",
           "type": "string"
         },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Given for a worker of another run that this run adopted (P7)."
+        },
         "sacct": {
           "description": "sacct's state and reason, if it was queried.",
           "type": [
