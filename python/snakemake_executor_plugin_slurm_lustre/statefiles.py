@@ -11,7 +11,7 @@ Layout under the state dir (``<workdir>/.snakemake/slurm-lustre/``)::
     history/<rule>/.first-seen.<hash>  first-seen time of a code version
 
 No directory is ever listed: every name comes from the run's own state.
-Recovery (reading other runs) is part P7.
+Recovery (reading other runs) is in :mod:`.recovery` (P7).
 """
 
 from __future__ import annotations
@@ -45,6 +45,21 @@ Liveness = Literal["flock", "heartbeat"]
 
 #: The heartbeat interval in heartbeat mode (plan §1.1).
 HEARTBEAT_INTERVAL_S = 300.0
+
+# Test hooks (e2e tests of recovery, P7; documented in docs/recovery.md):
+# SLS_TEST_HOSTNAME pretends another host name (a "foreign" run on the same
+# machine), SLS_TEST_LIVENESS forces the liveness mode, and
+# SLS_TEST_HEARTBEAT_S shortens the heartbeat interval.
+
+
+def hostname() -> str:
+    """The host name recorded in run index headers and claims."""
+    return os.environ.get("SLS_TEST_HOSTNAME") or socket.gethostname() or "unknown"
+
+
+def heartbeat_interval() -> float:
+    value = os.environ.get("SLS_TEST_HEARTBEAT_S")
+    return float(value) if value else HEARTBEAT_INTERVAL_S
 
 
 class IndexWriteError(OSError):
@@ -178,6 +193,9 @@ def flock_is_coherent(fstype: str, options: set[str]) -> bool:
 def liveness_mode(
     path: Path, flock_works: bool, mounts_text: str | None = None
 ) -> Liveness:
+    forced = os.environ.get("SLS_TEST_LIVENESS")
+    if forced in ("flock", "heartbeat"):
+        return forced  # type: ignore[return-value]
     fstype, options = mount_options(path, mounts_text)
     if flock_works and flock_is_coherent(fstype, options):
         return "flock"
@@ -227,7 +245,7 @@ class RunIndex:
             pid = os.getpid()
             header = RunIndexHeader(
                 run_id=run_id,
-                host=socket.gethostname() or "unknown",
+                host=hostname(),
                 boot_id=boot_id(),
                 pid=pid,
                 pid_start_ticks=pid_start_ticks(pid),
@@ -285,10 +303,10 @@ class Heartbeat:
     def __init__(
         self,
         write: Callable[[], None],
-        interval: float = HEARTBEAT_INTERVAL_S,
+        interval: float | None = None,
     ) -> None:
         self._write = write
-        self._interval = interval
+        self._interval = heartbeat_interval() if interval is None else interval
         self._stop = threading.Event()
         self._thread = threading.Thread(
             target=self._run, name="slurm-lustre-heartbeat", daemon=True

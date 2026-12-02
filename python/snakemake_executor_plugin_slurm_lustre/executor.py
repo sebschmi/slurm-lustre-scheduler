@@ -198,6 +198,7 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
             binary=self.binary,
             snakemake_version=str(snakemake_version),
         )
+        self.engine.rule_names = [rule.name for rule in self.workflow.rules]
 
     # --- fallback commands ------------------------------------------------
 

@@ -1,0 +1,1010 @@
+"""Recovery of dead runs (plan §2, P7): liveness and claims, the worker
+case order, orphan adoption and collection, the orphan match map, the
+write order and history compaction. Engines are driven cycle by cycle
+with a fake host, a scripted Slurm and the real plan --serve (as in
+test_core.py); a "dead" run is an engine whose index was closed without
+``ended``/``end`` and whose header names a process that no longer exists.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from snakemake_executor_plugin_slurm_lustre import recovery, statefiles
+from snakemake_executor_plugin_slurm_lustre.formats import (
+    ActiveLine,
+    Claim,
+    HistoryCompacted,
+    HistoryRecord,
+    RunId,
+    RunIndexAdopted,
+    RunIndexCollected,
+    RunIndexEnded,
+    RunIndexHeader,
+    RunIndexLine,
+    RunIndexSubmitted,
+    RunIndexSubmitting,
+    SlurmJobId,
+    WorkerName,
+    parse_document,
+    read_self_describing,
+    read_with_header,
+    to_canonical,
+    to_line,
+)
+from snakemake_executor_plugin_slurm_lustre.recovery import (
+    Act,
+    Identity,
+    OrphanSuccess,
+    ProcessState,
+    RunView,
+    WorkerRef,
+    acquire_claim,
+    classify,
+    match_key,
+    process_state,
+    reusable,
+    worker_refs,
+)
+from snakemake_executor_plugin_slurm_lustre.slurm import CmdResult, QueueRow, SlurmCli
+from test_core import Cluster, Rig, jobs
+from test_taskbuild import IOFile, Job
+
+# ---------------------------------------------------------------------------
+# A Slurm that also answers the existence check.
+
+
+class Slurm(Cluster):
+    """squeue (default listing and ``-t all``) and sacct ``--name``; a job
+    in state DONE has ended (COMPLETED in ``-t all`` and sacct)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.acct = True
+
+    def __call__(
+        self, argv: Sequence[str], stdin: str | None, timeout: float
+    ) -> CmdResult:
+        argv = tuple(argv)
+        if argv[0] in self.fail:
+            self.calls.append(argv)
+            return CmdResult(argv, 1, "", f"{argv[0]}: error")
+        if argv[0] == "squeue" and "-t" in argv:
+            self.calls.append(argv)
+            names = next(a for a in argv if a.startswith("--name=")).split("=")[1]
+            rows = [
+                f"{i}|{j['name']}|{'COMPLETED' if j['state'] == 'DONE' else j['state']}"
+                for i, j in self.jobs.items()
+                if j["name"] in names.split(",")
+            ]
+            return CmdResult(argv, 0, "\n".join(rows) + "\n", "")
+        if argv[0] == "sacct" and any(a.startswith("--name=") for a in argv):
+            self.calls.append(argv)
+            names = next(a for a in argv if a.startswith("--name=")).split("=")[1]
+            rows = [
+                f"{i}|{j['name']}|{'COMPLETED' if j['state'] == 'DONE' else 'RUNNING'}"
+                "|0:0"
+                for i, j in self.jobs.items()
+                if j["name"] in names.split(",") and self.acct
+            ]
+            return CmdResult(argv, 0, "\n".join(rows) + "\n", "")
+        return super().__call__(argv, stdin, timeout)
+
+    def add(self, name: str, state: str = "RUNNING") -> str:
+        job_id = str(self.next_id)
+        self.next_id += 1
+        self.jobs[job_id] = {"name": name, "state": state, "reason": "None"}
+        return job_id
+
+    def scancels(self) -> list[tuple[str, ...]]:
+        return [c for c in self.calls if c[0] == "scancel"]
+
+
+def dead_pid() -> int:
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    return proc.pid
+
+
+def rig(tmp_path: Path, slurm: Slurm | None = None, **settings: Any) -> Rig:
+    r = Rig(tmp_path, **settings)
+    r.cluster = slurm or Slurm()
+    r.engine.slurm = SlurmCli(5, r.cluster)
+    return r
+
+
+def die(r: Rig, *, pid: int | None = None, host: str | None = None) -> None:
+    """The main process of ``r`` dies: no ``ended``, no ``end``; its index
+    lock goes away; its header names a process that is gone."""
+    e = r.engine
+    if e.plan is not None:
+        e.plan.kill()
+        e.plan = None
+    if e.history is not None:
+        e.history.close()
+    if e.heartbeat is not None:
+        e.heartbeat.stop()
+    assert e.index is not None
+    e.index.close()
+    path = e.state.run_index(e.run_id)
+    data = path.read_bytes()
+    first, rest = data.split(b"\n", 1)
+    header = parse_document(RunIndexHeader, first.decode())
+    changes: dict[str, Any] = {"pid": pid if pid is not None else dead_pid()}
+    if host is not None:
+        changes["host"] = host
+    import dataclasses
+
+    header = dataclasses.replace(header, **changes)
+    path.write_bytes(to_line(header) + rest)
+
+
+def index_events(state: statefiles.StateDir, run_id: str) -> list[RunIndexLine]:
+    read = read_with_header(
+        RunIndexHeader, RunIndexLine, state.run_index(run_id).read_bytes()
+    )
+    return list(read.lines)
+
+
+def active(state: statefiles.StateDir) -> list[ActiveLine]:
+    return list(read_self_describing(ActiveLine, state.active.read_bytes()).lines)
+
+
+def ended_runs(state: statefiles.StateDir) -> list[str]:
+    return [str(line.run_id) for line in active(state) if line.event == "end"]
+
+
+@pytest.fixture
+def rigs(tmp_path: Path) -> Iterator[list[Rig]]:
+    made: list[Rig] = []
+    yield made
+    for r in made:
+        if r.engine.plan is not None:
+            r.engine.plan.kill()
+        if r.engine.index is not None and r.engine.index.fd >= 0:
+            r.engine.index.close()
+
+
+def first_run_with_worker(
+    tmp_path: Path, rigs: list[Rig], n: int = 2, state: str = "RUNNING"
+) -> tuple[Rig, Path]:
+    """Run A submits one worker with ``n`` jobs and dies."""
+    a = rig(tmp_path)
+    rigs.append(a)
+    a.engine.start()
+    a.submit(*jobs(n))
+    a.cycle()
+    a.cycle()
+    (worker,) = a.worker_dirs()
+    for job in a.cluster.jobs.values():
+        job["state"] = state
+    return a, worker
+
+
+def second_run(tmp_path: Path, rigs: list[Rig], a: Rig, **settings: Any) -> Rig:
+    assert isinstance(a.cluster, Slurm)
+    b = rig(tmp_path, a.cluster, **settings)
+    b.now = a.now + 100
+    rigs.append(b)
+    return b
+
+
+def slurm_of(r: Rig) -> Slurm:
+    assert isinstance(r.cluster, Slurm)
+    return r.cluster
+
+
+def sbatch_count(r: Rig) -> int:
+    return len([c for c in r.cluster.calls if c[0] == "sbatch"])
+
+
+def make_outputs(r: Rig, n: int) -> None:
+    for i in range(n):
+        path = r.tmp / f"wf/res/{i}/out.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{i}\n")
+
+
+# ---------------------------------------------------------------------------
+# Pure decisions.
+
+
+def test_process_state() -> None:
+    me = Identity.me()
+    assert process_state(me, me) is ProcessState.ALIVE
+    gone = Identity(me.host, me.boot_id, dead_pid(), 1)
+    assert process_state(gone, me) is ProcessState.DEAD
+    reused = Identity(me.host, me.boot_id, me.pid, me.pid_start_ticks + 1)
+    assert process_state(reused, me) is ProcessState.DEAD
+    rebooted = Identity(me.host, "other-boot", me.pid, me.pid_start_ticks)
+    if me.boot_id is not None:
+        assert process_state(rebooted, me) is ProcessState.DEAD
+    foreign = Identity("elsewhere", None, me.pid, me.pid_start_ticks)
+    assert process_state(foreign, me) is ProcessState.UNKNOWN
+
+
+def test_recovery_case_order() -> None:
+    """V2: collected → abandoned → no id → has id (W1)."""
+    run = RunId.from_parts(1_800_000_000, 1)
+    live = [QueueRow("5", "x", "RUNNING")]
+    cg = [QueueRow("5", "x", "COMPLETING")]
+    suspended = [QueueRow("5", "x", "SUSPENDED")]
+    done = [QueueRow("5", "x", "COMPLETED")]
+    table = [
+        (WorkerRef(run, 1, "collected", "5"), live, Act.SKIP),
+        (WorkerRef(run, 1, "abandoned", None), live, Act.SKIP_SCANCEL),
+        (WorkerRef(run, 1, "abandoned", "5"), None, Act.SKIP_SCANCEL),
+        (WorkerRef(run, 1, "submitting", None), live, Act.CHECK),
+        (WorkerRef(run, 1, "submitting", None), None, Act.CHECK),
+        (WorkerRef(run, 1, "submitted", "5"), live, Act.ADOPT),
+        (WorkerRef(run, 1, "submitted", "5"), cg, Act.ADOPT),
+        (WorkerRef(run, 1, "submitted", "5"), suspended, Act.ADOPT),
+        (WorkerRef(run, 1, "submitted", "5"), done, Act.COLLECT),
+        (WorkerRef(run, 1, "submitted", "5"), [], Act.COLLECT),
+        (WorkerRef(run, 1, "submitted", "5"), None, Act.INCONCLUSIVE),
+    ]
+    for ref, rows, expected in table:
+        assert classify(ref, rows) is expected, (ref, rows)
+
+
+def test_workers_deduplicated_by_run_and_seq() -> None:
+    """Step 3: all workers of the dead runs, including the ones they
+    adopted, merged by (run, seq); the most advanced state wins."""
+    a = RunId.from_parts(1_800_000_000, 1)
+    b = RunId.from_parts(1_800_000_100, 2)
+    view_a = RunView(
+        a,
+        None,
+        [
+            RunIndexSubmitting(at=1, seq=1),
+            RunIndexSubmitted(at=1, seq=1, slurm_job_id=SlurmJobId("11")),
+            RunIndexSubmitting(at=1, seq=2),
+            RunIndexSubmitting(at=1, seq=3),
+            RunIndexCollected(at=2, seq=3),
+        ],
+        2,
+    )
+    view_b = RunView(
+        b,
+        None,
+        [
+            RunIndexAdopted(at=3, run_id=a, seq=1, slurm_job_id=SlurmJobId("11")),
+            RunIndexAdopted(at=3, run_id=a, seq=2),
+            RunIndexCollected(at=4, seq=1, run_id=a),
+            RunIndexSubmitting(at=4, seq=1),
+            RunIndexSubmitted(at=4, seq=2, slurm_job_id=SlurmJobId("22"), run_id=a),
+        ],
+        4,
+    )
+    refs = worker_refs([view_a, view_b])
+    assert {k: (r.state, r.job_id) for k, r in refs.items()} == {
+        (str(a), 1): ("collected", "11"),
+        (str(a), 2): ("submitted", "22"),
+        (str(a), 3): ("collected", None),
+        (str(b), 1): ("submitting", None),
+    }
+
+
+def test_orphan_reuse_conditions(tmp_path: Path) -> None:
+    """R4: the orphan started after every input's mtime; every output
+    exists."""
+    inp = tmp_path / "in.txt"
+    out = tmp_path / "out.txt"
+    inp.write_text("x")
+    out.write_text("y")
+    mtime = inp.stat().st_mtime
+    run = RunId.from_parts(1_800_000_000, 1)
+    hit = OrphanSuccess(run, WorkerName.make(run, 1), "1-1", mtime + 1)
+    assert reusable(hit, [str(inp)], [str(out)]) is None
+    old = OrphanSuccess(run, WorkerName.make(run, 1), "1-1", mtime - 1)
+    assert "newer" in (reusable(old, [str(inp)], [str(out)]) or "")
+    assert "missing" in (reusable(hit, [str(tmp_path / "nope")], [str(out)]) or "")
+    assert "missing" in (reusable(hit, [str(inp)], [str(tmp_path / "x")]) or "")
+    assert match_key(["b", "a"], "h") == match_key(["a", "b"], "h")
+
+
+def claim_of(claimant: str, pid: int, host: str | None = None) -> Claim:
+    me = Identity.me()
+    return Claim(
+        purpose="recovery",
+        target=str(RunId.from_parts(1_800_000_000, 9)),
+        claimant=RunId(claimant),
+        host=host or me.host,
+        boot_id=me.boot_id,
+        pid=pid,
+        pid_start_ticks=statefiles.pid_start_ticks(pid) if pid == me.pid else 1,
+        at=time.time(),
+    )
+
+
+def test_claim_files(tmp_path: Path) -> None:
+    """Claim files: created complete (link), the first free n after every
+    lower claim was found stale; a live claimant means busy."""
+    base = tmp_path / "x.recovering"
+    r1 = str(RunId.from_parts(1_800_000_000, 1))
+    r2 = str(RunId.from_parts(1_800_000_000, 2))
+    me = os.getpid()
+
+    def alive(c: Claim) -> bool:
+        return process_state(Identity.of(c), Identity.me()) is ProcessState.ALIVE
+
+    dead = claim_of(r1, dead_pid())
+    first = acquire_claim(base, dead, alive)
+    assert first == tmp_path / "x.recovering.1"
+    # Its claimant is dead: the next claimant takes n = 2.
+    second = acquire_claim(base, claim_of(r2, me), alive)
+    assert second == tmp_path / "x.recovering.2"
+    assert parse_document(Claim, second.read_text().strip()).claimant == r2
+    # A live claim: busy.
+    assert acquire_claim(base, claim_of(r1, dead_pid()), alive) is None
+    recovery.release_claim(second)
+    assert acquire_claim(base, claim_of(r1, me), alive) == second
+    # An unreadable claim is live while young, stale when old.
+    other = tmp_path / "y.recovering"
+    Path(f"{other}.1").write_text("{")
+    assert acquire_claim(other, claim_of(r2, me), alive) is None
+    old = time.time() - 2 * recovery.UNREADABLE_CLAIM_GRACE_S
+    os.utime(f"{other}.1", (old, old))
+    assert acquire_claim(other, claim_of(r2, me), alive) == Path(f"{other}.2")
+    # No temporary files are left.
+    assert sorted(p.name for p in tmp_path.iterdir()) == [
+        "x.recovering.1",
+        "x.recovering.2",
+        "y.recovering.1",
+        "y.recovering.2",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Liveness of candidates (S1, T2, R3).
+
+
+def test_live_run_is_skipped_even_with_ended_line(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """A flock-mode run whose index lock is held is alive (or being
+    recovered): skipped, even if its index has an `ended` line."""
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    assert a.engine.index is not None
+    a.engine.index.append(RunIndexEnded(at=a.now))
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert b.engine.adopted_names == set()
+    assert str(a.engine.run_id) not in ended_runs(b.engine.state)
+
+
+def test_own_run_and_missing_index_skipped(tmp_path: Path, rigs: list[Rig]) -> None:
+    b = rig(tmp_path)
+    rigs.append(b)
+    ghost = RunId.from_parts(1_700_000_000, 5)
+    state = b.engine.state
+    state.runs.mkdir(parents=True)
+    statefiles.append_and_sync(
+        state.active, ActiveLine(event="start", run_id=ghost, at=1.0)
+    )
+    b.engine.start()
+    # The index was opened without O_CREAT.
+    assert not state.run_index(ghost).exists()
+    assert ended_runs(state) == []
+
+
+def test_dead_flock_run_adopted(tmp_path: Path, rigs: list[Rig]) -> None:
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    name = str(WorkerName.make(a.engine.run_id, 1))
+    assert b.engine.adopted_names == {name}
+    events = index_events(b.engine.state, b.engine.run_id)
+    assert isinstance(events[0], RunIndexAdopted)
+    assert events[0].slurm_job_id == "100"
+    dead = index_events(a.engine.state, a.engine.run_id)
+    assert isinstance(dead[-1], RunIndexEnded)
+    assert dead[-1].recovered_by == b.engine.run_id
+    (end,) = [x for x in active(b.engine.state) if x.event == "end"]
+    assert end.run_id == a.engine.run_id
+    assert end.by == b.engine.run_id
+    assert (worker / "batch.json").exists()
+    assert "recovered runs" in b.host.messages("info")
+
+
+def test_foreign_flock_run(tmp_path: Path, rigs: list[Rig]) -> None:
+    """Another host's flock-mode run is judged by the flock alone; with
+    recover_foreign_runs=never it is left alone."""
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a, pid=os.getpid(), host="elsewhere")
+    never = second_run(tmp_path, rigs, a, recover_foreign_runs="never")
+    never.engine.start()
+    assert never.engine.adopted_names == set()
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert len(b.engine.adopted_names) == 1
+
+
+def test_heartbeat_recoverer_needs_pid_proof_for_flock_runs(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A heartbeat-mode recoverer (no coherent flock) does not recover a
+    flock-mode run of another host, unless recover_foreign_runs=always; a
+    same-host run with its pid gone is recovered (with a claim file)."""
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a, host="elsewhere")
+    monkeypatch.setenv("SLS_TEST_LIVENESS", "heartbeat")
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert b.engine.adopted_names == set()
+    c = second_run(tmp_path, rigs, a, recover_foreign_runs="always")
+    c.engine.start()
+    assert len(c.engine.adopted_names) == 1
+    # The claim file was released.
+    assert not (c.engine.state.runs / f"{a.engine.run_id}.recovering.1").exists()
+
+
+def test_heartbeat_fallback(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3: a heartbeat-mode run of another host is dead once silent for
+    more than 15 min (SLS_TEST_FOREIGN_SILENCE_S); before that, a warning."""
+    monkeypatch.setenv("SLS_TEST_LIVENESS", "heartbeat")
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    assert a.engine.index is not None
+    assert a.engine.index.liveness == "heartbeat"
+    die(a, host="elsewhere")
+    monkeypatch.delenv("SLS_TEST_LIVENESS")
+    b = second_run(tmp_path, rigs, a)
+    b.now = a.now + 600
+    b.engine.start()
+    assert b.engine.adopted_names == set()
+    assert "may still be alive" in b.host.messages("warning")
+    c = second_run(tmp_path, rigs, a)
+    c.now = a.now + 901
+    c.engine.start()
+    assert len(c.engine.adopted_names) == 1
+
+
+def test_heartbeat_same_host_dead_pid(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SLS_TEST_LIVENESS", "heartbeat")
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert len(b.engine.adopted_names) == 1
+
+
+def test_live_claim_of_another_recoverer_means_skip(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """A live `.recovering.<n>` claim (another recoverer, possibly with an
+    incoherent flock) makes every recoverer skip the run."""
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    claimant = str(RunId.from_parts(1_800_000_050, 7))
+    claim = claim_of(claimant, os.getpid())
+    claim = Claim(**{**claim.__dict__, "target": str(a.engine.run_id)})
+    base = a.engine.state.runs / f"{a.engine.run_id}.recovering"
+    Path(f"{base}.1").write_text(to_canonical(claim) + "\n")
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert b.engine.adopted_names == set()
+    # Its claimant died: stale.
+    Path(f"{base}.1").write_text(
+        to_canonical(Claim(**{**claim.__dict__, "pid": dead_pid()})) + "\n"
+    )
+    c = second_run(tmp_path, rigs, a)
+    c.engine.start()
+    assert len(c.engine.adopted_names) == 1
+
+
+def test_cancelled_run_recovered(tmp_path: Path, rigs: list[Rig]) -> None:
+    """S10: a cancelled run (`cancelled`, `ended`, no `end`) is recovered:
+    its cancelled workers are collected, the run gets its `end`."""
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    a.engine.stop.set()
+    a.cycle()
+    a.close()
+    die(a)  # the cancelled main process has exited
+    for job in a.cluster.jobs.values():
+        job["state"] = "DONE"
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert str(a.engine.run_id) in ended_runs(b.engine.state)
+    events = index_events(b.engine.state, b.engine.run_id)
+    assert [type(e).__name__ for e in events] == ["RunIndexCollected"]
+
+
+# ---------------------------------------------------------------------------
+# Workers: adopt, collect, existence check.
+
+
+def test_finished_orphan_collected_and_matched(tmp_path: Path, rigs: list[Rig]) -> None:
+    """A8: a worker that finished after its run died is collected at
+    start-up; its jobs, scheduled again by Snakemake, are reported
+    successful without running (R4); history records are written and
+    queued for plan until it started (T10)."""
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    a.finish(worker, {"2-1": "error"})
+    die(a)
+    make_outputs(a, 2)
+    b = second_run(tmp_path, rigs, a)
+    sent: list[Any] = []
+    b.engine.start()
+    assert b.engine.recovery is not None
+    assert b.engine.recovery.observations == []  # sent after plan started
+    del sent
+    assert b.engine.adopted_names == set()
+    events = index_events(b.engine.state, b.engine.run_id)
+    assert [type(e).__name__ for e in events] == ["RunIndexCollected"]
+    # The ok task is in the match map; the failed one is not.
+    sbatches = sbatch_count(b)
+    b.submit(*jobs(2))
+    b.cycle()
+    # Job 1 is done; job 2 (its orphan task failed) runs again.
+    assert b.host.kinds("success") == [1]
+    assert sorted(b.host.kinds("submission")) == [1, 2]
+    assert sbatch_count(b) == sbatches + 1
+    # History: both tasks, with the dead run's id, in this run's file.
+    path = b.engine.state.history_dir("r") / f"{b.engine.run_id}.jsonl"
+    records = read_self_describing(HistoryRecord, path.read_bytes()).lines
+    assert sorted((str(r.run_id), r.outcome) for r in records) == [
+        (str(a.engine.run_id), "error"),
+        (str(a.engine.run_id), "ok"),
+    ]
+    # Failed: the worker dir is kept (keep_worker_dirs = failed).
+    assert worker.exists()
+
+
+def test_finished_orphan_cleaned_up(tmp_path: Path, rigs: list[Rig]) -> None:
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    a.finish(worker, {})
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert not worker.exists()
+    assert not b.engine.state.tasks_json(a.engine.run_id, 1).exists()
+    assert not b.engine.state.run_workers_dir(a.engine.run_id).exists()
+
+
+def test_orphan_match_requires_newer_than_inputs(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    a = rig(tmp_path)
+    rigs.append(a)
+    a.engine.start()
+    inp = tmp_path / "wf/in.txt"
+    inp.parent.mkdir(parents=True, exist_ok=True)
+    inp.write_text("x")
+    job = Job(
+        jobid=1,
+        output=[IOFile("res/0/out.txt")],
+        input={"x": IOFile("in.txt")},
+        wildcards={"i": "0"},
+    )
+    a.submit(job)
+    a.cycle()
+    a.cycle()
+    (worker,) = a.worker_dirs()
+    a.finish(worker, {})
+    die(a)
+    make_outputs(a, 1)
+    # The input changed after the orphan ran (the fake manifest says it
+    # started at a.now - 1).
+    future = a.now + 10
+    os.utime(inp, (future, future))
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    b.submit(
+        Job(
+            jobid=1,
+            output=[IOFile("res/0/out.txt")],
+            input={"x": IOFile("in.txt")},
+            wildcards={"i": "0"},
+        )
+    )
+    b.cycle()
+    assert b.host.kinds("success") == []
+    assert "is newer than the orphan run" in b.host.messages("info")
+
+
+def test_live_orphan_blocks_and_is_not_rerun(tmp_path: Path, rigs: list[Rig]) -> None:
+    """R4: an adopted orphan's tasks block overlapping new jobs; when it
+    finishes, the blocked jobs are checked against the match map before
+    they are unblocked: not run again."""
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    sbatches = sbatch_count(b)
+    b.submit(*jobs(2))
+    b.cycle()
+    b.cycle()
+    assert b.host.kinds("submission") == []
+    assert all(e.blocked for e in b.engine.entries.values())
+    a.finish(worker, {})
+    make_outputs(a, 2)
+    b.cycle()
+    assert sorted(b.host.kinds("success")) == [1, 2]
+    assert sbatch_count(b) == sbatches
+    assert b.engine.adopted_names == set()
+    events = index_events(b.engine.state, b.engine.run_id)
+    assert [type(e).__name__ for e in events] == [
+        "RunIndexAdopted",
+        "RunIndexCollected",
+    ]
+    b.close()
+    assert str(b.engine.run_id) in ended_runs(b.engine.state)
+
+
+def test_failed_live_orphan_unblocks_and_reruns(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    a, worker = first_run_with_worker(tmp_path, rigs, n=1)
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    sbatches = sbatch_count(b)
+    b.submit(*jobs(1))
+    b.cycle()
+    a.finish(worker, {"1-1": "error"})
+    b.cycle()
+    b.cycle()
+    assert b.host.kinds("success") == []
+    assert sbatch_count(b) == sbatches + 1
+
+
+def test_unsubmitted_worker_detected(tmp_path: Path, rigs: list[Rig]) -> None:
+    """A worker whose run died between `submitting` and sbatch: the
+    existence check (tombstone first) finds nothing → never submitted
+    (S14): scancel by name, files removed; a job that appears later is
+    cancelled at once (U1)."""
+    a = rig(tmp_path)
+    rigs.append(a)
+    a.engine.start()
+    a.submit(*jobs(1))
+    a.cluster.fail.add("sbatch")
+    a.cycle()
+    a.cluster.fail.clear()
+    die(a)
+    name = str(WorkerName.make(a.engine.run_id, 1))
+    worker = a.engine.state.worker_dir(a.engine.run_id, 1)
+    # A's own existence check found it not found and abandoned it... or not:
+    # remove what A wrote after `submitting` to model a kill before sbatch.
+    path = a.engine.state.run_index(a.engine.run_id)
+    lines = path.read_bytes().split(b"\n")
+    keep = [ln for ln in lines if b'"abandoned"' not in ln]
+    path.write_bytes(b"\n".join(keep))
+    (worker / "batch.abandoned").rename(worker / "batch.json")
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert ("scancel", "--me", f"--name={name}") in slurm_of(b).scancels()
+    assert not worker.exists()
+    assert b.engine.adopted_names == set()
+    # The late job: cancelled by the first poll that lists it.
+    late = slurm_of(b).add(name)
+    b.cycle()
+    assert ("scancel", late) in slurm_of(b).scancels()
+
+
+def test_inconclusive_check_never_concludes_unsubmitted(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """T13: squeue -t all and sacct fail: the worker is adopted (its tasks
+    block), tombstoned, and checked again every poll; only an answering
+    check decides."""
+    a = rig(tmp_path)
+    rigs.append(a)
+    a.engine.start()
+    a.submit(*jobs(1))
+    a.cluster.sbatch_hook = lambda: a.cluster.fail.add("sbatch")
+    a.cycle()
+    die(a)
+    # A died right after `submitting` (before sbatch returned).
+    path = a.engine.state.run_index(a.engine.run_id)
+    lines = path.read_bytes().split(b"\n")
+    path.write_bytes(b"\n".join(ln for ln in lines if b'"submitted"' not in ln))
+    a.cluster.fail.clear()
+    worker = a.engine.state.worker_dir(a.engine.run_id, 1)
+    slurm = a.cluster
+    assert isinstance(slurm, Slurm)
+    slurm.jobs.clear()
+    slurm.fail.update({"sacct"})
+    b = second_run(tmp_path, rigs, a)
+    real = slurm.__call__
+
+    def failing_all(argv: Sequence[str], stdin: str | None, t: float) -> CmdResult:
+        if argv[0] == "squeue" and "-t" in argv:
+            return CmdResult(tuple(argv), 1, "", "squeue: error")
+        return real(argv, stdin, t)
+
+    b.engine.slurm = SlurmCli(5, failing_all)
+    b.engine.start()
+    name = str(WorkerName.make(a.engine.run_id, 1))
+    assert b.engine.adopted_names == {name}
+    assert (worker / "batch.abandoned").exists()
+    b.submit(*jobs(1))
+    b.cycle()
+    b.cycle()
+    assert b.host.kinds("submission") == []
+    # The check answers: not found → never submitted; the job runs here.
+    slurm.fail.clear()
+    b.engine.slurm = SlurmCli(5, slurm)
+    b.cycle()
+    b.cycle()
+    assert b.engine.adopted_names == set()
+    assert b.host.kinds("submission") == [1]
+    assert any(
+        type(e).__name__ == "RunIndexAbandoned"
+        for e in index_events(b.engine.state, b.engine.run_id)
+    )
+
+
+def test_sbatch_failed_but_job_created(tmp_path: Path, rigs: list[Rig]) -> None:
+    """S2 during recovery: no id in the index, but the job exists: the
+    batch is renamed back and the worker adopted; then collected."""
+    a = rig(tmp_path)
+    rigs.append(a)
+    a.engine.start()
+    a.submit(*jobs(1))
+    a.cycle()
+    die(a)
+    path = a.engine.state.run_index(a.engine.run_id)
+    lines = path.read_bytes().split(b"\n")
+    path.write_bytes(b"\n".join(ln for ln in lines if b'"submitted"' not in ln))
+    worker = a.engine.state.worker_dir(a.engine.run_id, 1)
+    for job in a.cluster.jobs.values():
+        job["state"] = "RUNNING"
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert (worker / "batch.json").exists()
+    assert len(b.engine.adopted_names) == 1
+    a.finish(worker, {})
+    make_outputs(a, 1)
+    b.submit(*jobs(1))
+    b.cycle()
+    b.cycle()
+    assert b.host.kinds("success") == [1]
+
+
+def test_abandoned_skipped_after_scancel(tmp_path: Path, rigs: list[Rig]) -> None:
+    a = rig(tmp_path)
+    rigs.append(a)
+    a.engine.start()
+    a.submit(*jobs(1))
+    a.cluster.fail.add("sbatch")
+    a.cycle()  # sbatch fails; the existence check finds nothing: abandoned
+    a.cluster.fail.clear()
+    die(a)
+    name = str(WorkerName.make(a.engine.run_id, 1))
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert ("scancel", "--me", f"--name={name}") in slurm_of(b).scancels()
+    assert b.engine.adopted_names == set()
+    assert not a.engine.state.worker_dir(a.engine.run_id, 1).exists()
+
+
+def test_squeue_failure_during_recovery_adopts(tmp_path: Path, rigs: list[Rig]) -> None:
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    a.cluster.fail.add("squeue")
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert len(b.engine.adopted_names) == 1
+    assert "squeue failed during recovery" in b.host.messages("warning")
+    a.cluster.fail.clear()
+    a.finish(worker, {})
+    b.cycle()
+    assert b.engine.adopted_names == set()
+
+
+def test_chain_of_dead_runs(tmp_path: Path, rigs: list[Rig]) -> None:
+    """A dies; B adopts A's worker and dies; C recovers B and finds A's
+    worker through B's `adopted` line."""
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    die(b)
+    c = second_run(tmp_path, rigs, a)
+    c.now = b.now + 100
+    c.engine.start()
+    name = str(WorkerName.make(a.engine.run_id, 1))
+    assert c.engine.adopted_names == {name}
+    assert str(b.engine.run_id) in ended_runs(c.engine.state)
+    a.finish(worker, {})
+    c.cycle()
+    assert c.engine.adopted_names == set()
+
+
+def test_recovery_write_order(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T6: `adopted` (our index, fsynced) → `ended recovered_by` (dead
+    index) → `end` (active.jsonl)."""
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    order: list[str] = []
+    real_append = statefiles.RunIndex.append
+    real_line = getattr(recovery, "append_line")  # noqa: B009
+    real_sync = getattr(recovery, "append_and_sync")  # noqa: B009
+
+    def index_append(self: statefiles.RunIndex, line: Any) -> None:
+        order.append(f"own:{type(line).__name__}")
+        real_append(self, line)
+
+    def line_append(fd: int, line: Any) -> None:
+        order.append(f"dead:{type(line).__name__}")
+        real_line(fd, line)
+
+    def active_append(path: Path, line: Any) -> None:
+        order.append(f"active:{line.event}")
+        real_sync(path, line)
+
+    monkeypatch.setattr(statefiles.RunIndex, "append", index_append)
+    monkeypatch.setattr(recovery, "append_line", line_append)
+    monkeypatch.setattr(recovery, "append_and_sync", active_append)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert order == [
+        "own:RunIndexAdopted",
+        "dead:RunIndexEnded",
+        "active:end",
+    ]
+
+
+def test_claimed_run_ended_meanwhile_is_left_alone(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    real = recovery.Recovery._claim
+
+    def claim_then_end(self: recovery.Recovery, run_id: RunId) -> Any:
+        got = real(self, run_id)
+        statefiles.append_and_sync(
+            self.state.active, ActiveLine(event="end", run_id=run_id, at=1.0)
+        )
+        return got
+
+    monkeypatch.setattr(recovery.Recovery, "_claim", claim_then_end)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert b.engine.adopted_names == set()
+
+
+def test_no_directory_listing_during_recovery(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    a.finish(worker, {})
+    die(a)
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("directory listing")
+
+    b = second_run(tmp_path, rigs, a)
+    monkeypatch.setattr(os, "listdir", forbidden)
+    monkeypatch.setattr(os, "scandir", forbidden)
+    b.engine.start()
+    monkeypatch.undo()
+    assert str(a.engine.run_id) in ended_runs(b.engine.state)
+
+
+# ---------------------------------------------------------------------------
+# History compaction (plan §5.3).
+
+
+def history_record(run: RunId, task: int) -> HistoryRecord:
+    return HistoryRecord(
+        at=1.0,
+        run_id=run,
+        worker=WorkerName.make(run, 1),
+        task_id=f"{task}-1",  # type: ignore[arg-type]
+        rule="r",
+        version_hash="v1",
+        version_first_seen=1.0,
+        wildcards=[],
+        params=[],
+        threads=1,
+        attempt=1,
+        outcome="ok",
+        wall_s=1.0,
+        overhead_s=0.0,
+        peak_rss_bytes=1,
+        time_limit_s=60.0,
+        mem_limit_bytes=1 << 20,
+        host="h",
+    )
+
+
+def ended_history(state: statefiles.StateDir) -> RunId:
+    old = RunId.from_parts(1_700_000_000, 3)
+    state.runs.mkdir(parents=True, exist_ok=True)
+    for event in ("start", "end"):
+        statefiles.append_and_sync(
+            state.active,
+            ActiveLine(event=event, run_id=old, at=1.0),
+        )
+    directory = state.history_dir("r")
+    directory.mkdir(parents=True)
+    (directory / f"{old}.jsonl").write_bytes(
+        b"".join(to_line(history_record(old, i)) for i in range(3))
+    )
+    return old
+
+
+def test_compaction(tmp_path: Path, rigs: list[Rig]) -> None:
+    """R9: at start-up, the ended runs' history files are merged into a
+    compacted file named by compacted.json; the run file is unlinked."""
+    b = rig(tmp_path)
+    rigs.append(b)
+    old = ended_history(b.engine.state)
+    b.engine.rule_names = ["r", "local_rule", "../x"]
+    b.engine.start()
+    assert b.engine.recovery is not None
+    b.engine.recovery.shutdown()  # waits for the child
+    directory = b.engine.state.history_dir("r")
+    pointer = parse_document(
+        HistoryCompacted, (directory / "compacted.json").read_text()
+    )
+    assert pointer.files == [f"compacted-{b.engine.run_id}.jsonl"]
+    assert not (directory / f"{old}.jsonl").exists()
+    lines = read_self_describing(
+        HistoryRecord, (directory / pointer.files[0]).read_bytes()
+    ).lines
+    assert len(lines) == 3
+    assert not b.engine.state.history_dir("local_rule").exists()
+
+
+def test_compaction_claim(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the holder of the rule's .compacting flock compacts; in
+    heartbeat mode it also needs the O_EXCL claim file, released after."""
+    b = rig(tmp_path)
+    rigs.append(b)
+    old = ended_history(b.engine.state)
+    directory = b.engine.state.history_dir("r")
+    fd = os.open(directory / ".compacting", os.O_RDWR | os.O_CREAT)
+    assert recovery.try_flock(fd)
+    b.engine.rule_names = ["r"]
+    b.engine.start()
+    assert b.engine.recovery is not None
+    assert b.engine.recovery.compaction is None
+    assert (directory / f"{old}.jsonl").exists()
+    os.close(fd)
+    monkeypatch.setenv("SLS_TEST_LIVENESS", "heartbeat")
+    c = rig(tmp_path)
+    rigs.append(c)
+    c.engine.rule_names = ["r"]
+    c.engine.start()
+    assert c.engine.recovery is not None
+    assert c.engine.recovery.compaction is not None
+    assert (directory / ".compacting.1").exists()
+    c.engine.recovery.shutdown()
+    assert not (directory / ".compacting.1").exists()
+    assert not (directory / f"{old}.jsonl").exists()
+
+
+def test_compaction_lock_outlives_main_process(tmp_path: Path, rigs: list[Rig]) -> None:
+    """The compaction child inherits the lock: while it runs, the rule is
+    locked even if the plugin closed its own fd."""
+    b = rig(tmp_path)
+    rigs.append(b)
+    ended_history(b.engine.state)
+    b.engine.rule_names = ["r"]
+    b.engine.start()
+    assert b.engine.recovery is not None
+    c = b.engine.recovery.compaction
+    assert c is not None
+    assert c.proc.args[1] == "compact"  # type: ignore[index]
+    b.engine.recovery.shutdown()
+    assert c.proc.returncode == 0

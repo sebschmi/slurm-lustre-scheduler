@@ -34,7 +34,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from . import outcomes
 from ._version import __version__
@@ -104,6 +104,9 @@ from .statefiles import (
     write_document,
 )
 from .taskbuild import JobRecord, build_args
+
+if TYPE_CHECKING:
+    from .recovery import Recovery
 
 #: Backoff of sbatch retries and cycle errors (plan §1.1, §8).
 BACKOFF_MIN_S = 30.0
@@ -400,6 +403,10 @@ class Engine:
         self.mirror = ReplayMirror()
         self.abandoned: dict[str, Worker] = {}
         self.adopted_names: set[str] = set()
+        #: Recovery of dead runs (P7), created at start-up.
+        self.recovery: Recovery | None = None
+        #: The workflow's rule names (history compaction at start-up).
+        self.rule_names: list[str] = []
 
         self.plan: PlanProcess | None = None
         self.crashes = CrashCounter()
@@ -423,8 +430,8 @@ class Engine:
     # Start-up (first status cycle, R23).
 
     def start(self) -> None:
-        """Creates the run index, then starts ``plan --serve``. Recovery
-        (§2) is part P7 and runs between the two."""
+        """Creates the run index, recovers dead runs (§2), then starts
+        ``plan --serve`` and the history compaction."""
         self.state.root.mkdir(parents=True, exist_ok=True)
         self.index = RunIndex.create(
             self.state,
@@ -449,9 +456,15 @@ class Engine:
         self.recover()
         self._ensure_plan()
         self.started = True
+        if self.recovery is not None:
+            self.recovery.plan_started()
 
     def recover(self) -> None:
-        """Start-up recovery of dead runs: part P7."""
+        """Start-up recovery of dead runs (plan §2, :mod:`.recovery`)."""
+        from .recovery import Recovery
+
+        self.recovery = Recovery(self)
+        self.recovery.run()
 
     # ------------------------------------------------------------------
     # The cycle.
@@ -522,6 +535,8 @@ class Engine:
             ended += self._recheck_tombstones()
         if ended:
             self._collect(ended)
+        if self.recovery is not None:
+            self.recovery.tick()
         self._check_stopping()
         if self.stopping is None and not self.index_failed and not self.cancelled:
             self._pack_and_submit(inbox_quiet=drained == 0)
@@ -733,6 +748,10 @@ class Engine:
                     f"slurm-lustre: job {rec.jobid} arrived twice; ignored."
                 )
                 continue
+            if self.recovery is not None and self.recovery.match(rec) is not None:
+                # An orphan of a dead run produced its result (R4).
+                self.host.report_success(self.host.report_submission(rec.job, ""))
+                continue
             assert rec.features is not None
             features = dataclasses.replace(
                 rec.features,
@@ -808,6 +827,8 @@ class Engine:
             else:
                 w.pending_reason = None
                 w.fatal_candidate = None
+        if self.recovery is not None:
+            self.recovery.on_poll(rows)
         return ended
 
     def _pending(self, w: Worker, reason: str, now: float) -> None:
@@ -1650,6 +1671,9 @@ class Engine:
                     self.plan.ack(lambda i: ShutdownRequest(id=i))
             self.plan.close()
             self.plan = None
+        if self.recovery is not None:
+            with contextlib.suppress(Exception):
+                self.recovery.shutdown()
         if self.heartbeat is not None:
             self.heartbeat.stop()
         if self.history is not None:
