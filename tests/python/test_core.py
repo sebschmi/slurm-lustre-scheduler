@@ -1273,3 +1273,81 @@ def test_exists_errors_never_abort_a_collection(
     assert [j for j, _ in rig.host.kinds("error")] == [1]
     path = rig.engine.state.history_dir("r") / f"{rig.engine.run_id}.jsonl"
     assert len(path.read_text().splitlines()) == 1
+
+
+# --- Review round 4 (#17) -------------------------------------------------
+
+
+def test_failed_restart_counts_one_crash(tmp_path: Path) -> None:
+    """R4-3: a crash and the failed restart right after it are one event."""
+    r = Rig(tmp_path)
+    r.engine.start()
+    try:
+        assert r.engine.plan is not None
+        r.engine.plan.kill()
+        r.engine.binary = tmp_path / "gone"
+        r.cycle()
+        assert len(r.engine.crashes.times) == 1
+        r.cycle(advance=400)
+        assert len(r.engine.crashes.times) == 2
+    finally:
+        if r.engine.plan is not None:
+            r.engine.plan.kill()
+
+
+def test_unexpected_submit_error_restarts_plan(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4-5: an unexpected exception in _submit kills plan --serve, so that
+    the replay restores the packed tasks as held; they are submitted later."""
+    real = rig.engine._submit
+    state = {"n": 0}
+
+    def submit(packed: Any) -> Any:
+        if state["n"] == 0:
+            state["n"] += 1
+            raise RuntimeError("unexpected")
+        return real(packed)
+
+    monkeypatch.setattr(rig.engine, "_submit", submit)
+    rig.submit(*jobs(2))
+    rig.cycle()
+    assert "status cycle failed" in rig.host.messages("warning")
+    for _ in range(3):
+        rig.cycle(advance=400)
+    assert sorted(rig.host.kinds("submission")) == [1, 2]
+    assert "restarting plan --serve" in rig.host.messages("warning")
+
+
+def test_worker_renamed_back_while_pending_is_not_marked(rig: Rig) -> None:
+    """R4-6: sbatch failed, the job exists and is still pending when the
+    batch is renamed back: the worker is not 'ever tombstoned'."""
+    rig.submit(*jobs(1))
+    orig = rig.cluster.__call__
+
+    def sbatch_fails_but_creates(argv: Any, stdin: Any, timeout: float) -> CmdResult:
+        r = orig(argv, stdin, timeout)
+        if argv[0] == "sbatch":
+            return CmdResult(r.argv, 1, "", "sbatch: error: timeout")
+        return r
+
+    rig.engine.slurm.runner = sbatch_fails_but_creates
+    rig.cycle()
+    worker = rig.engine.workers[1]
+    assert worker.state == "submitted"
+    assert not worker.tombstoned
+    assert not worker.ever_tombstoned
+
+
+def test_index_failure_stops_the_rest_of_the_pack(rig: Rig) -> None:
+    """R4-4: after a failed index write the other packed workers of the same
+    reply are not passed to _submit (no 'packed unknown tasks' noise)."""
+    rig.engine.settings.raw.max_tasks_per_worker = 1
+    rig.engine.plan_settings = core.plan_settings(rig.engine.settings)
+    rig.submit(*jobs(3))
+    assert rig.engine.index is not None
+    os.close(rig.engine.index.fd)
+    rig.cycle()
+    assert sorted(j for j, _ in rig.host.kinds("error")) == [1, 2, 3]
+    assert "packed unknown tasks" not in rig.host.messages("warning")
+    rig.engine.index.fd = -1
