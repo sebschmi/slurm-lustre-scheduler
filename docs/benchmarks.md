@@ -15,7 +15,7 @@ Plan §7 asks for benchmarks of the hot paths: fit, predict, pack, conflict chec
 | conflict check, per job (TSE layout, up to 1M jobs in the map) | (none) | add 8–16 µs, remove 3–4 µs (P9; P8: 29–155 / 3–59 µs) | fine (G9 closed in P9) |
 | conflict check, forbidden layout (all jobs share one dir) | (none) | linear: 8000 jobs in flight 0.06 s to add (P9; P8: 42 s, quadratic) | fine (G3 closed in P9; the jobs still run one after another) |
 | manifest parsing (2000-task worker) | (none) | 127 ms per worker = 63 µs per task | fine |
-| main-process throughput (D14) | measured in the pilot | with the TSE profile's greedy selector: remote jobs 99 / 51 / ~12 jobs/s at 20k / 40k / 100k jobs (Snakemake's hand-over cost per cycle grows with the ready jobs); with `--scheduler-subsample 4000`: 171 / 155 / 39 jobs/s; ILP for comparison: 308 / 265 / 118 jobs/s; one aggregate job with N inputs: 22 / 97 / 535 s (quadratic in N, Snakemake) | gap G2; pilot S5 |
+| main-process throughput (D14) | measured in the pilot | with the TSE profile's greedy selector: remote jobs 99 / 51 / ~12 jobs/s at 20k / 40k / 100k jobs (Snakemake's hand-over cost per cycle grows with the ready jobs); with `--scheduler-subsample 4000`: 171 / 155 / 39 jobs/s; ILP for comparison: 308 / 265 / 118 jobs/s; P9 saves 0.65–1.05 ms of Snakemake CPU per remote job (ILP −15 to −22 %, greedy −3 to −8 %); one aggregate job with N inputs: 22 / 97 / 535 s (quadratic in N, Snakemake) | gap G2; pilot S5 |
 
 ## Rust
 
@@ -74,7 +74,7 @@ TSE layout: each tsalign-like job writes `log.txt` and `statistics-raw.toml` int
 | `batch`: build + serialize a 2000-task `batch.json` (1.5 MB, validated canonical JSON) | per worker | 10 ms + 358 ms (184 µs per task) |
 | `history-line`: serialize one history record | 100,000 records | 183 µs per record |
 
-Per job, the plugin's own main-process work in these micro-benchmarks is about 0.5 ms (conflict add + remove ~0.05 ms, batch ~0.18 ms, manifest ~0.06 ms, history record ~0.18 ms), dominated by the validating JSON writers. In the throughput runs below the Snakemake process spends 3.0–4.4 ms of CPU per remote job with the ILP selector (6–26 ms with greedy, where Snakemake's job selection dominates); the profile of an ILP run attributes roughly 40 % of it to the plugin (its JSON writers and `.tasks.json`/history writes), the rest to Snakemake's per-job postprocessing and job selection.
+Per job, the plugin's own main-process work in these micro-benchmarks is about 0.5 ms (conflict add + remove ~0.05 ms, batch ~0.18 ms, manifest ~0.06 ms, history record ~0.18 ms), dominated by the validating JSON writers. In the throughput runs below the Snakemake process spends 3.0–4.4 ms of CPU per remote job with the ILP selector (6–26 ms with greedy, where Snakemake's job selection dominates); the profile of an ILP run attributes roughly 40 % of it to the plugin (its JSON writers and `.tasks.json`/history writes), the rest to Snakemake's per-job postprocessing and job selection. These are the numbers before P9; P9 cut the plugin's part, see [P9](#p9-the-plugins-main-process-cost-30).
 
 ## Main-process throughput (D14)
 
@@ -140,23 +140,39 @@ P9 made the plugin's own per-job work cheaper: the conflict map keeps per-direct
 | | 8000 jobs, add | 42.3 s (P8 run) | 0.064 s |
 | `local-conflicts` | 100,000 remote / 50,000 local | 2.8 s | 0.27 s |
 | | 1,000,000 / 500,000 | 136 s (P8 run) | 3.6 s |
-| `seen-dirs-memory` | per job | 2.43 KB | 1.21 KB |
+| `seen-dirs-memory` | per job, 100,000 jobs | 2.43 KB | 1.21 KB (0.61 KB at 20,000 jobs) |
 
-**Main-process throughput, remote jobs and the aggregate job separately (P8-1).** The workflow of `bench/main_process_throughput.py` (N `work` jobs, one local `all` job over all of them), run through a measuring wrapper (`tasks/sls-impl-p9/scripts/throughput.py` on dx3, not in the repository; the bench script itself is P8's): the *remote phase* runs from the start until Snakemake prints `localrule all:` (the aggregate starts after the last remote job finished); its CPU is the Snakemake process's user+system time sampled at that moment (start-up and DAG included), divided by N. *Remote jobs/s* is N over the span from the first to the last `Finished jobid: … (Rule: work)` (1 s timestamps). The aggregate phase is the rest. Both columns ran back to back on the same machine (P8 code = commit 2b6789f).
+**Main-process throughput, remote jobs and the aggregate job separately (P8-1), both selectors.** The workflow of `bench/main_process_throughput.py` (N `work` jobs, one local `all` job over all of them; `--jobs 50000 --max-jobs-per-timespan 1000/1s`, no `--scheduler-subsample`), run through a measuring wrapper (`tasks/sls-impl-p9/scripts/throughput.py` on dx3, not in the repository; the bench script itself is P8's): the *remote phase* runs from the start until Snakemake prints `localrule all:` (the aggregate starts after the last remote job finished); its CPU is the Snakemake process's user+system time sampled at that moment (start-up and DAG included), divided by N. *Remote jobs/s* is N over the span from the first to the last `Finished jobid: … (Rule: work)` (1 s timestamps). The aggregate phase is the rest. Before = the plugin at commit 218d2c2 (P8 with P7's fixes), after = P9; each pair ran back to back, interleaved (before, after, before, after, …), on the same machine (2026-12-02, job `p9-e2e-bench2`; JSON files and logs in `tasks/sls-impl-p9/results/r2/` on dx3).
 
-| jobs | remote jobs/s, P8 → P9 | CPU ms per remote job, P8 → P9 | remote phase wall / CPU, P9 | aggregate job CPU (Snakemake), P8 / P9 | total CPU, P8 → P9 | peak RSS, P8 → P9 | workers |
-|---|---|---|---|---|---|---|---|
-| 20,000 | 318 → 408 | 3.54 → 2.78 | 61 s / 56 s | 22 s / 22 s | 93 → 77 s | 441 → 422 MB | 13–14 |
-| 40,000 | 269 → 315 | 3.76 → 3.13 | 151 s / 125 s | 86 s / 86 s | 237 → 211 s | 749 → 759 MB | 24–26 |
-| 100,000 | 118 → 127 | 4.87 → 4.13 | 863 s / 413 s | 535 s / 547 s | 1021 → 960 s | 1680 → 1599 MB | 57–75 |
+| selector | jobs | remote jobs/s, before → after | CPU ms per remote job, before → after | remote phase wall / CPU, after | aggregate job CPU (Snakemake), before / after | total CPU, before → after | peak RSS, before → after | workers, before / after |
+|---|---|---|---|---|---|---|---|---|
+| ILP | 20,000 | 308 → 408 | 3.65 → 2.83 (−0.82, −22 %) | 63 s / 57 s | 22.7 s / 21.9 s | 96 → 79 s | 473 → 427 MB | 13 / 13 |
+| ILP | 40,000 | 269 → 318 | 3.76 → 3.12 (−0.65, −17 %) | 149 s / 125 s | 85.5 s / 84.8 s | 236 → 209 s | 802 → 744 MB | 24 / 25 |
+| ILP | 100,000 | 116 → 123 | 4.98 → 4.25 (−0.73, −15 %) | 886 s / 425 s | 561 s / 549 s | 1059 → 973 s | 1728 → 1607 MB | 79 / 78 |
+| greedy | 20,000 | 103 → 112 | 12.88 → 11.83 (−1.04, −8 %) | 239 s / 237 s | 22.3 s / 22.1 s | 280 → 259 s | 475 → 446 MB | 12 / 13 |
+| greedy | 40,000 | 53 → 53 | 21.87 → 21.21 (−0.66, −3 %) | 846 s / 848 s | 86.5 s / 84.4 s | 961 → 933 s | 803 → 766 MB | 22 / 23 |
 
-The plugin's part of the remote-phase CPU dropped by about 0.6–0.75 ms per job (−16 to −22 %); what is left is mostly Snakemake's. The aggregate job's cost is Snakemake's alone and quadratic in its number of inputs (22 / 86 / ~540 s for 20k / 40k / 100k inputs). At 100k jobs the remote phase is no longer CPU-bound in the Snakemake process (413 s of CPU in 863 s); see below.
+(The ILP CPU excludes the CBC solver's child process. The 100,000-job greedy run without subsampling takes over an hour, see above, and was not repeated here.)
 
-**Where the CPU goes now** (cProfile of the 20,000-job run, self time; cProfile roughly doubles the run time; P8 code → P9): total 199 → 159 s; the plugin's own functions 33.2 → 13.7 s (the JSON writers 38 s cumulative → 9.8 s, mostly `_encode`; the conflict map below 1 s). Snakemake's share is unchanged:
+- **The plugin's part of the remote-phase CPU dropped by about 0.65–1.05 ms per remote job with either selector.** With ILP that is −15 to −22 % of the Snakemake process's CPU and +6 to +33 % remote jobs/s. With greedy (no subsampling), Snakemake's job selection dominates (11–21 ms per job, growing with the ready jobs, see "Greedy selector" above), so the same saving is only −3 to −8 % and the throughput is set by Snakemake's hand-over (53 jobs/s at 40,000 before and after). With `scheduler-subsample: 4000` (the TSE profile; 6–7 ms per job in P8's runs, not re-measured here) the saving should be a correspondingly larger share.
+- The aggregate job's cost is Snakemake's alone and unchanged (22 / 85 / ~550 s for 20k / 40k / 100k inputs, quadratic). At 100k jobs with ILP the remote phase is not CPU-bound in the Snakemake process (425 s of CPU in 886 s).
+- Peak RSS dropped by 5–10 % (the interned dir sets, G5).
 
-- `Job.is_pipe_or_service_input` (jobs.py:949), called once per input of a job when it starts (`Job.register`), loops over all dependencies for each input: 49.6 s for the one 20,000-input aggregate job, 200 million `IOFile.__hash__` calls. Quadratic in a job's inputs; TSE's aggregate rules have thousands of inputs each.
-- Per-job postprocessing (`JobScheduler._finish_jobs` → `Job.postprocess`): 20.8 s for 20,000 jobs (~1 ms per job under cProfile); Snakemake's log emission (`logging.emit`) 16.4 s; `format_wildcards`/`shellcmd` 7.7 s.
-- Job selection: the MILP scheduler (`milp.select_jobs`, pulp) 19.2 s in 21 rounds, plus the `cbc` solver in a child process (its CPU is not in these numbers).
+**Where the CPU goes now** (cProfile of the 20,000-job runs, before → after; cProfile roughly doubles the run time):
+
+| | ILP | greedy |
+|---|---|---|
+| total profiled time | 201 → 163 s | 612 → 563 s |
+| the plugin's own functions (self time) | 35.1 → 13.7 s | 37.5 → 14.5 s |
+| its JSON writers (`formats.to_canonical`, cumulative) | 36.2 → 9.0 s | 42.5 → 10.2 s |
+| Snakemake's job selector (`milp.select_jobs` / `greedy.select_jobs`, cumulative, 21 rounds) | 20.3 → 19.9 s (+ CBC child) | 134 → 128 s |
+| `Job.is_pipe_or_service_input` (the aggregate job) | 48.4 → 47.9 s | 47.4 → 46.7 s |
+
+The conflict map is below 1 s in all four. Snakemake's share is unchanged:
+
+- `Job.is_pipe_or_service_input` (jobs.py:949), called once per input of a job when it starts (`Job.register`), loops over all dependencies for each input: ~48 s for the one 20,000-input aggregate job, 200 million `IOFile.__hash__` calls. Quadratic in a job's inputs; TSE's aggregate rules have thousands of inputs each.
+- Per-job postprocessing (`JobScheduler._finish_jobs` → `Job.postprocess`, ~1 ms per job under cProfile), Snakemake's log emission (`logging.emit`) and `format_wildcards`/`shellcmd`.
+- Job selection: with ILP the MILP scheduler (pulp) plus the `cbc` solver in a child process (its CPU is not in these numbers); with greedy, Snakemake's pure-Python `greedy.select_jobs` (O(selected × ready) per round) plus the per-pass reset of every ready job (see "Greedy selector" above).
 
 **Not fixed here (Snakemake side):** the two quadratic or per-round costs above. Splitting a large aggregate into several smaller ones (or giving the targets on the command line) avoids the first.
 
