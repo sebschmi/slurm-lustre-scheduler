@@ -141,15 +141,24 @@ def test_hit_at_cap_and_too_many_retries_are_errors() -> None:
 
 def test_oom_killed_escalates_after_two_kernel_kills() -> None:
     counters, esc = TaskCounters(), Escalation()
-    # Peak below its own limit: no history record (N2), no escalation.
+    # Peak below its own limit: still a record (A4; the reader takes its
+    # memory as uninformative, N2), no escalation.
     d = run(finished("oom_killed", signal=9, peak_rss_bytes=10 * MIB), counters, esc)
     assert d.action is Action.REHOLD
-    assert d.history is None
+    assert d.history == "oom_killed"
     assert d.escalated is None
     d = run(finished("oom_killed", signal=9, peak_rss_bytes=2048 * MIB), counters, esc)
     assert d.action is Action.REHOLD
     assert d.history == "oom_killed"
     assert esc.limits.mem_limit_bytes == 4096 * MIB
+
+
+def test_peak_is_the_larger_of_sampled_and_maxrss() -> None:
+    """A2: a task shorter than a watchdog tick has a sampled peak of 0."""
+    esc = Escalation()
+    line = finished("mem_limit", signal=9, peak_rss_bytes=0, maxrss_bytes=1500 * MIB)
+    run(line, esc=esc)
+    assert esc.limits.mem_limit_bytes == 3000 * MIB
 
 
 def test_interruptions_own_worker_then_error() -> None:

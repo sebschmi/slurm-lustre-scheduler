@@ -39,7 +39,7 @@ from typing import Any, Literal, Protocol
 from . import outcomes
 from ._version import __version__
 from .conflicts import FORBIDDEN_LAYOUT_HINT, ConflictMap, JobDirs, local_conflicts
-from .coprocess import CrashCounter, PlanCrash, PlanProcess
+from .coprocess import CrashCounter, PlanCrash, PlanError, PlanProcess
 from .formats import (
     MIB,
     AddReply,
@@ -72,6 +72,7 @@ from .formats import (
     RunIndexEnded,
     RunIndexSubmitted,
     RunIndexSubmitting,
+    RunIndexWorkerCancelled,
     RunningSummary,
     ShutdownRequest,
     SlurmJobId,
@@ -108,6 +109,10 @@ from .taskbuild import JobRecord, build_args
 #: Backoff of sbatch retries and cycle errors (plan §1.1, §8).
 BACKOFF_MIN_S = 30.0
 BACKOFF_MAX_S = 300.0
+#: A fatal-pending worker still listed is cancelled again this often (B4).
+FATAL_RESCANCEL_S = 60.0
+#: Collections retried when the manifest cannot be read (B8).
+MANIFEST_RETRIES = 3
 #: A pending reason that persists this long is logged once (plan §1.1).
 LONG_PENDING_S = 3600.0
 #: Worker overhead cap: 4 GiB + 3 % of the largest worker (plan §4.2).
@@ -194,6 +199,12 @@ class Worker:
     script_files: list[Path] = field(default_factory=list)
     tmp_dirs: list[Path] = field(default_factory=list)
     host: str = "unknown"
+    #: Collection attempts that could not read the manifest (#17 B8).
+    manifest_retries: int = 0
+    manifest_unreadable: bool = False
+    #: Last scancel of a fatal-pending worker (re-issued while listed, B4).
+    last_scancel: float = 0.0
+    inconclusive_warned: bool = False
 
 
 def max_worker_overhead(max_worker_mem_bytes: int) -> int:
@@ -245,7 +256,13 @@ def caps_of(s: ParsedSettings) -> outcomes.Caps:
     )
 
 
-def job_script(
+def slurm_output(worker_dir: Path, name: str) -> Path:
+    """The worker's Slurm output file: named after the worker, not the job
+    id, so retention knows it even when the id never became known (B11)."""
+    return worker_dir / f"{name}.out"
+
+
+def job_options(
     *,
     cores: int,
     mem_bytes: int,
@@ -254,28 +271,32 @@ def job_script(
     grace_s: int,
     worker_dir: Path,
     name: str,
-    binary: Path,
-) -> str:
-    """The sbatch script of a worker (plan §1.3). The worker ``exec``s, so
-    it is the batch shell and receives ``B:USR1``. No srun."""
+) -> list[str]:
+    """The worker's sbatch options (plan §1.3), given in the script and again
+    on the command line, where they win over SBATCH_* variables (B3)."""
     minutes = max(1, -(-int(walltime_s) // 60))
     mib = max(1, -(-mem_bytes // MIB))
-    lines = [
-        "#!/bin/bash",
-        f"#SBATCH --cpus-per-task={cores}",
-        f"#SBATCH --mem={mib}M",
-        f"#SBATCH --time={minutes}",
+    options = [
+        f"--cpus-per-task={cores}",
+        f"--mem={mib}M",
+        f"--time={minutes}",
     ]
     if constraint:
-        lines.append(f"#SBATCH --constraint={constraint}")
-    lines += [
-        "#SBATCH --no-requeue",
-        f"#SBATCH --signal=B:USR1@{grace_s}",
-        f"#SBATCH --output={worker_dir}/slurm-%j.out",
-        f"#SBATCH --job-name={name}",
-        f"exec {_sh_quote(str(binary))} run {_sh_quote(str(worker_dir))}",
-        "",
+        options.append(f"--constraint={constraint}")
+    options += [
+        "--no-requeue",
+        f"--signal=B:USR1@{grace_s}",
+        f"--output={slurm_output(worker_dir, name)}",
+        f"--job-name={name}",
     ]
+    return options
+
+
+def job_script(options: list[str], *, worker_dir: Path, binary: Path) -> str:
+    """The sbatch script of a worker (plan §1.3). The worker ``exec``s, so
+    it is the batch shell and receives ``B:USR1``. No srun."""
+    lines = ["#!/bin/bash", *(f"#SBATCH {o}" for o in options)]
+    lines += [f"exec {_sh_quote(str(binary))} run {_sh_quote(str(worker_dir))}", ""]
     return "\n".join(lines)
 
 
@@ -442,7 +463,7 @@ class Engine:
                 lambda: index.append(RunIndexAlive(at=time.time()))
             )
             self.heartbeat.start()
-        self.host.info(
+        self.host.debug(
             f"slurm-lustre: run {self.run_id} (state {self.state.root}, "
             f"liveness {self.index.liveness})."
         )
@@ -539,7 +560,16 @@ class Engine:
     # The co-process.
 
     def _plan_log(self, line: str) -> None:
-        self.host.info(f"slurm-lustre: {line}")
+        """plan --serve's stderr: ``warning:``/``error:`` lines at that
+        level, everything else at debug level (#17 A6)."""
+        _, sep, rest = line.partition(": ")
+        body = rest if sep else line
+        if body.startswith("error: "):
+            self.host.error(f"slurm-lustre: {line}")
+        elif body.startswith("warning: "):
+            self.host.warning(f"slurm-lustre: {line}")
+        else:
+            self.host.debug(f"slurm-lustre: {line}")
 
     def _ensure_plan(self) -> None:
         if self.plan is not None and self.plan.alive():
@@ -595,12 +625,18 @@ class Engine:
             self._ack(lambda i: CalibrationRequest(id=i, groups=groups))
 
     def _call(self, make: Callable[[int], Any], expect: type[Any]) -> Any:
+        """One request. A crash, and also an ``error`` reply, kills the
+        co-process: the next cycle restarts it and replays the mirror, so
+        its state never diverges from the plugin's (#17 A1)."""
         assert self.plan is not None
         try:
             return self.plan.request(make, expect)
         except PlanCrash:
             self.plan.kill()
             raise
+        except PlanError as e:
+            self.plan.kill()
+            raise PlanCrash(f"plan --serve refused a request: {e}") from e
 
     def _ack(self, make: Callable[[int], Any]) -> None:
         from .formats import AckReply
@@ -733,40 +769,53 @@ class Engine:
                     f"slurm-lustre: job {rec.jobid} arrived twice; ignored."
                 )
                 continue
-            assert rec.features is not None
-            features = dataclasses.replace(
-                rec.features,
-                version_first_seen=self.first_seen.get(
-                    rec.rule, rec.features.version_hash
-                ),
-            )
-            jobid = self._numeric_jobid(rec)
-            entry = Entry(rec, jobid, self._next_task_id(jobid), features)
-            conflicts = self.conflicts.add(rec.job, rec.dirs)
-            self.seen_dirs.append((rec.job, rec.dirs))
-            entry.blocked = bool(conflicts)
-            for c in conflicts:
-                key = (c.dir, c.kind)
-                if key not in self.conflict_warned:
-                    self.conflict_warned.add(key)
-                    self.host.warning(
-                        f"slurm-lustre: {c.kind} conflict in {c.dir} (rule "
-                        f"{rec.rule}): such jobs run one after another. "
-                        + FORBIDDEN_LAYOUT_HINT
-                    )
-            self.entries[rec.job] = entry
-            self.by_task[entry.task_id] = entry
-            new.append(entry)
+            try:
+                new.append(self._accept(rec))
+            except Exception as e:
+                # One bad record never strands the others (#17 A1).
+                self.conflicts.remove(rec.job)
+                self.entries.pop(rec.job, None)
+                self.host.report_error(
+                    rec.job,
+                    None,
+                    f"slurm-lustre could not accept the job: {type(e).__name__}: {e}",
+                    [],
+                )
         if new:
             tasks = [self._plan_task(e) for e in new]
             reply = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
             self._store_predictions(reply, tasks)
         return drained
 
+    def _accept(self, rec: JobRecord) -> Entry:
+        """Enters one job into the registry and the conflict map."""
+        assert rec.features is not None
+        features = dataclasses.replace(
+            rec.features,
+            version_first_seen=self.first_seen.get(rec.rule, rec.features.version_hash),
+        )
+        jobid = self._numeric_jobid(rec)
+        entry = Entry(rec, jobid, self._next_task_id(jobid), features)
+        conflicts = self.conflicts.add(rec.job, rec.dirs)
+        self.seen_dirs.append((rec.job, rec.dirs))
+        entry.blocked = bool(conflicts)
+        for c in conflicts:
+            key = (c.dir, c.kind)
+            if key not in self.conflict_warned:
+                self.conflict_warned.add(key)
+                self.host.warning(
+                    f"slurm-lustre: {c.kind} conflict in {c.dir} (rule "
+                    f"{rec.rule}): such jobs run one after another. "
+                    + FORBIDDEN_LAYOUT_HINT
+                )
+        self.entries[rec.job] = entry
+        self.by_task[entry.task_id] = entry
+        return entry
+
     # ------------------------------------------------------------------
     # 2. Poll Slurm.
 
-    def _poll(self) -> list[Worker]:
+    def _poll(self) -> list[Worker]:  # noqa: PLR0912
         rows, result = self.slurm.squeue_me()
         if rows is None:
             # Retried in the next cycle.
@@ -792,7 +841,13 @@ class Engine:
             self.slurm.scancel_ids(late)
         ended = []
         now = self.now()
+        confirmed: list[Worker] = []
+        recancel: list[Worker] = []
         for w in list(self.workers.values()):
+            if w.state == "ended":
+                # Collection is being retried (B8).
+                ended.append(w)
+                continue
             if w.state != "submitted":
                 continue
             live = [r for r in listed.get(w.name, []) if not is_terminal(r.state)]
@@ -803,16 +858,36 @@ class Engine:
             if w.job_id is None:
                 w.job_id = row.job_id
             w.slurm_state = row.state
-            if row.state == "PENDING":
-                self._pending(w, row.reason, now)
+            if w.fatal_reason is not None:
+                # Still listed after its cancel: cancel again, at most once
+                # a minute (#17 B4).
+                if now - w.last_scancel >= FATAL_RESCANCEL_S:
+                    recancel.append(w)
+            elif row.state == "PENDING":
+                if self._pending(w, row.reason, now):
+                    confirmed.append(w)
             else:
                 w.pending_reason = None
                 w.fatal_candidate = None
+        if confirmed:
+            self._cancel_fatal(confirmed, now)
+        if recancel:
+            self._scancel_workers(recancel, now)
         return ended
 
-    def _pending(self, w: Worker, reason: str, now: float) -> None:
-        if w.fatal_reason is not None:
-            return
+    def _scancel_workers(self, workers: list[Worker], now: float) -> None:
+        """One scancel for all workers with an id; by name for the rest."""
+        ids = [w.job_id for w in workers if w.job_id is not None]
+        if ids:
+            self.slurm.scancel_ids(ids)
+        for w in workers:
+            if w.job_id is None:
+                self.slurm.scancel_name(w.name)
+            w.last_scancel = now
+
+    def _pending(self, w: Worker, reason: str, now: float) -> bool:
+        """Tracks a pending worker's reason; True once a fatal reason is
+        confirmed (A1: 2 consecutive polls spanning fatal_pending_min_s)."""
         if reason and self.settings.is_fatal_pending_reason(reason):
             if w.fatal_candidate != reason:
                 w.fatal_candidate = reason
@@ -825,8 +900,7 @@ class Engine:
                 w.fatal_polls >= 2
                 and now - w.fatal_first_seen >= self.raw.fatal_pending_min_s
             ):
-                self._cancel_fatal(w, reason, now)
-                return
+                return True
         else:
             w.fatal_candidate = None
         if reason != w.pending_reason:
@@ -842,54 +916,56 @@ class Engine:
                 f"slurm-lustre: worker {w.name} (Slurm job {w.job_id}) has been "
                 f"pending for {reason} for more than an hour."
             )
+        return False
 
-    def _cancel_fatal(self, w: Worker, reason: str, now: float) -> None:
-        """Cancels a worker whose pending reason can never resolve (A1),
-        logging everything needed to trace a wrong cancel."""
-        w.fatal_reason = reason
-        sacct = None
-        if w.job_id is not None:
-            rows, _ = self.slurm.sacct_ids([w.job_id])
-            if rows:
-                sacct = f"{rows[0].state} (exit code {rows[0].exit_code})"
-        jobs = [
-            e.rec.describe()
-            for t in w.task_ids
-            if (e := self.by_task.get(t)) is not None and e.worker == w.seq
-        ]
-        from .formats import FatalPending
-
-        details = FatalPending(
-            seq=w.seq,
-            worker=w.name,
-            slurm_job_id=SlurmJobId(w.job_id) if w.job_id else None,
-            reason=reason,
-            sacct=sacct,
-            submitted_at=w.submitted_at,
-            first_seen_at=w.fatal_first_seen,
-            last_seen_at=w.fatal_last_seen,
-            jobs=jobs,
-        )
-        self.host.error(
-            f"slurm-lustre: cancelling worker {w.name} (Slurm job "
-            f"{w.job_id or 'unknown'}): squeue reports the pending reason "
-            f"{reason!r} (setting fatal_pending_reasons), which is taken to "
-            f"never resolve. sacct: {sacct or 'not available'}. Submitted at "
-            f"{_stamp(w.submitted_at)}; the reason was seen from "
-            f"{_stamp(w.fatal_first_seen)} to {_stamp(w.fatal_last_seen)} "
-            f"({w.fatal_polls} polls, pending for {now - w.submitted_at:.0f} s). "
-            f"Affected jobs ({len(jobs)}): " + "; ".join(jobs) + ". They are "
-            "reported as errors once the worker has left the queue."
-        )
-        with contextlib.suppress(IndexWriteError):
-            self._index(RunIndexCancelled(at=now, fatal_pending=details))
-        with contextlib.suppress(OSError):
-            tombstone(w.dir)
-            w.tombstoned = True
-        if w.job_id is not None:
-            self.slurm.scancel_ids([w.job_id])
-        else:
-            self.slurm.scancel_name(w.name)
+    def _cancel_fatal(self, workers: list[Worker], now: float) -> None:
+        """Cancels workers whose pending reason can never resolve (A1),
+        logging everything needed to trace a wrong cancel: one batched
+        sacct (with its Reason) and one scancel for all of them (#17 B7)."""
+        ids = [w.job_id for w in workers if w.job_id is not None]
+        acct: dict[str, str] = {}
+        if ids:
+            rows, _ = self.slurm.sacct_ids(ids)
+            for row in rows or []:
+                acct[row.job_id] = f"{row.state} (reason {row.reason or 'none'})"
+        for w in workers:
+            reason = w.fatal_candidate or ""
+            w.fatal_reason = reason
+            sacct = acct.get(w.job_id or "")
+            jobs = [
+                e.rec.describe()
+                for t in w.task_ids
+                if (e := self.by_task.get(t)) is not None and e.worker == w.seq
+            ]
+            self.host.error(
+                f"slurm-lustre: cancelling worker {w.name} (Slurm job "
+                f"{w.job_id or 'unknown'}): squeue reports the pending reason "
+                f"{reason!r} (setting fatal_pending_reasons), which is taken to "
+                f"never resolve. sacct: {sacct or 'not available'}. Submitted at "
+                f"{_stamp(w.submitted_at)}; the reason was seen from "
+                f"{_stamp(w.fatal_first_seen)} to {_stamp(w.fatal_last_seen)} "
+                f"({w.fatal_polls} polls, pending for {now - w.submitted_at:.0f} "
+                f"s). Affected jobs ({len(jobs)}): " + "; ".join(jobs) + ". They "
+                "are reported as errors once the worker has left the queue."
+            )
+            self._index(
+                RunIndexWorkerCancelled(
+                    at=now,
+                    seq=w.seq,
+                    worker=w.name,
+                    slurm_job_id=SlurmJobId(w.job_id) if w.job_id else None,
+                    reason=reason,
+                    sacct=sacct,
+                    submitted_at=w.submitted_at,
+                    first_seen_at=w.fatal_first_seen,
+                    last_seen_at=w.fatal_last_seen,
+                    jobs=jobs,
+                )
+            )
+            with contextlib.suppress(OSError):
+                tombstone(w.dir)
+                w.tombstoned = True
+        self._scancel_workers(workers, now)
 
     # ------------------------------------------------------------------
     # 3. Collect (§3.4).
@@ -905,33 +981,49 @@ class Engine:
             if w.seq in self.workers:
                 self._collect_worker(w, acct.get(w.job_id or ""))
 
-    def _read_manifest(self, w: Worker) -> tuple[ManifestSummary | None, str]:
+    def _read_manifest(self, w: Worker) -> tuple[ManifestSummary | None, str, bool]:
         """Reads the manifest of an ended worker (go-dark: only after it
-        left squeue). Last line per task wins; torn lines are skipped."""
+        left squeue). Last line per task wins; torn lines are skipped.
+        Returns (summary, problem, retry): an I/O error other than ENOENT or
+        an invalid header may be passing (Lustre), so collection is retried
+        (#17 B8)."""
         path = w.dir / MANIFEST
         try:
             data = path.read_bytes()
         except FileNotFoundError:
-            return None, "the worker wrote no manifest"
+            return None, "the worker wrote no manifest", False
         except OSError as e:
-            return None, f"cannot read the manifest: {e}"
+            return None, f"cannot read the manifest: {e}", True
         try:
             read = read_with_header(ManifestHeader, ManifestLine, data)
         except FormatError as e:
-            return None, f"invalid manifest: {e}"
+            return None, f"invalid manifest: {e}", True
         if read.header is None:
-            return None, "the manifest has no valid header"
+            return None, "the manifest has no valid header", True
         w.host = read.header.host
-        return ManifestSummary.from_lines(read.lines), ""
+        return ManifestSummary.from_lines(read.lines), "", False
 
     def _collect_worker(  # noqa: PLR0912, PLR0915
         self, w: Worker, acct: str | None
     ) -> None:
-        summary, problem = self._read_manifest(w)
+        summary, problem, retry = self._read_manifest(w)
         where = f"worker {w.name}" + (f", Slurm job {w.job_id}" if w.job_id else "")
         if acct:
             where += f", {acct}"
-        if problem:
+        if retry:
+            w.manifest_unreadable = True
+            if w.manifest_retries < MANIFEST_RETRIES:
+                w.manifest_retries += 1
+                w.state = "ended"
+                self.host.warning(
+                    f"slurm-lustre: {where}: {problem}; collecting it again next cycle."
+                )
+                return
+            self.host.warning(
+                f"slurm-lustre: {where}: {problem}; its tasks count as not "
+                "finished (the worker dir is kept)."
+            )
+        elif problem:
             self.host.debug(f"slurm-lustre: {where}: {problem}")
         assert self.history is not None
         any_failed = False
@@ -1001,24 +1093,20 @@ class Engine:
                 self._log_rehold(entry, decision, where)
                 entry.own_worker = entry.own_worker or decision.own_worker
                 rehold.append(entry)
-        self.history.flush()
-        if records:
-            from .formats import ObserveRequest
-
-            self._ack(lambda i: ObserveRequest(id=i, records=records))
-        assert self.index is not None
-        try:
-            self.index.append(RunIndexCollected(at=self.now(), seq=w.seq))
-        except IndexWriteError as e:
-            self._index_failure(e)
-        else:
-            self._retention(w, summary, any_failed)
+        with contextlib.suppress(OSError):
+            self.history.flush()
+        # B12: every state change of this collection happens before any
+        # request to plan --serve, so that a crash in one of them cannot
+        # make the worker be collected (and reported) twice; a restarted
+        # co-process gets the new state by replay.
         del self.workers[w.seq]
+        if self._index(RunIndexCollected(at=self.now(), seq=w.seq)):
+            self._retention(w, any_failed or w.manifest_unreadable)
         request = self.mirror.collected(collected_ids)
-        if request is not None:
-            ids = request.task_ids
-            self._ack(lambda i: CollectedRequest(id=i, task_ids=ids))
         new_tasks = []
+        stop = self.stopping or (
+            "submission stopped" if self.index_failed or self.cancelled else None
+        )
         for entry in rehold:
             self.by_task.pop(entry.task_id, None)
             entry.task_id = self._next_task_id(entry.jobid)
@@ -1028,20 +1116,20 @@ class Engine:
             entry.info = None
             entry.limits = None
             entry.not_before = None
-            new_tasks.append(self._plan_task(entry))
-        if new_tasks:
-            if self.stopping is not None or self.index_failed:
-                for entry in rehold:
-                    self._report_error(
-                        entry,
-                        f"Not retried: {self.stopping or 'submission stopped'}.",
-                        [],
-                    )
+            if stop is not None:
+                released += self._finish_error(entry, f"Not retried: {stop}.", [])
             else:
-                reply = self._call(
-                    lambda i: AddRequest(id=i, tasks=new_tasks), AddReply
-                )
-                self._store_predictions(reply, new_tasks)
+                new_tasks.append(self._plan_task(entry))
+        if records:
+            from .formats import ObserveRequest
+
+            self._ack(lambda i: ObserveRequest(id=i, records=records))
+        if request is not None:
+            ids = request.task_ids
+            self._ack(lambda i: CollectedRequest(id=i, task_ids=ids))
+        if new_tasks:
+            reply = self._call(lambda i: AddRequest(id=i, tasks=new_tasks), AddReply)
+            self._store_predictions(reply, new_tasks)
         self._unblock(released)
 
     def _log_rehold(self, entry: Entry, d: outcomes.Decision, where: str) -> None:
@@ -1120,7 +1208,7 @@ class Engine:
             outcome=d.history,
             wall_s=m.wall_s,
             overhead_s=m.overhead_s,
-            peak_rss_bytes=m.peak_rss_bytes,
+            peak_rss_bytes=outcomes.peak_bytes(m),
             time_limit_s=entry.limits.time_limit_s,
             mem_limit_bytes=entry.limits.mem_limit_bytes,
             slurm_job_id=SlurmJobId(w.job_id) if w.job_id else None,
@@ -1130,12 +1218,16 @@ class Engine:
         return record
 
     def _finish_success(self, entry: Entry) -> list[Any]:
+        if self.entries.get(entry.rec.job) is not entry:
+            return []  # already reported
         info = entry.info or self.host.report_submission(entry.rec.job, "")
         self._forget(entry)
         self.host.report_success(info)
         return self.conflicts.remove(entry.rec.job)
 
     def _finish_error(self, entry: Entry, message: str, aux: list[str]) -> list[Any]:
+        if self.entries.get(entry.rec.job) is not entry:
+            return []  # already reported
         self._forget(entry)
         self.host.report_error(entry.rec.job, entry.info, message, aux)
         if self.predicted_stop is None and self.host.error_stops(entry.rec.job):
@@ -1174,9 +1266,7 @@ class Engine:
                 )
                 self._ack(_with_id(request))
 
-    def _retention(
-        self, w: Worker, summary: ManifestSummary | None, failed: bool
-    ) -> None:
+    def _retention(self, w: Worker, failed: bool) -> None:
         policy = self.raw.keep_worker_dirs
         if policy == "always" or (policy == "failed" and failed):
             return
@@ -1189,14 +1279,14 @@ class Engine:
             *w.script_files,
             self.state.tasks_json(self.run_id, w.seq),
         ]
-        if w.job_id is not None:
-            files.append(w.dir / f"slurm-{w.job_id}.out")
+        files.append(slurm_output(w.dir, w.name))
         for task_id in w.task_ids:
             files += self._task_files(w, task_id)
+            files.append(w.dir / "tasks" / f"{task_id}.out.rebuilt")
+            files.append(w.dir / "tasks" / f"{task_id}.err.rebuilt")
         dirs = [w.dir / "tasks", w.dir / "tmp", *w.tmp_dirs, w.dir]
         result = remove_known(files, dirs)
         self.kept_dirs += len(result.kept_dirs)
-        del summary
 
     # ------------------------------------------------------------------
     # The existence check (V1) for workers whose sbatch failed.
@@ -1214,10 +1304,12 @@ class Engine:
                 w.tombstoned = True
                 w.ever_tombstoned = True
         assert self.index is not None
+        dirs: dict[str, Path] = {str(w.name): w.dir for w in workers}
         query = ExistenceQuery(
             names=[w.name for w in workers],
             start=self.index.header.started_at,
-            manifest_exists={w.name: (w.dir / MANIFEST).exists() for w in workers},
+            # Asked only once squeue answered without the job (B5).
+            manifest_exists=lambda name: (dirs[name] / MANIFEST).exists(),
         )
         verdicts = query.run(self.slurm)
         ended = []
@@ -1225,21 +1317,25 @@ class Engine:
         for w in workers:
             v = verdicts[w.name]
             if v.kind is Existence.INCONCLUSIVE:
-                self.host.warning(
-                    f"slurm-lustre: cannot tell whether worker {w.name} exists "
-                    "(squeue or sacct failed); checking again next cycle."
-                )
+                if not w.inconclusive_warned:
+                    w.inconclusive_warned = True
+                    self.host.warning(
+                        f"slurm-lustre: cannot tell whether worker {w.name} "
+                        "exists (squeue or sacct failed); checking again at "
+                        "every poll."
+                    )
                 continue
             w.needs_check = False
             if v.kind in (Existence.RUNNING, Existence.ENDED):
                 w.job_id = v.job_id or w.job_id
+                # In memory first, then the index (B2).
+                self._mark_submitted(w)
                 if w.job_id is not None:
                     self._index(
                         RunIndexSubmitted(
                             at=now, seq=w.seq, slurm_job_id=SlurmJobId(w.job_id)
                         )
                     )
-                self._mark_submitted(w)
                 if v.kind is Existence.RUNNING:
                     with contextlib.suppress(FileNotFoundError):
                         untombstone(w.dir)
@@ -1252,10 +1348,10 @@ class Engine:
                     ended.append(w)
                 continue
             # Not found: no task can have run.
-            self.slurm.scancel_name(w.name)
-            self._index(RunIndexAbandoned(at=now, seq=w.seq))
             self.abandoned[w.name] = w
             del self.workers[w.seq]
+            self.slurm.scancel_name(w.name)
+            self._index(RunIndexAbandoned(at=now, seq=w.seq))
             budget_over = (
                 self.sbatch_fail_since is not None
                 and now - self.sbatch_fail_since >= self.raw.sbatch_failure_budget
@@ -1279,7 +1375,24 @@ class Engine:
         return ended
 
     def _release(self, entries: list[Entry]) -> None:
+        """Puts tasks of a worker that was not submitted back to held, with
+        the sbatch backoff; while the plugin stops submitting they are
+        reported as errors instead (#17 B6)."""
         if not entries:
+            return
+        stop = self.stopping or (
+            "the plugin stopped submitting"
+            if self.index_failed or self.cancelled
+            else None
+        )
+        if stop is not None:
+            ids = [e.task_id for e in entries]
+            released: list[Any] = []
+            for e in entries:
+                released += self._finish_error(e, f"Not run: {stop}.", [])
+            with contextlib.suppress(PlanCrash):
+                self._ack(lambda i: RemoveRequest(id=i, task_ids=ids))
+            self._unblock(released)
             return
         not_before = self.now() + self.sbatch_backoff
         for e in entries:
@@ -1300,18 +1413,24 @@ class Engine:
             self._store_predictions(add, tasks)
 
     def _mark_submitted(self, w: Worker) -> None:
+        """The worker exists in Slurm: polled from now on. The plugin's
+        state first, then plan --serve."""
         w.state = "submitted"
         ids = list(w.task_ids)
-        self._ack(lambda i: SubmittedRequest(id=i, task_ids=ids))
         self.mirror.forget(ids)
+        self._ack(lambda i: SubmittedRequest(id=i, task_ids=ids))
 
-    def _index(self, line: Any) -> None:
+    def _index(self, line: Any) -> bool:
+        """Appends to the run index. A failure stops submission (T12) and
+        reports the held jobs, but never stops polling or collection, so it
+        does not raise (#17 B2). Returns whether the line was written."""
         assert self.index is not None
         try:
             self.index.append(line)
         except IndexWriteError as e:
             self._index_failure(e)
-            raise
+            return False
+        return True
 
     def _index_failure(self, e: OSError) -> None:
         if self.index_failed:
@@ -1358,7 +1477,7 @@ class Engine:
                         "normally now."
                     )
             elif isinstance(change, CalibrationSampled):
-                self.host.info(
+                self.host.debug(
                     f"slurm-lustre: rule {change.rule}: new code version "
                     f"{change.version_hash}; running a calibration sample of "
                     f"{len(change.sample)} jobs first."
@@ -1396,65 +1515,114 @@ class Engine:
             if ended:
                 self._collect(ended)
 
-    def _submit(self, packed: PackedWorker) -> Worker | None:
+    def _submit(self, packed: PackedWorker) -> Worker | None:  # noqa: PLR0912, PLR0915
+        """Submits one packed worker (plan §1.1 step 5).
+
+        Failure-atomic up to sbatch (#17 A1/B1): a job whose own output or
+        log directory cannot be created is reported as an error; any other
+        failure before sbatch (a full or failing file system, a bug) removes
+        the half-made worker dir and releases its tasks with the sbatch
+        backoff (counted against sbatch_failure_budget). No task is ever
+        left behind in plan's ``submitting`` state."""
+        pairs = [(t, self.by_task.get(t.task_id)) for t in packed.tasks]
+        unknown = [t.task_id for t, e in pairs if e is None]
+        if unknown:
+            self.host.warning(
+                f"slurm-lustre: plan --serve packed unknown tasks {unknown}."
+            )
+            with contextlib.suppress(PlanCrash):
+                self._ack(lambda i: RemoveRequest(id=i, task_ids=unknown))
+        good: list[tuple[Any, Entry]] = []
+        bad: list[Entry] = []
+        released: list[Any] = []
+        # 1. The output/log parents (Q1), per job.
+        for t, e in pairs:
+            if e is None:
+                continue
+            try:
+                for parent in sorted(
+                    {os.path.dirname(o.path) for o in e.rec.outputs}
+                    | {os.path.dirname(log) for log in e.rec.logs}
+                ):
+                    os.makedirs(parent, exist_ok=True)
+            except OSError as err:
+                bad.append(e)
+                released += self._finish_error(
+                    e, f"cannot create its output or log directory: {err}", []
+                )
+                continue
+            good.append((t, e))
+        if bad:
+            ids = [e.task_id for e in bad]
+            with contextlib.suppress(PlanCrash):
+                self._ack(lambda i: RemoveRequest(id=i, task_ids=ids))
+            self._unblock(released)
+        if not good:
+            return None
+        entries = [e for _, e in good]
         seq = self.next_seq
         self.next_seq += 1
         name = WorkerName.make(self.run_id, seq)
         wdir = self.state.worker_dir(self.run_id, seq)
-        entries = [self.by_task[t.task_id] for t in packed.tasks]
-        worker = Worker(
-            seq, name, wdir, [t.task_id for t in packed.tasks], packed.reason
-        )
-        # 1. dirs: the worker dir and the output/log parents (Q1).
-        wdir.mkdir(parents=True, exist_ok=False)
-        self.state.run_tasks_dir(self.run_id).mkdir(parents=True, exist_ok=True)
-        parents = set()
-        for e in entries:
-            for o in e.rec.outputs:
-                parents.add(os.path.dirname(o.path))
-            for log in e.rec.logs:
-                parents.add(os.path.dirname(log))
-        for parent in sorted(parents):
-            os.makedirs(parent, exist_ok=True)
-        # 2. batch.json, 3. .tasks.json.
-        tasks = []
-        for t in packed.tasks:
-            e = self.by_task[t.task_id]
-            e.limits = outcomes.TaskLimits(t.time_limit_s, t.mem_limit_bytes)
-            tasks.append(self._task(e, t, worker))
-        spec = WorkerSpec(
-            name=name,
-            seq=seq,
-            run_id=self.run_id,
-            cores=packed.cores,
-            mem_bytes=packed.mem_bytes,
-            admission_cores=packed.admission_cores,
-            admission_mem_bytes=packed.admission_mem_bytes,
-            walltime_s=packed.walltime_s,
-            grace_s=float(self.raw.signal_grace),
-            term_lead_s=float(self.raw.term_lead),
-            plugin_version=__version__,
-            watchdog_interval_s=float(self.raw.mem_watchdog_interval),
-            fsync_interval_s=float(self.raw.fsync_interval),
-            per_task_tmpdir=bool(self.raw.per_task_tmpdir),
-            io_buffer_bytes=self.raw.io_buffer_bytes,
-            task_output_files=self.raw.task_output_files,  # type: ignore[arg-type]
-            kill_delay_s=_env_float("SLS_TEST_KILL_DELAY_S"),
-            term_lead_kill_delay_s=_env_float("SLS_TEST_TERM_LEAD_KILL_DELAY_S"),
-            sigterm_wait_s=_env_float("SLS_TEST_SIGTERM_WAIT_S"),
-        )
-        write_document(wdir / BATCH, Batch(worker=spec, tasks=tasks))
-        write_document(
-            self.state.tasks_json(self.run_id, seq),
-            WorkerTasks(
-                run_id=self.run_id,
+        worker = Worker(seq, name, wdir, [t.task_id for t, _ in good], packed.reason)
+        written: list[Path] = []
+        try:
+            # The worker dir only; the worker creates tmp/ (I3).
+            wdir.mkdir(parents=True, exist_ok=False)
+            self.state.run_tasks_dir(self.run_id).mkdir(parents=True, exist_ok=True)
+            # 2. batch.json, 3. .tasks.json.
+            tasks = []
+            for t, e in good:
+                e.limits = outcomes.TaskLimits(t.time_limit_s, t.mem_limit_bytes)
+                tasks.append(self._task(e, t, worker))
+            spec = WorkerSpec(
+                name=name,
                 seq=seq,
-                worker=name,
-                tasks=[self._task_paths(e) for e in entries],
-            ),
-        )
-        # 4. submitting, fsynced.
-        self._index(RunIndexSubmitting(at=self.now(), seq=seq))
+                run_id=self.run_id,
+                cores=packed.cores,
+                mem_bytes=packed.mem_bytes,
+                admission_cores=packed.admission_cores,
+                admission_mem_bytes=packed.admission_mem_bytes,
+                walltime_s=packed.walltime_s,
+                grace_s=float(self.raw.signal_grace),
+                term_lead_s=float(self.raw.term_lead),
+                plugin_version=__version__,
+                watchdog_interval_s=float(self.raw.mem_watchdog_interval),
+                fsync_interval_s=float(self.raw.fsync_interval),
+                per_task_tmpdir=bool(self.raw.per_task_tmpdir),
+                io_buffer_bytes=self.raw.io_buffer_bytes,
+                task_output_files=self.raw.task_output_files,  # type: ignore[arg-type]
+                kill_delay_s=_env_float("SLS_TEST_KILL_DELAY_S"),
+                term_lead_kill_delay_s=_env_float("SLS_TEST_TERM_LEAD_KILL_DELAY_S"),
+                sigterm_wait_s=_env_float("SLS_TEST_SIGTERM_WAIT_S"),
+            )
+            written.append(wdir / BATCH)
+            write_document(wdir / BATCH, Batch(worker=spec, tasks=tasks))
+            written.append(self.state.tasks_json(self.run_id, seq))
+            write_document(
+                self.state.tasks_json(self.run_id, seq),
+                WorkerTasks(
+                    run_id=self.run_id,
+                    seq=seq,
+                    worker=name,
+                    tasks=[self._task_paths(e) for e in entries],
+                ),
+            )
+        except Exception as err:
+            remove_known([*written, *worker.script_files], [wdir])
+            for e in entries:
+                e.limits = None
+            self.host.warning(
+                f"slurm-lustre: cannot prepare worker {name} "
+                f"({type(err).__name__}: {err}); its jobs are held again."
+            )
+            self._prepare_failed(entries)
+            return None
+        # 4. submitting, fsynced; without it no sbatch (T12).
+        if not self._index(RunIndexSubmitting(at=self.now(), seq=seq)):
+            remove_known([*written, *worker.script_files], [wdir])
+            self._release(entries)
+            return None
         worker.submitted_at = self.now()
         self.workers[seq] = worker
         # 5. report the submission per task (D2).
@@ -1466,8 +1634,8 @@ class Engine:
         if self.stop.is_set():
             # Cancelled before sbatch: the cancel work tombstones it.
             return worker
-        # 6. sbatch.
-        script = job_script(
+        # 6. sbatch; the critical options also on the command line (B3).
+        options = job_options(
             cores=packed.cores,
             mem_bytes=packed.mem_bytes,
             walltime_s=packed.walltime_s,
@@ -1475,9 +1643,9 @@ class Engine:
             grace_s=self.raw.signal_grace,
             worker_dir=wdir,
             name=name,
-            binary=self.binary,
         )
-        job_id, result = self.slurm.sbatch(script)
+        script = job_script(options, worker_dir=wdir, binary=self.binary)
+        job_id, result = self.slurm.sbatch(script, options)
         if job_id is None:
             now = self.now()
             if self.sbatch_fail_since is None:
@@ -1491,11 +1659,14 @@ class Engine:
         self.sbatch_fail_since = None
         self.sbatch_backoff = 0.0
         worker.job_id = job_id
-        # 7. submitted, fsynced; 8. tell plan.
+        if self.stop.is_set():
+            # T8: an id that arrives after the stop flag was set.
+            self.slurm.scancel_ids([job_id])
+        # 7./8. Polled from now on, then the index (B2).
+        self._mark_submitted(worker)
         self._index(
             RunIndexSubmitted(at=self.now(), seq=seq, slurm_job_id=SlurmJobId(job_id))
         )
-        self._mark_submitted(worker)
         rules = Counter(e.rec.rule for e in entries)
         self.host.info(
             f"slurm-lustre: submitted worker {name} (Slurm job {job_id}): "
@@ -1503,10 +1674,38 @@ class Engine:
             f"{packed.cores} cores, {packed.mem_bytes // MIB} MiB, time limit "
             f"{_hms(packed.walltime_s)}, triggered by {packed.reason}."
         )
-        if self.stop.is_set():
-            # T8: an id that arrives after the stop flag was set.
-            self.slurm.scancel_ids([job_id])
         return worker
+
+    def _prepare_failed(self, entries: list[Entry]) -> None:
+        """A worker could not be prepared: release its tasks with the sbatch
+        backoff; after sbatch_failure_budget of consecutive failures they
+        are reported as errors."""
+        now = self.now()
+        if self.sbatch_fail_since is None:
+            self.sbatch_fail_since = now
+        self.sbatch_backoff = min(
+            max(
+                self.sbatch_backoff * 2,
+                _env_float("SLS_TEST_BACKOFF_MIN_S") or BACKOFF_MIN_S,
+            ),
+            BACKOFF_MAX_S,
+        )
+        if now - self.sbatch_fail_since >= self.raw.sbatch_failure_budget:
+            ids = [e.task_id for e in entries]
+            released: list[Any] = []
+            for e in entries:
+                released += self._finish_error(
+                    e,
+                    "its worker could not be prepared for "
+                    f"{now - self.sbatch_fail_since:.0f} s "
+                    "(sbatch_failure_budget).",
+                    [],
+                )
+            with contextlib.suppress(PlanCrash):
+                self._ack(lambda i: RemoveRequest(id=i, task_ids=ids))
+            self._unblock(released)
+            return
+        self._release(entries)
 
     def _tmpdir(self, worker: Worker, task_id: TaskId) -> Path:
         tmp = worker.dir / "tmp"
@@ -1639,11 +1838,6 @@ class Engine:
     ) -> None:
         """After the status thread was joined (plan §1.1 ``shutdown()``)."""
         self._conflict_summary(local_jobs)
-        if self.kept_dirs:
-            self.host.warning(
-                f"slurm-lustre: {self.kept_dirs} worker directories could not be "
-                "removed (not empty)."
-            )
         if self.plan is not None:
             with contextlib.suppress(Exception):
                 if self.plan.alive():
@@ -1662,22 +1856,31 @@ class Engine:
         if clean:
             self._end_run()
         self.index.close()
+        if self.kept_dirs:
+            self.host.warning(
+                f"slurm-lustre: {self.kept_dirs} worker directories could not be "
+                "removed (not empty)."
+            )
 
     def _end_run(self) -> None:
         from .formats import ActiveLine
         from .statefiles import append_and_sync
 
         for w in self.abandoned.values():
-            remove_known(
+            result = remove_known(
                 [
                     w.dir / BATCH,
                     w.dir / ABANDONED,
                     w.dir / MANIFEST,
+                    w.dir / "output.out",
+                    w.dir / "output.err",
+                    slurm_output(w.dir, w.name),
                     *w.script_files,
                     self.state.tasks_json(self.run_id, w.seq),
                 ],
                 [w.dir / "tmp", w.dir],
             )
+            self.kept_dirs += len(result.kept_dirs)
         remove_known(
             [],
             [

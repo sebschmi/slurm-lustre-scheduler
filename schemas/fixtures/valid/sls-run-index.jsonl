@@ -10,6 +10,6 @@
 {"event":"alive","at":1764599705.25}
 {"event":"collected","at":1764601905.25,"seq":3}
 {"event":"collected","at":1764602005.25,"seq":5,"run_id":"20261130T080000Z-fedcba9876543210"}
-{"event":"cancelled","at":1764601000.25,"fatal_pending":{"seq":4,"worker":"sls-20261201T143005Z-0123456789abcdef-4","slurm_job_id":"4712","reason":"BadConstraints","sacct":"PENDING","submitted_at":1764599465.25,"first_seen_at":1764599500.25,"last_seen_at":1764599900.25,"jobs":["rule tsalign, jobid 17, wildcards a=1,b=2"]}}
+{"event":"worker_cancelled","at":1764601000.25,"seq":4,"worker":"sls-20261201T143005Z-0123456789abcdef-4","slurm_job_id":"4712","reason":"BadConstraints","sacct":"PENDING (reason BadConstraints)","submitted_at":1764599465.25,"first_seen_at":1764599500.25,"last_seen_at":1764599900.25,"jobs":["rule tsalign, jobid 17, wildcards a=1,b=2"]}
 {"event":"cancelled","at":1764602105.25}
 {"event":"ended","at":1764602106.25}

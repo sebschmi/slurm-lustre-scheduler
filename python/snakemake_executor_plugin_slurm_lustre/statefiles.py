@@ -5,7 +5,7 @@ Layout under the state dir (``<workdir>/.snakemake/slurm-lustre/``)::
     runs/active.jsonl                  start/end lines, never compacted
     runs/<run-id>.jsonl                the run index, flock-held by its run
     runs/<run-id>/<seq>.tasks.json     per-task paths, command hash, identity
-    workers/<run-id>/<seq>/            batch.json, manifest.jsonl, slurm-<id>.out,
+    workers/<run-id>/<seq>/            batch.json, manifest.jsonl, <worker name>.out,
                                        output.out|err, tasks/, tmp/
     history/<rule>/<run-id>.jsonl      history records of this run
     history/<rule>/.first-seen.<hash>  first-seen time of a code version
@@ -150,7 +150,8 @@ def mount_options(path: Path, mounts_text: str | None = None) -> tuple[str, set[
             mounts_text = Path("/proc/mounts").read_text()
         except OSError:
             return "", set()
-    target = os.path.abspath(path)
+    # The real path: a symlinked state dir lives on its target's mount.
+    target = os.path.realpath(path)
     best: tuple[int, str, set[str]] = (-1, "", set())
     for line in mounts_text.splitlines():
         parts = line.split()
@@ -163,16 +164,34 @@ def mount_options(path: Path, mounts_text: str | None = None) -> tuple[str, set[
     return best[1], best[2]
 
 
+#: Local file systems: flock is coherent because only this node uses them.
+LOCAL_FILESYSTEMS = frozenset(
+    {
+        "ext2",
+        "ext3",
+        "ext4",
+        "xfs",
+        "btrfs",
+        "zfs",
+        "f2fs",
+        "jfs",
+        "reiserfs",
+        "bcachefs",
+        "tmpfs",
+        "ramfs",
+        "overlay",
+    }
+)
+
+
 def flock_is_coherent(fstype: str, options: set[str]) -> bool:
-    """Lustre with ``localflock`` and NFS with ``local_lock=flock|all`` only
-    lock locally: no coherent flock across nodes (plan §1.1)."""
-    if "localflock" in options:
-        return False
-    if fstype.startswith("nfs"):
-        return not any(o in ("local_lock=flock", "local_lock=all") for o in options)
+    """Whether ``flock`` locks are seen by every node: Lustre mounted with
+    ``flock`` (not ``localflock``) and local file systems. Everything else
+    (NFS, GPFS, unknown types) counts as not coherent, so the run uses the
+    heartbeat (plan §1.1; #17 B10)."""
     if fstype == "lustre":
-        return "flock" in options
-    return True
+        return "flock" in options and "localflock" not in options
+    return fstype in LOCAL_FILESYSTEMS
 
 
 def liveness_mode(

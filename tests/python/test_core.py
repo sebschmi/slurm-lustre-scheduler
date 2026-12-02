@@ -13,11 +13,16 @@ from typing import Any
 import pytest
 
 from snakemake_executor_plugin_slurm_lustre import core
-from snakemake_executor_plugin_slurm_lustre.core import Engine, job_script
+from snakemake_executor_plugin_slurm_lustre.core import (
+    Engine,
+    job_options,
+    job_script,
+)
 from snakemake_executor_plugin_slurm_lustre.formats import (
     ActiveLine,
     ManifestFinished,
     ManifestHeader,
+    ManifestInterrupted,
     RunIndexHeader,
     RunIndexLine,
     read_self_describing,
@@ -169,7 +174,9 @@ class Rig:
         root = self.engine.state.run_workers_dir(self.engine.run_id)
         return sorted(p for p in root.iterdir()) if root.exists() else []
 
-    def finish(self, worker: Path, outcomes: dict[str, str]) -> None:
+    def finish(
+        self, worker: Path, outcomes: dict[str, str], maxrss: int | None = None
+    ) -> None:
         """Writes a manifest as the worker would and ends the job."""
         import json
 
@@ -206,6 +213,24 @@ class Rig:
         (worker / "output.err").write_bytes(b"")
         for task in batch["tasks"]:
             outcome = outcomes.get(task["task_id"], "ok")
+            if outcome == "interrupted":
+                lines.append(
+                    to_line(
+                        ManifestInterrupted(
+                            task_id=task["task_id"],
+                            at=self.now,
+                            started_at=self.now - 1,
+                            wall_s=1.0,
+                            cpu_s=1.0,
+                            peak_rss_bytes=1 << 20,
+                            overhead_s=0.0,
+                            stdout_extents=extents[task["task_id"]],
+                            stderr_extents=[],
+                            output_complete=False,
+                        )
+                    )
+                )
+                continue
             lines.append(
                 to_line(
                     ManifestFinished(
@@ -217,6 +242,7 @@ class Rig:
                         wall_s=1.0,
                         cpu_s=1.0,
                         peak_rss_bytes=1 << 20,
+                        maxrss_bytes=maxrss,
                         overhead_s=0.0,
                         stdout_extents=extents[task["task_id"]],
                         stderr_extents=[],
@@ -488,7 +514,7 @@ def test_no_extra_threads(rig: Rig) -> None:
 
 
 def test_job_script_sbatch_options(tmp_path: Path) -> None:
-    script = job_script(
+    options = job_options(
         cores=16,
         mem_bytes=(64 << 30) + 1,
         walltime_s=3601,
@@ -496,10 +522,13 @@ def test_job_script_sbatch_options(tmp_path: Path) -> None:
         grace_s=300,
         worker_dir=tmp_path / "w",
         name="sls-x-1",
+    )
+    script = job_script(
+        options,
+        worker_dir=tmp_path / "w",
         binary=Path("/opt/bin/slurm-lustre-scheduler"),
     )
-    lines = script.splitlines()
-    assert lines == [
+    assert script.splitlines() == [
         "#!/bin/bash",
         "#SBATCH --cpus-per-task=16",
         f"#SBATCH --mem={(64 << 10) + 1}M",
@@ -507,14 +536,14 @@ def test_job_script_sbatch_options(tmp_path: Path) -> None:
         "#SBATCH --constraint=ukko&c",
         "#SBATCH --no-requeue",
         "#SBATCH --signal=B:USR1@300",
-        f"#SBATCH --output={tmp_path}/w/slurm-%j.out",
+        f"#SBATCH --output={tmp_path}/w/sls-x-1.out",
         "#SBATCH --job-name=sls-x-1",
         f"exec /opt/bin/slurm-lustre-scheduler run {tmp_path}/w",
     ]
 
 
-def test_job_script_has_no_srun(tmp_path: Path) -> None:
-    script = job_script(
+def test_job_script_has_no_srun() -> None:
+    options = job_options(
         cores=1,
         mem_bytes=1 << 20,
         walltime_s=60,
@@ -522,11 +551,21 @@ def test_job_script_has_no_srun(tmp_path: Path) -> None:
         grace_s=0,
         worker_dir=Path("/w"),
         name="n",
-        binary=Path("/b"),
     )
-    del tmp_path
+    script = job_script(options, worker_dir=Path("/w"), binary=Path("/b"))
     assert "srun" not in script
     assert "--constraint" not in script
+
+
+def test_sbatch_options_also_on_the_command_line(rig: Rig) -> None:
+    """B3: SBATCH_* variables cannot override the critical options."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    argv = next(c for c in rig.cluster.calls if c[0] == "sbatch")
+    for option in ("--no-requeue", "--constraint=ukko&c", "--signal=B:USR1@300"):
+        assert option in argv
+    assert any(a.startswith("--job-name=sls-") for a in argv)
+    assert any(a.startswith("--time=") for a in argv)
 
 
 def test_plan_defaults_to_the_coprocess() -> None:
@@ -588,7 +627,7 @@ def test_fatal_pending_reason_needs_confirmation(rig: Rig) -> None:
     errors = rig.host.messages("error")
     assert "'BadConstraints'" in errors
     assert "rule r, jobid 1, wildcards i=0" in errors
-    assert rig.index()[-1] == "Cancelled"
+    assert rig.index()[-1] == "WorkerCancelled"
     job["state"] = "DONE"
     rig.cycle()
     ((_, message),) = rig.host.kinds("error")
@@ -656,3 +695,246 @@ def test_refused_add_is_a_job_error(rig: Rig) -> None:
     assert jobid == 9
     assert "plan --serve refused the job" in message
     assert "max_worker_cores" in message
+
+
+# --- Review round 1 (#17) -------------------------------------------------
+
+
+def test_submit_exception_does_not_strand_jobs(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A1/B1: batch.json cannot be written once (EDQUOT): the half-made worker
+    dir is removed and the jobs are held again and submitted later."""
+    rig.submit(*jobs(2))
+    from snakemake_executor_plugin_slurm_lustre import statefiles
+
+    real = statefiles.write_document
+    calls = {"n": 0}
+
+    def failing(path: Path, record: Any, **kw: Any) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError(122, "Disk quota exceeded")
+        real(path, record, **kw)
+
+    monkeypatch.setattr(
+        "snakemake_executor_plugin_slurm_lustre.core.write_document", failing
+    )
+    rig.cycle()
+    assert "cannot prepare worker" in rig.host.messages("warning")
+    assert not rig.engine.state.worker_dir(rig.engine.run_id, 1).exists()
+    assert rig.cluster.scripts == []
+    for _ in range(3):
+        rig.cycle(advance=60)
+    assert len(rig.cluster.scripts) == 1
+    assert sorted(rig.host.kinds("submission")) == [1, 2]
+
+
+def test_unwritable_output_dir_fails_only_its_job(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    good, bad = jobs(2)
+    real = os.makedirs
+
+    def makedirs(path: Any, *args: Any, **kw: Any) -> None:
+        if str(path).endswith("res/1"):
+            raise PermissionError(13, "Permission denied", str(path))
+        real(path, *args, **kw)
+
+    monkeypatch.setattr(os, "makedirs", makedirs)
+    rig.submit(good, bad)
+    rig.cycle()
+    ((jobid, message),) = rig.host.kinds("error")
+    assert jobid == 2
+    assert "Permission denied" in message
+    assert rig.host.kinds("submission") == [1]
+    assert len(rig.cluster.scripts) == 1
+
+
+def test_bad_record_does_not_block_the_others(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A1: an exception while accepting one record is that job's error."""
+    real = rig.engine.first_seen.get
+
+    def get(rule: str, version: str) -> float:
+        if get.calls == 0:  # type: ignore[attr-defined]
+            get.calls += 1  # type: ignore[attr-defined]
+            raise OSError(5, "EIO")
+        return real(rule, version)
+
+    get.calls = 0  # type: ignore[attr-defined]
+    monkeypatch.setattr(rig.engine.first_seen, "get", get)
+    rig.submit(*jobs(2))
+    rig.cycle()
+    assert [j for j, _ in rig.host.kinds("error")] == [1]
+    assert rig.host.kinds("submission") == [2]
+
+
+def test_plan_error_reply_restarts_and_replays(rig: Rig) -> None:
+    """A1: an error reply is treated like a crash: restart and replay."""
+    from snakemake_executor_plugin_slurm_lustre.coprocess import PlanCrash
+    from snakemake_executor_plugin_slurm_lustre.formats import UpdateRequest
+
+    rig.submit(*jobs(1))
+    rig.engine.cycle()  # hold_time 0: submitted
+    assert rig.engine.plan is not None
+    first = rig.engine.plan
+    with pytest.raises(PlanCrash):
+        rig.engine._ack(
+            lambda i: UpdateRequest(
+                id=i,
+                task_id="99-1",  # type: ignore[arg-type]
+                flags=rig.engine.entries[next(iter(rig.engine.entries))].rec.flags(
+                    False, False
+                ),
+            )
+        )
+    assert not first.alive()
+    rig.cycle()
+    assert rig.engine.plan is not first
+    assert "restarting plan --serve" in rig.host.messages("warning")
+
+
+def test_index_failure_after_sbatch_still_collects(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2: a failed index write after sbatch stops submission only."""
+    from snakemake_executor_plugin_slurm_lustre.formats import RunIndexSubmitted
+    from snakemake_executor_plugin_slurm_lustre.statefiles import IndexWriteError
+
+    assert rig.engine.index is not None
+    real = rig.engine.index.append
+
+    def append(line: Any) -> None:
+        if isinstance(line, RunIndexSubmitted):
+            raise IndexWriteError(5, "EIO")
+        real(line)
+
+    monkeypatch.setattr(rig.engine.index, "append", append)
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    rig.finish(worker, {})
+    for _ in range(3):
+        rig.cycle()
+    assert rig.host.kinds("success") == [1]
+    assert rig.engine.index_failed
+
+
+def test_unparseable_squeue_line_is_a_failed_poll(rig: Rig) -> None:
+    """B3: an empty or garbled listing is never "the job is not listed"."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    orig = rig.cluster.__call__
+
+    def garbled(argv: Any, stdin: Any, timeout: float) -> CmdResult:
+        r = orig(argv, stdin, timeout)
+        if argv[0] == "squeue":
+            return CmdResult(r.argv, 0, "100 sls-x PENDING\n", "")
+        return r
+
+    rig.engine.slurm.runner = garbled
+    rig.cycle()
+    assert rig.engine.workers, "worker collected although still in Slurm"
+    assert "squeue failed" in rig.host.messages("warning")
+
+
+def test_fatal_scancel_is_retried_while_listed(rig: Rig) -> None:
+    """B4/B7: the fatal-pending scancel is re-issued (at most once a minute)
+    while the job is still listed; one sacct with Reason."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    job = next(iter(rig.cluster.jobs.values()))
+    job["reason"] = "BadConstraints"
+    rig.cluster.fail.add("scancel")
+    for _ in range(8):
+        rig.cycle(advance=100)
+    rig.cluster.fail.discard("scancel")
+    scancels = [c for c in rig.cluster.calls if c[0] == "scancel"]
+    assert len(scancels) >= 3
+    sacct = [c for c in rig.cluster.calls if c[0] == "sacct"]
+    assert any("JobID,JobName,State,ExitCode,Reason" in c for c in sacct)
+    assert rig.index().count("WorkerCancelled") == 1
+
+
+def test_rehold_after_stop_is_reported(rig: Rig) -> None:
+    """B6: a task held again while the plugin stops submitting is an error."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    rig.host.stop_reason = "Snakemake is terminating"
+    rig.finish(worker, {"1-1": "interrupted"})
+    rig.cycle()
+    ((jobid, message),) = rig.host.kinds("error")
+    assert jobid == 1
+    assert "Not retried" in message
+
+
+def test_unreadable_manifest_is_retried(rig: Rig) -> None:
+    """B8: an invalid manifest header is retried, then counts as missing,
+    and the worker dir is kept."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    rig.finish(worker, {})
+    good = (worker / "manifest.jsonl").read_bytes()
+    (worker / "manifest.jsonl").write_bytes(b'{"format":"sls-manifest","version":1}\n')
+    rig.cycle()
+    assert rig.engine.workers  # not collected yet
+    (worker / "manifest.jsonl").write_bytes(good)
+    rig.cycle()
+    assert rig.host.kinds("success") == [1]
+    assert not rig.engine.workers
+
+
+def test_collection_is_not_repeated_after_a_plan_crash(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B12: plan --serve crashes in the middle of a collection: the jobs are
+    reported once."""
+    from snakemake_executor_plugin_slurm_lustre.coprocess import PlanCrash
+
+    rig.submit(*jobs(2))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    rig.finish(worker, {})
+    real = rig.engine._ack
+
+    def ack(make: Any) -> None:
+        request = make(0)
+        if type(request).__name__ == "ObserveRequest":
+            assert rig.engine.plan is not None
+            rig.engine.plan.kill()
+            raise PlanCrash("boom")
+        real(make)
+
+    monkeypatch.setattr(rig.engine, "_ack", ack)
+    rig.cycle()
+    monkeypatch.setattr(rig.engine, "_ack", real)
+    for _ in range(3):
+        rig.cycle()
+    assert sorted(rig.host.kinds("success")) == [1, 2]
+
+
+def test_history_peak_includes_maxrss(rig: Rig) -> None:
+    """A2: a short task's peak is max(sampled peak, maxrss)."""
+    from snakemake_executor_plugin_slurm_lustre.formats import (
+        HistoryRecord,
+        read_self_describing,
+    )
+
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    rig.finish(worker, {}, maxrss=200 << 20)
+    rig.cycle()
+    path = rig.engine.state.history_dir("r") / f"{rig.engine.run_id}.jsonl"
+    (record,) = read_self_describing(HistoryRecord, path.read_bytes()).strict().lines
+    assert record.peak_rss_bytes == 200 << 20

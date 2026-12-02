@@ -78,7 +78,7 @@ Q1–Q10 and A1 are answered. I2 (`--rerun-incomplete` is required; the plugin w
 | Q7 | cap at 11 h 30 min; a run that hits the cap is reported as an error with a clear message | `max_walltime` (default 41400 s) | P5, P6 |
 | Q9 | the worker never retries a task itself; retries stay in `plan` (revisit after the pilot) | none | P2, P5 |
 | Q10 | at most 2000 runs per worker | `max_tasks_per_worker` (default 2000) | P5 |
-| A1 | `BadConstraints`, `PartitionConfig`, `QOSMax*PerJob*` are fatal for now, after 2 consecutive polls spanning `fatal_pending_min_s` (300 s); the cancel is logged at error level and as a `cancelled` event with `fatal_pending` in the run index | `fatal_pending_reasons`, `fatal_pending_min_s` | P6 |
+| A1 | `BadConstraints`, `PartitionConfig`, `QOSMax*PerJob*` are fatal for now, after 2 consecutive polls spanning `fatal_pending_min_s` (300 s); the cancel is logged at error level and as a `worker_cancelled` event in the run index | `fatal_pending_reasons`, `fatal_pending_min_s` | P6 |
 | Q8 | option (ii): one stdout and one stderr stream per worker (`output.out`, `output.err`) with per-task extents in the manifest; per-task files `tasks/<id>.out\|.err` for failed tasks (or all) | `task_output_files` (default failed) | P2, P6 |
 
 ## Open questions and their provisional settings

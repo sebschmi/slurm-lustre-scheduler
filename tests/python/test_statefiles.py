@@ -127,11 +127,14 @@ MOUNTS = (
 def test_liveness_mode_detection() -> None:
     assert liveness_mode(Path("/wrk/u/x"), True, MOUNTS) == "flock"
     assert liveness_mode(Path("/proj/a"), True, MOUNTS) == "heartbeat"
-    assert liveness_mode(Path("/home/u"), True, MOUNTS) == "flock"
+    # B10: NFS and unknown file systems use the heartbeat.
+    assert liveness_mode(Path("/home/u"), True, MOUNTS) == "heartbeat"
     assert liveness_mode(Path("/old/u"), True, MOUNTS) == "heartbeat"
     assert liveness_mode(Path("/tmpx"), True, MOUNTS) == "flock"
     assert liveness_mode(Path("/wrk/u"), False, MOUNTS) == "heartbeat"
     assert not flock_is_coherent("lustre", {"rw"})
+    assert not flock_is_coherent("gpfs", {"rw"})
+    assert flock_is_coherent("tmpfs", {"rw"})
 
 
 def test_tombstone_rename_idempotent(tmp_path: Path) -> None:
@@ -242,3 +245,14 @@ def test_heartbeat_thread_writes_alive_lines(tmp_path: Path) -> None:
     ).strict()
     assert isinstance(read.lines[0], RunIndexAlive)
     index.close()
+
+
+def test_liveness_mode_follows_symlinks(tmp_path: Path) -> None:
+    """B10: a state dir reached through a symlink lives on its target."""
+    target = tmp_path / "real"
+    target.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(target)
+    mounts = f"x {tmp_path}/real nfs rw 0 0\n/dev/sda1 / ext4 rw 0 0\n"
+    assert liveness_mode(link, True, mounts) == "heartbeat"
+    assert liveness_mode(tmp_path, True, mounts) == "flock"

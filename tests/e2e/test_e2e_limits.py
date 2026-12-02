@@ -107,3 +107,29 @@ rule w:
     history = "".join(p.read_text() for p in (wf.state / "history" / "w").glob("*Z-*"))
     assert '"outcome":"interrupted"' in history
     assert len(wf.jobs()) == 2
+
+
+def test_e2e_short_task_peak_in_history(wf: Workflow) -> None:
+    """#17 A2: a task shorter than a watchdog tick still records its peak
+    (max of the sampled peak and maxrss)."""
+    wf.write(
+        """
+rule all:
+    input: expand("s/{i}/a.txt", i=range(2))
+
+rule a:
+    output: "s/{i}/a.txt"
+    shell: "python3 -c 'x = bytearray(200 << 20)'; echo > {output}"
+"""
+    )
+    result = wf.run()
+    assert result.returncode == 0, result
+    import json
+
+    peaks = [
+        json.loads(line)["peak_rss_bytes"]
+        for p in (wf.state / "history" / "a").glob("*Z-*.jsonl")
+        for line in p.read_text().splitlines()
+    ]
+    assert len(peaks) == 2
+    assert all(peak >= 200 << 20 for peak in peaks), peaks

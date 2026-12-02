@@ -11,6 +11,7 @@ from snakemake_executor_plugin_slurm_lustre.slurm import (
     CmdResult,
     Existence,
     ExistenceQuery,
+    ParseError,
     QueueRow,
     SlurmCli,
     existence_verdict,
@@ -19,6 +20,7 @@ from snakemake_executor_plugin_slurm_lustre.slurm import (
     parse_sbatch_parsable,
     parse_squeue,
     run_command,
+    slurm_env,
 )
 
 
@@ -27,7 +29,7 @@ def test_squeue_parsing_keeps_all_states() -> None:
         "101|sls-a-1|PENDING|BadConstraints\n"
         "102|sls-a-2|CONFIGURING|None\n"
         "103|sls-a-3|SUSPENDED|None\n"
-        "104|odd|name|RUNNING|None\n"  # a name with | is skipped
+        "104|odd|name|RUNNING|None\n"  # a name with | (another job of the user)
         "\n"
     )
     rows = parse_squeue(text, with_reason=True)
@@ -35,10 +37,62 @@ def test_squeue_parsing_keeps_all_states() -> None:
         QueueRow("101", "sls-a-1", "PENDING", "BadConstraints"),
         QueueRow("102", "sls-a-2", "CONFIGURING", "None"),
         QueueRow("103", "sls-a-3", "SUSPENDED", "None"),
+        QueueRow("104", "odd|name", "RUNNING", "None"),
     ]
     assert parse_squeue("5|x|COMPLETED\n", with_reason=False) == [
         QueueRow("5", "x", "COMPLETED")
     ]
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["100 sls-x PENDING", "x|sls-a|PENDING|r", "100|sls-a|pending|r", "100|R"],
+)
+def test_unparseable_squeue_lines_fail_the_poll(line: str) -> None:
+    """B3: a line that does not have the requested shape fails the whole
+    poll (fail closed); it is never skipped."""
+    with pytest.raises(ParseError):
+        parse_squeue(f"101|sls-a-1|RUNNING|None\n{line}\n", with_reason=True)
+
+    def runner(argv: Sequence[str], stdin: str | None, timeout: float) -> CmdResult:
+        return _ok(argv, line + "\n")
+
+    rows, result = SlurmCli(5, runner).squeue_me()
+    assert rows is None
+    assert not result.ok
+
+
+def test_slurm_env_drops_overrides() -> None:
+    """B3: the user's SQUEUE_*/SACCT_*/SBATCH_*/... variables and the
+    cluster and time-format selections never reach the Slurm commands."""
+    env = slurm_env(
+        {
+            "PATH": "/bin",
+            "SQUEUE_STATES": "R",
+            "SQUEUE_FORMAT": "%i",
+            "SACCT_FORMAT": "x",
+            "SBATCH_REQUEUE": "1",
+            "SALLOC_PARTITION": "p",
+            "SRUN_CPUS_PER_TASK": "4",
+            "SLURM_CLUSTERS": "other",
+            "SLURM_TIME_FORMAT": "relative",
+            "SLURM_CONF": "/etc/slurm/slurm.conf",
+            "FAKE_SLURM_STATE": "/s",
+        }
+    )
+    assert env == {
+        "PATH": "/bin",
+        "SLURM_CONF": "/etc/slurm/slurm.conf",
+        "FAKE_SLURM_STATE": "/s",
+    }
+
+
+def test_commands_run_with_the_clean_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SQUEUE_STATES", "R")
+    result = run_command(["env"], None, 10)
+    assert "SQUEUE_STATES" not in result.stdout
 
 
 def test_sacct_parsable2() -> None:
@@ -179,7 +233,13 @@ def test_existence_checks_are_batched() -> None:
             return _ok(argv, "5|w-2|PENDING\n")
         return _ok(argv, "6|w-3|COMPLETED|0:0\n")
 
-    query = ExistenceQuery(["w-1", "w-2", "w-3"], 0.0, {"w-1": False})
+    asked: list[str] = []
+
+    def manifest(name: str) -> bool:
+        asked.append(name)
+        return False
+
+    query = ExistenceQuery(["w-1", "w-2", "w-3"], 0.0, manifest)
     verdicts = query.run(SlurmCli(5, runner))
     # One squeue -t all and one sacct --name=a,b,c for all workers (W8).
     assert [c[0] for c in calls] == ["squeue", "sacct"]
@@ -189,3 +249,5 @@ def test_existence_checks_are_batched() -> None:
     assert verdicts["w-2"].job_id == "5"
     assert verdicts["w-3"].kind is Existence.ENDED
     assert verdicts["w-3"].job_id == "6"
+    # B5: the manifest is looked at only for names squeue answered without.
+    assert asked == ["w-1", "w-3"]

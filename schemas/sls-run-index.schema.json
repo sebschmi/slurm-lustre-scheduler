@@ -1,71 +1,5 @@
 {
   "$defs": {
-    "FatalPending": {
-      "additionalProperties": false,
-      "description": "Why a worker was cancelled for a fatal pending reason (A1): enough to\ntrace a wrong cancel from the run index alone.",
-      "properties": {
-        "first_seen_at": {
-          "format": "double",
-          "type": "number"
-        },
-        "jobs": {
-          "description": "The affected Snakemake jobs (rule, wildcards, job id), one per entry.",
-          "items": {
-            "type": "string"
-          },
-          "type": "array"
-        },
-        "last_seen_at": {
-          "format": "double",
-          "type": "number"
-        },
-        "reason": {
-          "description": "The pending reason exactly as squeue reported it.",
-          "type": "string"
-        },
-        "sacct": {
-          "description": "sacct's state and reason, if it was queried.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "seq": {
-          "format": "uint32",
-          "maximum": 4294967295,
-          "minimum": 0,
-          "type": "integer"
-        },
-        "slurm_job_id": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/SlurmJobId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "submitted_at": {
-          "description": "When the worker was submitted, and the first and last poll that\nshowed the reason (Unix seconds).",
-          "format": "double",
-          "type": "number"
-        },
-        "worker": {
-          "$ref": "#/$defs/WorkerName"
-        }
-      },
-      "required": [
-        "seq",
-        "worker",
-        "reason",
-        "submitted_at",
-        "first_seen_at",
-        "last_seen_at",
-        "jobs"
-      ],
-      "type": "object"
-    },
     "RunId": {
       "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
       "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
@@ -225,7 +159,7 @@
     },
     {
       "additionalProperties": false,
-      "description": "The run was cancelled (Ctrl-C, `cancel_jobs`); or, with\n`fatal_pending`, one worker was cancelled because of a fatal pending\nreason (plan §1.1 step 2, A1).",
+      "description": "The run was cancelled (Ctrl-C, `cancel_jobs`).",
       "properties": {
         "at": {
           "format": "double",
@@ -234,21 +168,87 @@
         "event": {
           "const": "cancelled",
           "type": "string"
-        },
-        "fatal_pending": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/FatalPending"
-            },
-            {
-              "type": "null"
-            }
-          ]
         }
       },
       "required": [
         "event",
         "at"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "One worker was cancelled because of a fatal pending reason (plan\n§1.1 step 2, A1); the run goes on.\nIt carries everything needed to trace a wrong cancel.",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "worker_cancelled",
+          "type": "string"
+        },
+        "first_seen_at": {
+          "format": "double",
+          "type": "number"
+        },
+        "jobs": {
+          "description": "The affected Snakemake jobs (rule, wildcards, job id), one each.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "last_seen_at": {
+          "format": "double",
+          "type": "number"
+        },
+        "reason": {
+          "description": "The pending reason exactly as squeue reported it.",
+          "type": "string"
+        },
+        "sacct": {
+          "description": "sacct's state and reason, if it was queried.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seq": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "slurm_job_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlurmJobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "submitted_at": {
+          "description": "When the worker was submitted, and the first and last poll that\nshowed the reason (Unix seconds).",
+          "format": "double",
+          "type": "number"
+        },
+        "worker": {
+          "$ref": "#/$defs/WorkerName"
+        }
+      },
+      "required": [
+        "event",
+        "at",
+        "seq",
+        "worker",
+        "reason",
+        "submitted_at",
+        "first_seen_at",
+        "last_seen_at",
+        "jobs"
       ],
       "type": "object"
     },

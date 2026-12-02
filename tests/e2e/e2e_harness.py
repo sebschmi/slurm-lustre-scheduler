@@ -48,6 +48,10 @@ FAST_SETTINGS: dict[str, Any] = {
 }
 
 
+def _default_sigint() -> None:
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+
 def find_binary() -> Path:
     env = os.environ.get("SLS_BINARY")
     if env:
@@ -130,6 +134,8 @@ class Workflow:
             stderr=subprocess.STDOUT,
             text=True,
             start_new_session=True,
+            # pytest may ignore SIGINT; Snakemake must see Ctrl-C (#17 A8).
+            preexec_fn=_default_sigint,  # noqa: PLW1509 (no threads in the harness)
         )
 
     def output(self) -> str:

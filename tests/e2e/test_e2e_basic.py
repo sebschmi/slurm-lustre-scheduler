@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from e2e_harness import Workflow
@@ -361,3 +362,48 @@ def test_e2e_task_output_files_all(wf: Workflow) -> None:
     (worker,) = (wf.state / "workers" / run_id).iterdir()
     texts = sorted(p.read_text() for p in (worker / "tasks").glob("*.out"))
     assert texts == [f"{i} out 1\n{i} out 2\n{i} out 3\n" for i in range(3)]
+
+
+def test_e2e_unwritable_output_parent_fails_only_its_job(wf: Workflow) -> None:
+    """#17 A1: a job whose output directory cannot be created is an error;
+    the other job runs, and nothing hangs."""
+    wf.write(
+        """
+rule all:
+    input: "ro/sub/x.txt", "good/y.txt"
+
+rule b:
+    output: "ro/sub/x.txt"
+    shell: "echo x > {output}"
+
+rule g:
+    output: "good/y.txt"
+    shell: "echo y > {output}"
+"""
+    )
+    (wf.dir / "ro").mkdir()
+    (wf.dir / "ro").chmod(0o555)
+    try:
+        result = wf.run("--keep-going", timeout=120)
+    finally:
+        (wf.dir / "ro").chmod(0o755)
+    assert result.returncode != 0
+    assert "cannot create its output or log directory" in result.output
+    assert (wf.dir / "good/y.txt").read_text() == "y\n"
+
+
+def test_e2e_per_task_tmpdir(wf: Workflow) -> None:
+    wf.write(
+        """
+rule t:
+    output: "tbd/out.txt"
+    shell: "echo {resources.tmpdir} > {output}; echo $TMPDIR >> {output}"
+"""
+    )
+    result = wf.run(
+        "--slurm-lustre-per-task-tmpdir", settings={"keep-worker-dirs": "always"}
+    )
+    assert result.returncode == 0, result
+    rendered, env_tmp = (wf.dir / "tbd/out.txt").read_text().split()
+    assert rendered == env_tmp
+    assert re.search(r"/tmp/[0-9]+-1$", rendered), rendered
