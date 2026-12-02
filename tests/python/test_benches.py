@@ -91,8 +91,12 @@ def _bench(tmp_path: Path, *extra: str) -> "subprocess.Popen[bytes]":
 def _stopped_cleanly(tmp_path: Path) -> dict[str, Any]:
     result: dict[str, Any] = json.loads((tmp_path / "result.json").read_text())
     log = (tmp_path / "wf" / "snakemake.log").read_text()
-    # Snakemake got SIGINT (not SIGKILL) and cancelled its workers.
-    assert "Terminating processes on user request" in log, log[-2000:]
+    # Snakemake got SIGINT, not SIGKILL: it terminated on user request (and
+    # cancelled its workers), or, if the SIGINT came while it was still
+    # building the DAG (a slow machine), it stopped with KeyboardInterrupt.
+    assert (
+        "Terminating processes on user request" in log or "KeyboardInterrupt" in log
+    ), log[-2000:]
     assert result["finished_jobs"] < 20001
     return result
 
