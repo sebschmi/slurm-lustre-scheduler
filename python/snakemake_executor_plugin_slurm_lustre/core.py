@@ -900,47 +900,58 @@ class Engine:
         P7R6-2: a replay or a drain may hold 10^5-10^6 jobs, some with large
         params). Each task is serialized once, when its chunk is built (so
         a refusal in one chunk that releases a job of a later chunk is seen
-        there, P7R5-1); the chunk is measured exactly and its line is
-        assembled from those texts. A task that alone exceeds
-        :func:`plan_task_bytes` is reported as a job error."""
+        there, P7R5-1); the chunk is measured exactly in UTF-8 bytes and its
+        line is joined from those bytes (P7R7-1). A task that alone exceeds
+        :func:`plan_task_bytes` is reported as a job error after the chunks
+        are sent (P7R7-3: the jobs it releases are then known to plan)."""
         limit = plan_chunk_bytes()
         tasks: list[PlanTask] = []
-        texts: list[str] = []
+        parts: list[bytes] = []
         size = 0
-        for e in entries:
+        oversized: list[tuple[Entry, int]] = []
+
+        def build(e: Entry) -> tuple[PlanTask, bytes] | None:
             if self.entries.get(e.rec.job) is not e or e.state != "held":
-                continue
+                return None
             task = self._plan_task(e)
-            text = to_canonical(task)
-            if len(text) > plan_task_bytes():
+            data = to_canonical(task).encode()
+            if len(data) > plan_task_bytes():
+                oversized.append((e, len(data)))
+                return None
+            return task, data
+
+        for e in entries:
+            built = build(e)
+            if built is None:
+                continue
+            if tasks and size + len(built[1]) + 1 > limit:
+                self._add_chunk(tasks, parts)
+                tasks, parts, size = [], [], 0
+                # The chunk's replies may have changed this job (a refusal
+                # released it, or it was reported): built again (P7R5-1).
+                built = build(e)
+                if built is None:
+                    continue
+            tasks.append(built[0])
+            parts.append(built[1])
+            size += len(built[1]) + 1
+        if tasks:
+            self._add_chunk(tasks, parts)
+        for e, n in oversized:
+            if self.entries.get(e.rec.job) is e:
                 self._report_error(
                     e,
                     f"slurm-lustre cannot plan the job: its description is "
-                    f"{len(text) >> 20} MiB (huge params or wildcards?), more than "
+                    f"{n >> 20} MiB (huge params or wildcards?), more than "
                     "plan --serve accepts.",
                     [],
                 )
-                continue
-            if tasks and size + len(text) + 1 > limit:
-                self._add_chunk(tasks, texts)
-                tasks, texts, size = [], [], 0
-                # The chunk's replies may have changed this job (a refusal
-                # released it, or it was reported): built again (P7R5-1).
-                if self.entries.get(e.rec.job) is not e or e.state != "held":
-                    continue
-                task = self._plan_task(e)
-                text = to_canonical(task)
-            tasks.append(task)
-            texts.append(text)
-            size += len(text) + 1
-        if tasks:
-            self._add_chunk(tasks, texts)
 
-    def _add_chunk(self, tasks: list[PlanTask], texts: list[str]) -> None:
+    def _add_chunk(self, tasks: list[PlanTask], parts: list[bytes]) -> None:
         def line(request_id: int) -> bytes:
-            empty = to_canonical(AddRequest(id=request_id, tasks=[]))
-            assert empty.endswith("[]}")
-            return (empty[:-3] + "[" + ",".join(texts) + "]}\n").encode()
+            empty = to_canonical(AddRequest(id=request_id, tasks=[])).encode()
+            assert empty.endswith(b"[]}")
+            return empty[:-3] + b"[" + b",".join(parts) + b"]}\n"
 
         if self.plan is None or not self.plan.alive():
             raise PlanCrash("plan --serve is not running")

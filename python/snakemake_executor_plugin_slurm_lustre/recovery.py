@@ -90,6 +90,7 @@ import dataclasses
 import errno
 import fcntl
 import os
+import re
 import subprocess
 import threading
 import time
@@ -376,11 +377,9 @@ def needs_compaction(directory: Path, ended: Iterable[tuple[RunId, float]]) -> b
 # Claim files.
 
 
-def _write_linked(path: Path, text: str, unique: str) -> bool:
-    """Creates ``path`` with its full content at once: writes a temporary
-    file, then ``link()``s it (fails if ``path`` exists). Returns whether
-    ``path`` was created."""
-    tmp = path.with_name(f".{path.name}.tmp.{unique}")
+def _write_tmp(tmp: Path, text: str) -> None:
+    """Writes a claim's content to its temporary file (fsynced), once per
+    acquire; it is then ``link()``ed to each number tried (review P7R7-2)."""
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     try:
         data = text.encode()
@@ -389,13 +388,15 @@ def _write_linked(path: Path, text: str, unique: str) -> bool:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _link(tmp: Path, path: Path) -> bool:
+    """Creates ``path`` with its full content at once (``link()`` fails if
+    it exists). Returns whether ``path`` was created."""
     try:
         os.link(tmp, path)
     except FileExistsError:
         return False
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
     try:
         fsync_dir(path.parent)
     except OSError:
@@ -425,23 +426,48 @@ def acquire_claim(
     claim: Claim,
     alive: Callable[[Claim], bool],
     now: Callable[[], float] = time.time,
+    listed: bool = False,
 ) -> Path | None:
     """Takes the claim ``<base>.<n>`` at the first free ``n`` after checking
     that every existing lower claim is stale. Returns its path, or None if
-    a live claim exists (busy). Stale claims are skipped, never deleted
-    (review P7R6-1: a deletion leaves a gap that a later claimant could
-    take below a live claim); those of a recovered run go with its `end`.
-    """
-    text = to_canonical(claim) + "\n"
-    for n in range(1, MAX_CLAIMS + 1):
+    a live claim exists (busy).
+
+    Without ``listed`` (run recovery: ``runs/`` is large) stale claims are
+    skipped, never deleted, so claims stay contiguous (review P7R6-1);
+    those of a recovered run go with its `end`. With ``listed``
+    (compaction: ``history/<rule>/`` is small) the check after taking a
+    number lists ``<base>.*`` and sees every higher number, so a verified
+    holder may delete stale claims (review P7R7-2)."""
+    tmp = base.with_name(f".{base.name}.tmp.{claim.claimant}")
+    _write_tmp(tmp, to_canonical(claim) + "\n")
+    try:
+        return _acquire(base, tmp, claim, alive, now=now, listed=listed)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+
+
+def _acquire(
+    base: Path,
+    tmp: Path,
+    claim: Claim,
+    alive: Callable[[Claim], bool],
+    *,
+    now: Callable[[], float],
+    listed: bool,
+) -> Path | None:
+    # Listed claims may be deleted by a holder, so their numbers need no
+    # bound beyond the ones that exist (P7R7-2).
+    top = max(_claim_numbers(base), default=0) + 1 if listed else 0
+    for n in range(1, max(MAX_CLAIMS, top) + 1):
         path = base.with_name(f"{base.name}.{n}")
-        if _write_linked(path, text, claim.claimant):
-            return _verified(base, n, path, claim, alive)
+        if _link(tmp, path):
+            return _verified(base, n, path, claim, alive, listed=listed)
         existing = read_claim(path)
         if existing == "missing":
             # Released between our link and our read: try the same n again.
-            if _write_linked(path, text, claim.claimant):
-                return _verified(base, n, path, claim, alive)
+            if _link(tmp, path):
+                return _verified(base, n, path, claim, alive, listed=listed)
             existing = read_claim(path)
         if existing is None:
             try:
@@ -456,7 +482,7 @@ def acquire_claim(
         if existing.claimant == claim.claimant and existing.purpose == claim.purpose:
             # Our own claim (left by an earlier attempt of this run):
             # it is ours to use (review P7R3-1).
-            return _verified(base, n, path, claim, alive)
+            return _verified(base, n, path, claim, alive, listed=listed)
         if alive(existing):
             return None
     # Every claim number is taken by a stale claim: never "busy" (that
@@ -464,20 +490,56 @@ def acquire_claim(
     raise OSError(errno.EMLINK, f"{MAX_CLAIMS} stale claims at {base}.<n>")
 
 
+def _claim_numbers(base: Path) -> list[int]:
+    """The numbers of the claims ``<base>.<n>`` (one directory listing of
+    a small ``history/<rule>/``)."""
+    pattern = re.compile(re.escape(base.name) + r"\.([1-9][0-9]*)$")
+    return sorted(
+        int(m.group(1))
+        for name in os.listdir(base.parent)
+        if (m := pattern.match(name))
+    )
+
+
 def _verified(
-    base: Path, n: int, path: Path, claim: Claim, alive: Callable[[Claim], bool]
+    base: Path,
+    n: int,
+    path: Path,
+    claim: Claim,
+    alive: Callable[[Claim], bool],
+    *,
+    listed: bool = False,
 ) -> Path | None:
-    """After taking ``<base>.<n>``: a live claim at a higher number (taken
-    while a lower number was free, e.g. after a stale claim was deleted)
-    wins; ours is given up (review P7R5-2). Claims are contiguous from
-    their first free number, so the check stops at the first gap."""
-    for m in range(n + 1, MAX_CLAIMS + 1):
-        other = read_claim(base.with_name(f"{base.name}.{m}"))
+    """After taking ``<base>.<n>``: a live (or unreadable) claim at a higher
+    number wins; ours is given up (review P7R5-2). Without ``listed``,
+    claims are contiguous (none is ever deleted) and the check stops at the
+    first gap; with ``listed`` it checks every higher number, then deletes
+    the stale claims (review P7R7-2): a claimant that links into a freed
+    number then sees ours above it and yields."""
+    numbers = (
+        [m for m in _claim_numbers(base) if m != n]
+        if listed
+        else range(n + 1, MAX_CLAIMS + 1)
+    )
+    stale = []
+    for m in numbers:
+        other_path = base.with_name(f"{base.name}.{m}")
+        other = read_claim(other_path)
         if other == "missing":
-            return path
+            if listed:
+                continue
+            break
         if other is None or (other.claimant != claim.claimant and alive(other)):
-            release_claim(path)
-            return None
+            if m > n:
+                release_claim(path)
+                return None
+            continue
+        if other.claimant != claim.claimant:
+            stale.append(other_path)
+    if listed:
+        for other_path in stale:
+            with contextlib.suppress(OSError):
+                os.unlink(other_path)
     return path
 
 
@@ -1885,6 +1947,7 @@ class Recovery:
                     directory / COMPACTION_LOCK,
                     self._claim_record("compaction", rule),
                     self._claimant_alive,
+                    listed=True,
                 )
                 if claim is None:
                     os.close(fd)

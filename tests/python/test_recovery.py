@@ -2394,3 +2394,129 @@ def test_review_r6_5_held_claim_keeps_our_run_open(
         recovery.RunView(a.engine.run_id, None, [], 0.0), None, "test"
     )
     assert b.engine.recovery.pending()
+
+
+# ---------------------------------------------------------------------------
+# Review round 7 (#18): the reviewers' repros, inverted.
+
+
+def test_review_r7_1_sizes_are_utf8_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-ASCII params: chunks and the per-task limit count UTF-8 bytes."""
+    from snakemake_executor_plugin_slurm_lustre import coprocess
+
+    limit = 20_000
+    monkeypatch.setenv("SLS_TEST_PLAN_CHUNK_BYTES", str(limit))
+    monkeypatch.setenv("SLS_TEST_PLAN_TASK_BYTES", "6000")
+    r = Rig(tmp_path, hold_time=10_000)
+    r.engine.start()
+    try:
+        sizes: list[int] = []
+        real = coprocess.PlanProcess.request_line
+
+        def spy(self: Any, make: Any, expect: Any) -> Any:
+            line = make(0)
+            if b'"op":"add"' in line:
+                sizes.append(len(line))
+            return real(self, make, expect)
+
+        monkeypatch.setattr(coprocess.PlanProcess, "request_line", spy)
+        euro = [
+            Job(
+                rule="euro",
+                jobid=i + 1,
+                output=[IOFile(f"e/{i}.txt")],
+                wildcards={"i": str(i)},
+                params={"text": "€" * 1000},  # 1000 chars, 3000 bytes
+            )
+            for i in range(30)
+        ]
+        huge = Job(
+            rule="huge",
+            jobid=500,
+            output=[IOFile("h/0.txt")],
+            wildcards={"i": "0"},
+            params={"text": "€" * 2500},  # 2500 chars < 6000, 7500 bytes
+        )
+        r.submit(*euro, huge)
+        r.cycle()
+        assert max(sizes) <= limit + 100
+        assert [e[0] for e in r.host.kinds("error")] == [500]
+        assert len(r.engine.entries) == 30
+    finally:
+        if r.engine.plan is not None:
+            r.engine.plan.kill()
+        if r.engine.index is not None and r.engine.index.fd >= 0:
+            r.engine.index.close()
+
+
+def stale_compaction_claim(k: int) -> Claim:
+    c = claim_of(str(RunId.from_parts(1_800_000_000, k)), dead_pid())
+    return Claim(**{**c.__dict__, "purpose": "compaction", "target": "r"})
+
+
+def test_review_r7_2_compaction_deletes_stale_claims(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A verified compaction holder deletes the stale claims (also beyond
+    MAX_CLAIMS of them): the rule is compacted, and nothing is left."""
+    monkeypatch.setattr(recovery, "MAX_CLAIMS", 5)
+    b = rig(tmp_path)
+    rigs.append(b)
+    old = ended_history(b.engine.state)
+    directory = b.engine.state.history_dir("r")
+    for k in (1, 2, 4, 5, 7):  # gaps included
+        (directory / f".compacting.{k}").write_text(
+            to_canonical(stale_compaction_claim(k)) + "\n"
+        )
+    b.engine.rule_names = ["r"]
+    b.engine.start()
+    assert b.engine.recovery is not None
+    b.engine.recovery.shutdown()
+    assert "not compacted" not in b.host.messages("warning")
+    assert not (directory / f"{old}.jsonl").exists()
+    assert not list(directory.glob(".compacting.*"))
+
+
+def test_review_r7_2_listed_check_sees_claims_above_a_gap(tmp_path: Path) -> None:
+    """With listing, a live claim above a gap makes a new claimant yield."""
+    base = tmp_path / ".compacting"
+    live = stale_compaction_claim(9)
+    Path(f"{base}.3").write_text(to_canonical(live) + "\n")
+    me = stale_compaction_claim(8)
+
+    def alive(c: Any) -> bool:
+        return str(c.claimant) == str(live.claimant)
+
+    assert acquire_claim(base, me, alive, listed=True) is None
+    assert not Path(f"{base}.1").exists()
+    assert Path(f"{base}.3").exists()
+
+
+def test_review_r7_3_oversized_blocker_releases_a_job_sent_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An oversized job that blocks another one is reported after the add:
+    the job it releases is known to plan --serve, unblocked, and runs."""
+    monkeypatch.setenv("SLS_TEST_PLAN_TASK_BYTES", "3000")
+    r = Rig(tmp_path)
+    r.engine.start()
+    try:
+        big = Job(
+            jobid=1,
+            output=[IOFile("shared/a.txt")],
+            wildcards={"i": "a"},
+            params={"text": "x" * 4000},
+        )
+        small = Job(jobid=2, output=[IOFile("shared/b.txt")], wildcards={"i": "b"})
+        r.submit(big, small)
+        r.cycle()
+        assert [e[0] for e in r.host.kinds("error")] == [1]
+        r.cycle()
+        assert 2 in r.host.kinds("submission")
+    finally:
+        if r.engine.plan is not None:
+            r.engine.plan.kill()
+        if r.engine.index is not None and r.engine.index.fd >= 0:
+            r.engine.index.close()
