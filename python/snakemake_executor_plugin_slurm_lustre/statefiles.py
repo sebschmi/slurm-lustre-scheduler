@@ -359,15 +359,22 @@ def untombstone(worker_dir: Path) -> None:
 @dataclass
 class RemovalResult:
     kept_dirs: list[Path]
+    kept_files: list[Path]
 
 
 def remove_known(files: Iterable[Path], dirs: Iterable[Path]) -> RemovalResult:
     """Unlinks the known files (ENOENT is fine), then rmdirs the known dirs
-    (deepest first). A dir that cannot be removed (not empty) stays and is
-    reported. Never lists a directory."""
+    (deepest first). Never raises (#17 R2-3): a file or dir that cannot be
+    removed (EIO, ESTALE, EACCES, not empty) stays and is reported. Never
+    lists a directory."""
+    kept_files = []
     for path in files:
-        with contextlib.suppress(FileNotFoundError):
+        try:
             os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            kept_files.append(path)
     kept = []
     for path in sorted(set(dirs), key=lambda p: len(p.parts), reverse=True):
         try:
@@ -376,7 +383,7 @@ def remove_known(files: Iterable[Path], dirs: Iterable[Path]) -> RemovalResult:
             pass
         except OSError:
             kept.append(path)
-    return RemovalResult(kept)
+    return RemovalResult(kept, kept_files)
 
 
 # ---------------------------------------------------------------------------

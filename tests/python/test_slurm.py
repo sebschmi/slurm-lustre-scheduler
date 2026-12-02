@@ -3,6 +3,7 @@
 import os
 import time
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 
@@ -26,10 +27,10 @@ from snakemake_executor_plugin_slurm_lustre.slurm import (
 
 def test_squeue_parsing_keeps_all_states() -> None:
     text = (
-        "101|sls-a-1|PENDING|BadConstraints\n"
-        "102|sls-a-2|CONFIGURING|None\n"
-        "103|sls-a-3|SUSPENDED|None\n"
-        "104|odd|name|RUNNING|None\n"  # a name with | (another job of the user)
+        "101|PENDING|BadConstraints|sls-a-1\n"
+        "102|CONFIGURING|None|sls-a-2\n"
+        "103|SUSPENDED|None|sls-a-3\n"
+        "104|RUNNING|None|odd|name\n"  # a name with | (another job of the user)
         "\n"
     )
     rows = parse_squeue(text, with_reason=True)
@@ -39,20 +40,20 @@ def test_squeue_parsing_keeps_all_states() -> None:
         QueueRow("103", "sls-a-3", "SUSPENDED", "None"),
         QueueRow("104", "odd|name", "RUNNING", "None"),
     ]
-    assert parse_squeue("5|x|COMPLETED\n", with_reason=False) == [
+    assert parse_squeue("5|COMPLETED|x\n", with_reason=False) == [
         QueueRow("5", "x", "COMPLETED")
     ]
 
 
 @pytest.mark.parametrize(
     "line",
-    ["100 sls-x PENDING", "x|sls-a|PENDING|r", "100|sls-a|pending|r", "100|R"],
+    ["100 sls-x PENDING", "x|PENDING|r|sls-a", "100|pending|r|sls-a", "100|R|sls-a"],
 )
 def test_unparseable_squeue_lines_fail_the_poll(line: str) -> None:
-    """B3: a line that does not have the requested shape fails the whole
-    poll (fail closed); it is never skipped."""
+    """B3: a line that could be one of the plugin's workers and does not
+    have the requested shape fails the whole poll (fail closed)."""
     with pytest.raises(ParseError):
-        parse_squeue(f"101|sls-a-1|RUNNING|None\n{line}\n", with_reason=True)
+        parse_squeue(f"101|RUNNING|None|sls-a-1\n{line}\n", with_reason=True)
 
     def runner(argv: Sequence[str], stdin: str | None, timeout: float) -> CmdResult:
         return _ok(argv, line + "\n")
@@ -60,6 +61,29 @@ def test_unparseable_squeue_lines_fail_the_poll(line: str) -> None:
     rows, result = SlurmCli(5, runner).squeue_me()
     assert rows is None
     assert not result.ok
+
+
+def test_foreign_odd_lines_do_not_fail_the_poll() -> None:
+    """R2-6: another job's name with a newline or non-UTF-8 bytes does not
+    stall the poll; a listing that is all garbage still fails."""
+    text = "100|RUNNING|None|sls-x-1\n101|PENDING|Priority|two\nlines\n"
+    assert [r.job_id for r in parse_squeue(text, with_reason=True)] == ["100", "101"]
+    with pytest.raises(ParseError):
+        parse_squeue("garbage\n", with_reason=True)
+
+
+def test_non_utf8_squeue_output_is_read(tmp_path: Path) -> None:
+    """R2-6: the commands' output is decoded leniently."""
+    squeue = tmp_path / "squeue"
+    squeue.write_bytes(
+        b"#!/bin/sh\n"
+        b"printf '100|RUNNING|None|sls-x\\n101|PENDING|Priority|caf\\351\\n'\n"
+    )
+    squeue.chmod(0o755)
+    result = run_command([str(squeue)], None, 10)
+    assert result.ok
+    rows = parse_squeue(result.stdout, with_reason=True)
+    assert [r.job_id for r in rows] == ["100", "101"]
 
 
 def test_slurm_env_drops_overrides() -> None:
@@ -138,7 +162,7 @@ def test_commands_and_options() -> None:
         if argv[0] == "sbatch":
             return _ok(argv, "77\n")
         if argv[0] == "squeue" and "-t" in argv:
-            return _ok(argv, "77|sls-x-1|COMPLETED\n78|other|RUNNING\n")
+            return _ok(argv, "77|COMPLETED|sls-x-1\n78|RUNNING|other\n")
         return _ok(argv)
 
     cli = SlurmCli(5, runner)
@@ -146,7 +170,7 @@ def test_commands_and_options() -> None:
     assert job_id == "77"
     assert calls[-1] == (("sbatch", "--parsable"), "#!/bin/bash\n")
     cli.squeue_me()
-    assert last(cli) == ("squeue", "--me", "--noheader", "-o", "%i|%j|%T|%r")
+    assert last(cli) == ("squeue", "--me", "--noheader", "-o", "%i|%T|%r|%j")
     rows, _ = cli.squeue_all_names(["sls-x-1"])
     assert rows == [QueueRow("77", "sls-x-1", "COMPLETED")]
     assert "--name=sls-x-1" in last(cli)
@@ -230,8 +254,8 @@ def test_existence_checks_are_batched() -> None:
     def runner(argv: Sequence[str], stdin: str | None, timeout: float) -> CmdResult:
         calls.append(tuple(argv))
         if argv[0] == "squeue":
-            return _ok(argv, "5|w-2|PENDING\n")
-        return _ok(argv, "6|w-3|COMPLETED|0:0\n")
+            return _ok(argv, "5|PENDING|sls-w-2\n")
+        return _ok(argv, "6|sls-w-3|COMPLETED|0:0\n")
 
     asked: list[str] = []
 
@@ -239,15 +263,15 @@ def test_existence_checks_are_batched() -> None:
         asked.append(name)
         return False
 
-    query = ExistenceQuery(["w-1", "w-2", "w-3"], 0.0, manifest)
+    query = ExistenceQuery(["sls-w-1", "sls-w-2", "sls-w-3"], 0.0, manifest)
     verdicts = query.run(SlurmCli(5, runner))
     # One squeue -t all and one sacct --name=a,b,c for all workers (W8).
     assert [c[0] for c in calls] == ["squeue", "sacct"]
-    assert "--name=w-1,w-2,w-3" in calls[0]
-    assert verdicts["w-1"].kind is Existence.NOT_FOUND
-    assert verdicts["w-2"].kind is Existence.RUNNING
-    assert verdicts["w-2"].job_id == "5"
-    assert verdicts["w-3"].kind is Existence.ENDED
-    assert verdicts["w-3"].job_id == "6"
+    assert "--name=sls-w-1,sls-w-2,sls-w-3" in calls[0]
+    assert verdicts["sls-w-1"].kind is Existence.NOT_FOUND
+    assert verdicts["sls-w-2"].kind is Existence.RUNNING
+    assert verdicts["sls-w-2"].job_id == "5"
+    assert verdicts["sls-w-3"].kind is Existence.ENDED
+    assert verdicts["sls-w-3"].job_id == "6"
     # B5: the manifest is looked at only for names squeue answered without.
-    assert asked == ["w-1", "w-3"]
+    assert asked == ["sls-w-1", "sls-w-3"]
