@@ -221,20 +221,40 @@ fn import_history(state_dir: &Path, dry_run: bool, files: &[PathBuf]) -> ExitCod
 }
 
 /// The runs with an `end` line in `runs/active.jsonl`.
-fn ended_runs(state_dir: &Path) -> std::io::Result<Vec<sls_schema::RunId>> {
+fn ended_runs(state_dir: &Path) -> std::io::Result<Vec<(sls_schema::RunId, f64)>> {
     use sls_schema::index::{ActiveEvent, ActiveLine};
     let bytes = match std::fs::read(state_dir.join("runs").join("active.jsonl")) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let mut ended = Vec::new();
+    let mut ended: Vec<(sls_schema::RunId, f64)> = Vec::new();
     for line in sls_schema::jsonl::read_self_describing::<ActiveLine>(&bytes).lines {
-        if line.event == ActiveEvent::End && !ended.contains(&line.run_id) {
-            ended.push(line.run_id);
+        if line.event == ActiveEvent::End && !ended.iter().any(|(r, _)| *r == line.run_id) {
+            ended.push((line.run_id, line.at));
         }
     }
     Ok(ended)
+}
+
+/// Runs that ended this long before a rule's last compaction are already
+/// merged (or had no records) and are not looked at again (P7R5-5); the
+/// margin covers clocks of different hosts.
+const ENDED_MARGIN_S: f64 = 86_400.0;
+
+/// The ended runs a rule's compaction looks at: those that ended after
+/// its last completed compaction (minus the margin); all of them if there
+/// is no pointer or it names obsolete files (an interrupted compaction).
+fn recent_ended(dir: &Path, ended: &[(sls_schema::RunId, f64)]) -> Vec<sls_schema::RunId> {
+    let cutoff = match sls_predict::store::read_pointer(dir) {
+        Ok(Some(p)) if p.obsolete.is_empty() => p.written_at - ENDED_MARGIN_S,
+        _ => f64::NEG_INFINITY,
+    };
+    ended
+        .iter()
+        .filter(|(_, at)| *at > cutoff)
+        .map(|(r, _)| r.clone())
+        .collect()
 }
 
 /// `compact`: compacts each rule's history (the caller holds the locks).
@@ -259,13 +279,6 @@ fn compact(state_dir: &Path, writer: &str, rules: &[String]) -> ExitCode {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64();
-    // The compaction logs of ended runs (left when a run died during its
-    // compaction, or kept for its errors), by name (P7R2-8).
-    for run in &ended {
-        if *run != writer {
-            let _ = std::fs::remove_file(state_dir.join("runs").join(format!("{run}.compact.log")));
-        }
-    }
     let mut ok = true;
     for rule in rules {
         if !sls_predict::import::is_rule_dir_name(rule) {
@@ -277,7 +290,8 @@ fn compact(state_dir: &Path, writer: &str, rules: &[String]) -> ExitCode {
         if !dir.is_dir() {
             continue;
         }
-        match sls_predict::store::compact(&dir, rule, &ended, &writer, now) {
+        let recent = recent_ended(&dir, &ended);
+        match sls_predict::store::compact(&dir, rule, &recent, &writer, now) {
             Ok(report) => {
                 if let Some(name) = &report.written {
                     println!(
