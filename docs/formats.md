@@ -75,7 +75,7 @@ One observation per line, every line enveloped, so files merge by concatenation.
 How `sls-predict` reads the measurements (writers, P6, must record them so): `ok` — both exact; `time_limit` — time > max(`wall_s`, `time_limit_s`), memory > `peak_rss_bytes`; `mem_limit` — memory > max(`peak_rss_bytes`, `mem_limit_bytes`), time > `wall_s`; `oom_killed` (kernel kill, plan §3.4) — memory > max(peak, limit) only if `peak_rss_bytes` ≥ the run's own `mem_limit_bytes`, otherwise no memory information, and time > `wall_s`; `interrupted` — both above the measured values; `error` — not used (only `overhead_s` counts). So `mem_limit_bytes` must be the limit the run actually had, and `at` must be the time the run ended (a kill is resolved by a later successful run of the same cell).
 
 ### `compacted.json` (`sls-history-compacted`)
-`rule`, `files` (names in `history/<rule>/`, no `/`), `obsolete` (earlier compacted files the next compaction deletes; disjoint from `files`), `written_at`, `written_by`.
+`rule`, `files` (names in `history/<rule>/`, no `/`), `obsolete` (earlier compacted files the next compaction deletes; disjoint from `files`), `written_at`, `written_by`. When `obsolete` is empty, `written_at` is the time of the last compaction that merged run files (`import-history` carries it over; 0 if there was none): compaction looks only at runs that ended after it, minus a day.
 
 So that a crash cannot leak a compacted file, a compactor first updates the pointer to list the file it is about to write under `obsolete` (write + rename), then writes the file, then moves it to `files` in the next pointer update. A file that a crashed compactor left behind is thus always named in `obsolete` and deleted by the next compaction.
 

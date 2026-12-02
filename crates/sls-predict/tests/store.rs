@@ -446,3 +446,23 @@ fn compaction_without_new_runs_only_cleans_up() {
     assert!(d.join(sls_predict::store::model_tmp_name(&live)).exists());
     assert_eq!(fs::read(d.join(COMPACTED_POINTER)).unwrap(), before);
 }
+
+/// P7R6-3: an import merges no run files, so the pointer keeps the time of
+/// the last merging compaction (0 without one): compaction still looks at
+/// the runs that ended before the import.
+#[test]
+fn import_keeps_the_time_of_the_last_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let r = record(0, &[("a", "x")], None, "v1", 1.0, 2.0, 1 << 20);
+    let w = RunId::from_parts(1_900_000_000, 1);
+    sls_predict::store::add_compacted_file(d, "r", "imported-a", std::slice::from_ref(&r), &w, 5.0)
+        .unwrap();
+    assert_eq!(read_pointer(d).unwrap().unwrap().written_at, 0.0);
+    let run = RunId::from_parts(1_800_000_000, 7);
+    write_records(&d.join(run_file_name(&run)), &[of_run(&r, &run, 0)], false);
+    compact(d, "r", std::slice::from_ref(&run), &w, 100.0).unwrap();
+    assert_eq!(read_pointer(d).unwrap().unwrap().written_at, 100.0);
+    sls_predict::store::add_compacted_file(d, "r", "imported-b", &[r], &w, 200.0).unwrap();
+    assert_eq!(read_pointer(d).unwrap().unwrap().written_at, 100.0);
+}

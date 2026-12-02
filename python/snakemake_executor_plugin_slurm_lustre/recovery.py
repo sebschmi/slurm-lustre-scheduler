@@ -425,13 +425,13 @@ def acquire_claim(
     claim: Claim,
     alive: Callable[[Claim], bool],
     now: Callable[[], float] = time.time,
-    remove_stale: bool = False,
 ) -> Path | None:
     """Takes the claim ``<base>.<n>`` at the first free ``n`` after checking
     that every existing lower claim is stale. Returns its path, or None if
-    a live claim exists (busy). With ``remove_stale`` (only for a caller
-    that also holds a coherent flock, so no other claimant races it), a
-    stale claim is deleted and its number taken (review P7R4-7)."""
+    a live claim exists (busy). Stale claims are skipped, never deleted
+    (review P7R6-1: a deletion leaves a gap that a later claimant could
+    take below a live claim); those of a recovered run go with its `end`.
+    """
     text = to_canonical(claim) + "\n"
     for n in range(1, MAX_CLAIMS + 1):
         path = base.with_name(f"{base.name}.{n}")
@@ -459,12 +459,6 @@ def acquire_claim(
             return _verified(base, n, path, claim, alive)
         if alive(existing):
             return None
-        if remove_stale:
-            # Deleted, but its number is not taken: claims above are still
-            # contended, and the upward check of every new claim resolves
-            # a claim taken at a lower, freed number (review P7R5-2).
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(path)
     # Every claim number is taken by a stale claim: never "busy" (that
     # would skip the run): an error, which fails safe (review P7R4-7).
     raise OSError(errno.EMLINK, f"{MAX_CLAIMS} stale claims at {base}.<n>")
@@ -889,7 +883,11 @@ class Recovery:
         key = ("orphan-unclaimed", str(run_id))
         if key not in self.engine.conflicts:
             self._block(key)
-        self.engine.host.error(
+        # A locked index of a dead run is usually a brief race with another
+        # run's liveness probe or claim (P7R5-3): a warning (P7R6-6).
+        transient = isinstance(error, OSError) and error.errno == errno.EAGAIN
+        log = self.engine.host.warning if transient else self.engine.host.error
+        log(
             f"slurm-lustre: cannot check or recover run {run_id} "
             f"({type(error).__name__}: {error}). Its workers may still run, so "
             "no job starts until it is recovered (tried again at every poll "
@@ -1072,7 +1070,9 @@ class Recovery:
                 existing.claimant != self.run_id and self._claimant_alive(existing)
             ):
                 return True
-        return True
+        # Every number holds a stale claim (review P7R6-4): no live claim;
+        # the flock then fails safe.
+        return False
 
     def _claim_record(
         self, purpose: Literal["recovery", "compaction"], target: str
@@ -1885,7 +1885,6 @@ class Recovery:
                     directory / COMPACTION_LOCK,
                     self._claim_record("compaction", rule),
                     self._claimant_alive,
-                    remove_stale=self.mode == "flock",
                 )
                 if claim is None:
                     os.close(fd)
@@ -1999,7 +1998,7 @@ class Recovery:
         """Whether a dead run's recovery or `end` line is still pending: then
         this run does not end cleanly, so a later run recovers it together
         with the dead run (review P7R5-4)."""
-        return bool(self.unclaimed or self.unended)
+        return bool(self.unclaimed or self.unended or self.claims)
 
     def shutdown(self) -> None:
         """Waits for the compaction child (it holds the rule locks); gives
