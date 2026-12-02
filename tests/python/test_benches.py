@@ -67,7 +67,7 @@ def test_main_process_throughput_tiny(tmp_path: Path) -> None:
     assert result["workers"] >= 1
 
 
-def _bench(tmp_path: Path, *extra: str) -> "subprocess.Popen[bytes]":
+def _bench(tmp_path: Path, jobs: int, *extra: str) -> "subprocess.Popen[bytes]":
     """Starts the throughput bench as its own process (fake Slurm), with
     SIGINT ignored as in a non-interactive background shell (P8R4-7)."""
     return subprocess.Popen(
@@ -77,7 +77,7 @@ def _bench(tmp_path: Path, *extra: str) -> "subprocess.Popen[bytes]":
             "--workdir",
             str(tmp_path / "wf"),
             "--jobs",
-            "20000",
+            str(jobs),
             "--json",
             str(tmp_path / "result.json"),
             *extra,
@@ -88,29 +88,49 @@ def _bench(tmp_path: Path, *extra: str) -> "subprocess.Popen[bytes]":
     )
 
 
-def _stopped_cleanly(tmp_path: Path) -> dict[str, Any]:
+TERMINATING = "Terminating processes on user request"
+
+
+def _log(tmp_path: Path) -> str:
+    path = tmp_path / "wf" / "snakemake.log"
+    return path.read_text(errors="replace") if path.exists() else ""
+
+
+def _wait_for(proc: "subprocess.Popen[bytes]", tmp_path: Path, text: str) -> None:
+    """Waits until the bench's Snakemake log contains ``text``."""
+    deadline = time.monotonic() + 180
+    while text not in _log(tmp_path):
+        assert proc.poll() is None, _log(tmp_path)[-2000:]
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def _result(tmp_path: Path, jobs: int) -> dict[str, Any]:
     result: dict[str, Any] = json.loads((tmp_path / "result.json").read_text())
-    log = (tmp_path / "wf" / "snakemake.log").read_text()
-    # Snakemake got SIGINT, not SIGKILL: it terminated on user request (and
-    # cancelled its workers), or, if the SIGINT came while it was still
-    # building the DAG (a slow machine), it stopped with KeyboardInterrupt.
-    assert (
-        "Terminating processes on user request" in log or "KeyboardInterrupt" in log
-    ), log[-2000:]
-    assert result["finished_jobs"] < 20001
+    assert result["finished_jobs"] < jobs + 1
     return result
 
 
 def test_main_process_throughput_timeout_stops_snakemake(tmp_path: Path) -> None:
-    """P8R4-7: at the timeout Snakemake gets SIGINT even though the bench
-    was started with SIGINT ignored, and the result is written."""
+    """P8R4-7, P8R6-4: at the timeout, during the hand-over, Snakemake gets
+    SIGINT although the bench was started with SIGINT ignored; it
+    terminates on user request (cancelling its workers), and the result is
+    written."""
     if not wheel_installed():
         pytest.skip("needs the installed wheel's binary")
-    proc = _bench(tmp_path, "--timeout", "8")
-    assert proc.wait(120) == 1
-    result = _stopped_cleanly(tmp_path)
+    proc = _bench(tmp_path, 3000, "--timeout", "15")
+    assert proc.wait(180) == 1
+    result = _result(tmp_path, 3000)
     assert result["timed_out"] is True
     assert result["interrupted"] is False
+    assert result["killed"] is False
+    log = _log(tmp_path)
+    if "Execute" in log.split(TERMINATING)[0] or TERMINATING in log:
+        assert TERMINATING in log, log[-2000:]
+    else:
+        # A very slow machine: the timeout came while Snakemake was still
+        # building the DAG; a SIGINT then stops it with KeyboardInterrupt.
+        assert "KeyboardInterrupt" in log, log[-2000:]
 
 
 def test_main_process_throughput_ctrl_c_stops_snakemake(tmp_path: Path) -> None:
@@ -118,15 +138,33 @@ def test_main_process_throughput_ctrl_c_stops_snakemake(tmp_path: Path) -> None:
     its own session) is passed on, and the result is written."""
     if not wheel_installed():
         pytest.skip("needs the installed wheel's binary")
-    proc = _bench(tmp_path, "--timeout", "600")
-    log = tmp_path / "wf" / "snakemake.log"
-    deadline = time.monotonic() + 120
-    while not (log.exists() and "Execute" in log.read_text(errors="replace")):
-        assert proc.poll() is None
-        assert time.monotonic() < deadline
-        time.sleep(0.2)
+    proc = _bench(tmp_path, 20000, "--timeout", "600")
+    _wait_for(proc, tmp_path, "Execute")
     proc.send_signal(signal.SIGINT)
     assert proc.wait(120) == 1
-    result = _stopped_cleanly(tmp_path)
+    result = _result(tmp_path, 20000)
     assert result["interrupted"] is True
     assert result["timed_out"] is False
+    assert result["killed"] is False
+    assert TERMINATING in _log(tmp_path)
+
+
+def test_main_process_throughput_ctrl_c_while_stopping_kills(tmp_path: Path) -> None:
+    """P8R6-2/-3: a Ctrl-C while the bench is already stopping (here after
+    its timeout) counts as the second one: Snakemake is SIGKILLed, and the
+    result is still written, with ``killed``."""
+    if not wheel_installed():
+        pytest.skip("needs the installed wheel's binary")
+    # Sent as soon as Snakemake logs that it terminates: its shutdown (the
+    # plugin cancels its workers) takes a second or two even here.
+    proc = _bench(tmp_path, 20000, "--timeout", "15")
+    _wait_for(proc, tmp_path, TERMINATING)
+    if proc.poll() is not None:
+        pytest.skip("the bench ended before the Ctrl-C could be sent")
+    proc.send_signal(signal.SIGINT)
+    assert proc.wait(120) == 1
+    result = _result(tmp_path, 20000)
+    assert result["timed_out"] is True
+    assert result["interrupted"] is True
+    assert result["killed"] is True
+    assert result["returncode"] == -signal.SIGKILL
