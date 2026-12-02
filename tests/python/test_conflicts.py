@@ -129,3 +129,15 @@ def test_summary_lists_possible_local_conflicts() -> None:
     ]
     found = local_conflicts(local, remote)
     assert found == {("/w/r/a", "merge"): 1}
+
+
+def test_local_conflicts_scale_linearly() -> None:
+    """R2-7: no local job, no work; many remote jobs, one lookup each."""
+    import time
+
+    remote = [(i, dirs(out=[f"/w/r/{i}/x"], inp=[f"/w/in/{i}"])) for i in range(50_000)]
+    assert local_conflicts([], remote) == {}
+    start = time.monotonic()
+    found = local_conflicts([("merge", dirs(inp=["/w/r/7/x"]), frozenset())], remote)
+    assert time.monotonic() - start < 5
+    assert found == {("/w/r/7", "merge"): 1}

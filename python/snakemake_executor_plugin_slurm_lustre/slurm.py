@@ -7,7 +7,7 @@ user's terminal does not kill it midway, R2) and has a timeout
 The plugin uses:
 
 - ``sbatch --parsable`` with the job script on stdin;
-- one ``squeue --me --noheader -o '%i|%j|%T|%r'`` per poll, filtered in the
+- one ``squeue --me --noheader -o '%i|%T|%r|%j'`` per poll, filtered in the
   plugin by name (R1);
 - ``squeue --me -t all`` and ``sacct --name ... -P`` for the existence check
   (V1); ``sacct --jobs ... -P`` for diagnostics. sacct's fixed-width output
@@ -114,6 +114,8 @@ def run_command(argv: Sequence[str], stdin: str | None, timeout: float) -> CmdRe
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            # Other jobs' names need not be UTF-8 (R2-6).
+            errors="replace",
             start_new_session=True,
             close_fds=True,
             env=slurm_env(),
@@ -159,28 +161,37 @@ class ParseError(ValueError):
 _STATE = re.compile(r"^[A-Z_]+$")
 
 
-def parse_squeue(text: str, with_reason: bool) -> list[QueueRow]:
-    """Parses ``%i|%j|%T[|%r]`` lines.
+#: Every worker name starts with this (``sls-<run-id>-<seq>``).
+WORKER_PREFIX = "sls-"
 
-    Fails closed (#17 B3): any non-empty line that does not have this shape
-    (a numeric id, a state word) raises :class:`ParseError`, so a garbled
-    listing is a failed poll and never "the job is not listed". A job name
-    may contain ``|`` (another job of the user): the fields around it are
-    taken from both ends."""
+
+def parse_squeue(text: str, with_reason: bool) -> list[QueueRow]:
+    """Parses ``%i|%T|%r|%j`` (or ``%i|%T|%j``) lines: the job name last,
+    so a name containing ``|`` stays in one field.
+
+    Fails closed (#17 B3, R2-6): a line that does not parse (a numeric id,
+    a state word) raises :class:`ParseError` when it could be one of the
+    plugin's workers (it contains ``sls-``) or when no line of a non-empty
+    listing parses, so a garbled listing is a failed poll and never "the
+    job is not listed". An odd line of another job of the user (e.g. a
+    newline in its name) is skipped."""
     rows = []
-    tail = 2 if with_reason else 1
-    for line in text.splitlines():
-        if not line.strip():
+    head = 3 if with_reason else 2
+    lines = [line for line in text.splitlines() if line.strip()]
+    for line in lines:
+        parts = line.strip().split("|", head)
+        if (
+            len(parts) <= head
+            or not parts[0].split("_")[0].isdigit()
+            or not _STATE.match(parts[1])
+        ):
+            if WORKER_PREFIX in line:
+                raise ParseError(f"unexpected squeue line {line!r}")
             continue
-        parts = line.strip().split("|")
-        if len(parts) < 2 + tail:
-            raise ParseError(f"unexpected squeue line {line!r}")
-        job_id, state = parts[0], parts[-tail]
-        name = "|".join(parts[1:-tail])
-        if not job_id.split("_")[0].isdigit() or not _STATE.match(state):
-            raise ParseError(f"unexpected squeue line {line!r}")
-        reason = parts[-1] if with_reason else ""
-        rows.append(QueueRow(job_id, name, state, reason))
+        reason = parts[2] if with_reason else ""
+        rows.append(QueueRow(parts[0], parts[head], parts[1], reason))
+    if lines and not rows:
+        raise ParseError(f"no squeue line could be read: {lines[0]!r}")
     return rows
 
 
@@ -244,7 +255,7 @@ class SlurmCli:
 
     def squeue_me(self) -> tuple[list[QueueRow] | None, CmdResult]:
         """All of the user's jobs in the default listing (not ended)."""
-        result = self._run(["squeue", "--me", "--noheader", "-o", "%i|%j|%T|%r"])
+        result = self._run(["squeue", "--me", "--noheader", "-o", "%i|%T|%r|%j"])
         if not result.ok:
             return None, result
         try:
@@ -265,7 +276,7 @@ class SlurmCli:
                 "all",
                 "--noheader",
                 "-o",
-                "%i|%j|%T",
+                "%i|%T|%j",
                 f"--name={','.join(names)}",
             ]
         )
