@@ -121,6 +121,7 @@ from .formats import (
     RunIndexLine,
     RunIndexSubmitted,
     RunIndexSubmitting,
+    RunIndexWorkerCancelled,
     SlurmJobId,
     TaskPaths,
     WorkerName,
@@ -158,6 +159,13 @@ FOREIGN_SILENCE_S = 900.0
 #: A claim file that cannot be parsed counts as live while it is this young
 #: (its writer may be on another node with a slow file system).
 UNREADABLE_CLAIM_GRACE_S = 60.0
+#: Polls at which the claim of a run that could not be checked (an I/O
+#: error) is tried again before the run stops (review P7R2-3).
+UNCLAIMED_RETRIES = 10
+#: errno values of a file system without flock support at all.
+FLOCK_UNSUPPORTED = frozenset(
+    {errno.ENOSYS, errno.ENOLCK, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EINVAL}
+)
 #: The highest claim number tried.
 MAX_CLAIMS = 1000
 #: How long ``shutdown`` waits for a compaction child.
@@ -219,13 +227,17 @@ def process_state(
     return ProcessState.ALIVE if started == who.pid_start_ticks else ProcessState.DEAD
 
 
-def try_flock(fd: int) -> bool:
-    """``flock(LOCK_EX|LOCK_NB)``: False if another holder has it."""
+def try_flock(fd: int, optional: bool = False) -> bool:
+    """``flock(LOCK_EX|LOCK_NB)``: False if another holder has it. With
+    ``optional`` (heartbeat mode, where the claim files exclude), a file
+    system without flock support counts as acquired (review P7R2-1)."""
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as e:
         if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
             return False
+        if optional and e.errno in FLOCK_UNSUPPORTED:
+            return True
         raise
     return True
 
@@ -614,6 +626,11 @@ class Recovery:
         self.by_match: dict[MatchKey, list[Any]] = {}
         #: Task ids to remove from plan --serve in one request (P7-7).
         self.removals: list[Any] = []
+        #: Runs that could not be checked (I/O error): attempts so far and
+        #: the `/` conflict key that blocks every job meanwhile (P7R2-3).
+        self.unclaimed: dict[RunId, int] = {}
+        #: Blocking `/` keys held until these orphans are gone (P7R2-3).
+        self.blocks: dict[Hashable, set[tuple[str, int]]] = {}
 
     @property
     def run_id(self) -> RunId:
@@ -642,12 +659,9 @@ class Recovery:
                 try:
                     got = self._claim(run_id)
                 except OSError as e:
-                    # Review P7-9: one unreadable run never stops the start;
-                    # it stays open and a later run tries again.
-                    self.engine.host.warning(
-                        f"slurm-lustre: cannot check run {run_id} for recovery "
-                        f"({e}); it is left alone."
-                    )
+                    # Review P7-9, P7R2-3: an I/O error never stops the start,
+                    # but the run may have live workers: fail safe.
+                    self._unclaimed(run_id, e)
                     continue
                 if got is not None:
                     claimed.append(got)
@@ -711,8 +725,9 @@ class Recovery:
                 view.close()
                 return None
             reason = "its process is gone"
+            optional = self.mode == "heartbeat"
             if header.liveness == "flock":
-                if not try_flock(view.fd):
+                if not try_flock(view.fd, optional):
                     view.close()
                     return None
                 if (
@@ -742,7 +757,7 @@ class Recovery:
                         view.close()
                         return None
                     reason = f"it has been silent for {silent:.0f} s"
-                if not try_flock(view.fd):
+                if not try_flock(view.fd, optional):
                     view.close()
                     return None
             claim_file = None
@@ -766,6 +781,84 @@ class Recovery:
         except BaseException:
             view.close()
             raise
+
+    def _unclaimed(self, run_id: RunId, error: OSError) -> None:
+        """A run that could not be checked (review P7R2-3): its workers may
+        be running any job, so every new job waits (a quiet conflict entry
+        writing ``/``) while the claim is tried again at every poll."""
+        self.unclaimed[run_id] = 0
+        self._block(("orphan-unclaimed", str(run_id)))
+        self.engine.host.error(
+            f"slurm-lustre: cannot check run {run_id} for recovery ({error}). "
+            "Its workers may still run, so no job starts until it can be "
+            f"checked (tried again at every poll, at most {UNCLAIMED_RETRIES} "
+            "times)."
+        )
+
+    def _block(self, key: Hashable) -> None:
+        self.engine.conflicts.add(
+            key, JobDirs(write_trees=frozenset({"/"})), quiet=True
+        )
+
+    def _retry_unclaimed(self) -> None:
+        for run_id in list(self.unclaimed):
+            key = ("orphan-unclaimed", str(run_id))
+            try:
+                got = self._claim(run_id)
+            except OSError as e:
+                self.unclaimed[run_id] += 1
+                if self.unclaimed[run_id] >= UNCLAIMED_RETRIES:
+                    del self.unclaimed[run_id]
+                    reason = (
+                        f"run {run_id} of this state dir could not be checked for "
+                        f"recovery {UNCLAIMED_RETRIES} times ({e})"
+                    )
+                    self.engine.host.error(
+                        f"slurm-lustre: {reason}; no more jobs are started (its "
+                        "workers may run the same jobs). Check the state dir "
+                        "and restart."
+                    )
+                    self.engine.predicted_stop = reason
+                continue
+            del self.unclaimed[run_id]
+            if got is None:
+                # Alive, or another run recovers it.
+                self._release_keys([key])
+                continue
+            before = set(self.orphans)
+            try:
+                if got.view.run_id in set(open_runs(read_active(self.state))):
+                    self._recover([got])
+                    if not self.engine.index_failed:
+                        self._end(got)
+            except Exception as e:
+                self.engine.host.error(
+                    f"slurm-lustre: recovery of run {got.view.run_id} failed "
+                    f"({type(e).__name__}: {e}); it is recovered again by a "
+                    "later run."
+                )
+            finally:
+                self._release(got)
+            new = set(self.orphans) - before
+            if new:
+                # The jobs drained meanwhile are older than the orphans'
+                # entries, so `/` blocks them until those orphans are gone.
+                self.blocks[key] = new
+            else:
+                self._release_keys([key])
+
+    def _release_keys(self, keys: Iterable[Hashable]) -> None:
+        """Removes conflict keys of orphans (as Engine._leave_conflicts) and
+        releases the jobs they blocked (R4 first)."""
+        released: list[Any] = []
+        for key in keys:
+            for other_key in self.engine.conflicts.remove(key):
+                other = self.engine.entries.get(other_key)
+                if other is not None and other.blocked:
+                    other.blocked = False
+                    other.unblock_pending = True
+                released.append(other_key)
+        self._release_blocked(released)
 
     def _claim_record(
         self, purpose: Literal["recovery", "compaction"], target: str
@@ -952,7 +1045,9 @@ class Recovery:
     # ------------------------------------------------------------------
     # Adopting, checking, collecting.
 
-    def _adopt(self, o: Orphan, status: OrphanStatus = "adopted") -> None:
+    def _adopt(
+        self, o: Orphan, status: OrphanStatus = "adopted", live: bool = True
+    ) -> None:
         """Appends ``adopted`` to this run's index; the tasks enter the
         conflict map (they block overlapping new jobs)."""
         o.status = status
@@ -974,33 +1069,39 @@ class Recovery:
                 t.logs,
                 ((x.path, x.is_directory) for x in t.inputs),
             )
-            self.engine.conflicts.add(key, dirs)
+            self.engine.conflicts.add(key, dirs, quiet=True)
             o.keys.append(key)
         if o.unreadable:
-            self._block_everything(o)
+            self._block_everything(o, live)
         self.orphans[(str(o.run_id), o.seq)] = o
         self.engine.adopted_names.add(str(o.name))
-        self._count("adopted" if status == "adopted" else "adopted (unknown)")
+        if live:
+            self._count("adopted" if status == "adopted" else "adopted (unknown)")
 
-    def _block_everything(self, o: Orphan) -> None:
+    def _block_everything(self, o: Orphan, live: bool) -> None:
         """Review P7-2 (fail safe): a live orphan whose tasks are unknown
         could be running any job. It enters the conflict map as a writer of
         the whole tree ``/``, so every new job waits until it has left the
         queue, and it is cancelled (its results could never be matched).
         Then it is collected without tasks and the jobs run here."""
         key = ("orphan-unknown", str(o.run_id), o.seq)
-        self.engine.conflicts.add(key, JobDirs(write_trees=frozenset({"/"})))
+        self._block(key)
         o.keys.append(key)
+        if not live:
+            # An ended orphan collected again (manifest retry): it only
+            # blocks until then (review P7R2-5).
+            return
         self.engine.host.error(
             f"slurm-lustre: worker {o.name} of a dead run is still in Slurm, but "
             f"its task list {self.state.tasks_json(o.run_id, o.seq)} cannot be "
-            "read, so its jobs are unknown: it is cancelled, and no job is "
-            "started until it has left the queue."
+            "read, so its jobs are unknown: it is cancelled (and cancelled again "
+            "every minute while it is listed), and no job is started until it "
+            "has left the queue."
         )
-        if o.job_id is not None:
-            self.engine.slurm.scancel_ids([o.job_id])
-        else:
-            self.engine.slurm.scancel_name(o.name)
+        # Review P7R2-2: the fatal re-cancel path repeats the scancel.
+        w = self._pending_state(o)
+        w.fatal_reason = "unreadable task list"
+        self.engine._scancel_workers([w], self.now())
 
     def _existence_check(self, orphans: list[Orphan]) -> None:
         for o in orphans:
@@ -1080,18 +1181,17 @@ class Recovery:
         o.match_keys = []
         if not self.orphans:
             self.by_match.clear()
-        for key in o.keys:
-            # As Engine._leave_conflicts: the released jobs' flags are
-            # cleared at once, plan --serve is told by _unblock.
-            for other_key in self.engine.conflicts.remove(key):
-                other = self.engine.entries.get(other_key)
-                if other is not None and other.blocked:
-                    other.blocked = False
-                    other.unblock_pending = True
-                released.append(other_key)
+        keys = list(o.keys)
         o.keys = []
+        done = (str(o.run_id), o.seq)
+        for block, waiting in list(self.blocks.items()):
+            waiting.discard(done)
+            if not waiting:
+                del self.blocks[block]
+                keys.append(block)
         self._update_prefixes()
         self._release_blocked(released)
+        self._release_keys(keys)
 
     def _release_blocked(self, keys: Iterable[Any]) -> None:
         """Released jobs: those an orphan already ran are done (R4), the
@@ -1155,9 +1255,10 @@ class Recovery:
                 f"{MANIFEST_RETRIES})."
             )
             if not adopted:
-                self._adopt(o)
+                self._adopt(o, live=False)
             return
-        any_failed = False
+        # Review P7R2-4: an unreadable task list keeps the dir for debugging.
+        any_failed = o.unreadable
         records: list[HistoryRecord] = []
         for t in o.tasks:
             line = summary.tasks.get(t.task_id) if summary is not None else None
@@ -1401,6 +1502,8 @@ class Recovery:
             self.engine._scancel_workers(recancel, now)
         if unknown:
             self._existence_check(unknown)
+        if self.unclaimed:
+            self._retry_unclaimed()
 
     def _pending_state(self, o: Orphan) -> Worker:
         """The fatal-pending bookkeeping of an adopted orphan (review P7-1):
@@ -1420,20 +1523,54 @@ class Recovery:
         return o.pending
 
     def _cancel_fatal(self, cancel: list[tuple[Orphan, Worker]], now: float) -> None:
-        """A1 for adopted orphans: logged and cancelled like an own worker;
-        once it has left the queue it is collected (its tasks did not run)
-        and the jobs it blocked run here."""
-        for o, _ in cancel:
-            jobs = "; ".join(
+        """A1 for adopted orphans: logged (with everything to trace a wrong
+        cancel, as Engine._cancel_fatal) and cancelled; once it has left
+        the queue it is collected (its tasks did not run) and the jobs it
+        blocked run here. Its ``worker_cancelled`` line names its run."""
+        engine = self.engine
+        ids = [w.job_id for _, w in cancel if w.job_id is not None]
+        acct: dict[str, str] = {}
+        if ids:
+            rows, _ = engine.slurm.sacct_ids(ids)
+            for row in rows or []:
+                acct[row.job_id] = f"{row.state} (reason {row.reason or 'none'})"
+        for o, w in cancel:
+            reason = w.fatal_candidate or ""
+            w.fatal_reason = reason
+            sacct = acct.get(w.job_id or "")
+            jobs = [
                 f"rule {t.rule}, outputs {', '.join(x.path for x in t.outputs)}"
                 for t in o.tasks
+            ]
+            engine.host.error(
+                f"slurm-lustre: cancelling worker {o.name} of the dead run "
+                f"{o.run_id} (Slurm job {w.job_id or 'unknown'}): squeue reports "
+                f"the pending reason {reason!r} (setting fatal_pending_reasons), "
+                f"which is taken to never resolve. sacct: {sacct or 'not available'}. "
+                f"The reason was seen from {time.ctime(w.fatal_first_seen)} to "
+                f"{time.ctime(w.fatal_last_seen)} ({w.fatal_polls} polls). Its "
+                f"tasks ({len(jobs)}): {'; '.join(jobs) or '-'}. They did not run; "
+                "the jobs it blocked run here once it has left the queue."
             )
-            self.engine.host.error(
-                f"slurm-lustre: worker {o.name} of the dead run {o.run_id} is "
-                f"cancelled (fatal pending reason, below); its tasks: {jobs or '-'}. "
-                "The jobs it blocked run here once it has left the queue."
+            engine._index(
+                RunIndexWorkerCancelled(
+                    at=now,
+                    seq=o.seq,
+                    worker=o.name,
+                    slurm_job_id=SlurmJobId(w.job_id) if w.job_id else None,
+                    reason=reason,
+                    sacct=sacct,
+                    submitted_at=w.submitted_at,
+                    first_seen_at=w.fatal_first_seen,
+                    last_seen_at=w.fatal_last_seen,
+                    jobs=jobs,
+                    run_id=o.run_id,
+                )
             )
-        self.engine._cancel_fatal([w for _, w in cancel], now)
+            with contextlib.suppress(OSError):
+                tombstone(o.dir)
+                o.tombstoned = True
+        engine._scancel_workers([w for _, w in cancel], now)
 
     def tick(self) -> None:
         """Every cycle: finishes the background compaction once it ended."""
@@ -1457,7 +1594,7 @@ class Recovery:
             fd = -1
             try:
                 fd = os.open(directory / COMPACTION_LOCK, os.O_RDWR | os.O_CREAT, 0o644)
-                if not try_flock(fd):
+                if not try_flock(fd, self.mode == "heartbeat"):
                     os.close(fd)
                     continue
                 claim = None

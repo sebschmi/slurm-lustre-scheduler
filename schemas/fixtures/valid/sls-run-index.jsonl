@@ -11,5 +11,6 @@
 {"event":"collected","at":1764601905.25,"seq":3}
 {"event":"collected","at":1764602005.25,"seq":5,"run_id":"20261130T080000Z-fedcba9876543210"}
 {"event":"worker_cancelled","at":1764601000.25,"seq":4,"worker":"sls-20261201T143005Z-0123456789abcdef-4","slurm_job_id":"4712","reason":"BadConstraints","sacct":"PENDING (reason BadConstraints)","submitted_at":1764599465.25,"first_seen_at":1764599500.25,"last_seen_at":1764599900.25,"jobs":["rule tsalign, jobid 17, wildcards a=1,b=2"]}
+{"event":"worker_cancelled","at":1764601001.25,"seq":2,"worker":"sls-20261130T120000Z-00000000000000aa-2","slurm_job_id":"4700","reason":"PartitionConfig","submitted_at":1764500000.25,"first_seen_at":1764600000.25,"last_seen_at":1764600900.25,"jobs":["rule align, outputs /w/a/out.txt"],"run_id":"20261130T120000Z-00000000000000aa"}
 {"event":"cancelled","at":1764602105.25}
 {"event":"ended","at":1764602106.25}

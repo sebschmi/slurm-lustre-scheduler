@@ -431,7 +431,7 @@ def test_append_line_repairs_a_torn_tail(tmp_path: Path) -> None:
 def test_index_round_trip() -> None:
     data = (FIXTURES / "valid/sls-run-index.jsonl").read_bytes()
     read = f.read_with_header(f.RunIndexHeader, f.RunIndexLine, data)
-    assert len(read.lines) == 14
+    assert len(read.lines) == 15
     text = "".join(f.to_canonical(r) + "\n" for r in [read.header, *read.lines])
     assert text.encode() == data
     active = f.read_self_describing(

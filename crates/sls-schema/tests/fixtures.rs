@@ -252,7 +252,7 @@ fn append_line_repairs_a_torn_tail() {
 fn index_round_trip() {
     let bytes = read("valid/sls-run-index.jsonl");
     let index = read_with_header::<RunIndexHeader, RunIndexLine>(&bytes).unwrap();
-    assert_eq!(index.lines.len(), 14);
+    assert_eq!(index.lines.len(), 15);
     let mut text = to_canonical(index.header.as_ref().unwrap()) + "\n";
     for line in &index.lines {
         text += &(to_canonical(line) + "\n");

@@ -146,12 +146,17 @@ class _Entry:
     dirs: JobDirs
     blockers: set[int] = field(default_factory=set)
     blocking: set[int] = field(default_factory=set)
+    quiet: bool = False
 
 
 @dataclass(frozen=True)
 class Conflict:
     dir: str
     kind: Kind
+    #: With a quiet entry (P7: an adopted orphan of a dead run): it blocks,
+    #: but is no layout problem of the user, so it is neither warned about
+    #: nor counted in :attr:`ConflictMap.pairs`.
+    quiet: bool = field(default=False, compare=False)
 
 
 class ConflictMap:
@@ -218,15 +223,16 @@ class ConflictMap:
                 hit(j, p, "read-write")
         return found
 
-    def add(self, key: Hashable, dirs: JobDirs) -> list[Conflict]:
+    def add(self, key: Hashable, dirs: JobDirs, quiet: bool = False) -> list[Conflict]:
         """Enters a job (the youngest). Returns the conflicts with older
-        jobs; the job is blocked while any of them is in the map."""
+        jobs; the job is blocked while any of them is in the map. Conflicts
+        with ``quiet`` entries are marked and not counted."""
         if key in self._by_key:
             raise ValueError(f"{key!r} is already in the conflict map")
         found = self._conflicts_with(dirs)
         order = self._next
         self._next += 1
-        entry = _Entry(key, order, dirs, blockers=set(found))
+        entry = _Entry(key, order, dirs, blockers=set(found), quiet=quiet)
         for other in found:
             self._entries[other].blocking.add(order)
         self._entries[order] = entry
@@ -239,9 +245,15 @@ class ConflictMap:
             self._rd.add(d, order)
         for d in dirs.read_trees:
             self._rt.add(d, order)
-        conflicts = list(found.values())
-        for c in conflicts:
-            self.pairs[c] += 1
+        conflicts = []
+        for other, found_conflict in found.items():
+            if self._entries[other].quiet:
+                conflicts.append(
+                    Conflict(found_conflict.dir, found_conflict.kind, True)
+                )
+            else:
+                self.pairs[found_conflict] += 1
+                conflicts.append(found_conflict)
         return conflicts
 
     def is_blocked(self, key: Hashable) -> bool:

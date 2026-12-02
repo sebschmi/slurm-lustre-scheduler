@@ -888,7 +888,7 @@ class Engine:
         entry.blocked = bool(conflicts)
         for c in conflicts:
             key = (c.dir, c.kind)
-            if key not in self.conflict_warned:
+            if not c.quiet and key not in self.conflict_warned:
                 self.conflict_warned.add(key)
                 self.host.warning(
                     f"slurm-lustre: {c.kind} conflict in {c.dir} (rule "

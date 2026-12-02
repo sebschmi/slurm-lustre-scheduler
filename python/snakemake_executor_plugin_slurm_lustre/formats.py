@@ -843,6 +843,8 @@ class RunIndexWorkerCancelled(_RunIndexEvent):
     first_seen_at: float
     last_seen_at: float
     jobs: list[str]
+    #: Given for a worker of another run that this run adopted (P7).
+    run_id: RunId | None = None
 
     def validate(self) -> None:
         super().validate()
@@ -857,6 +859,10 @@ class RunIndexWorkerCancelled(_RunIndexEvent):
             )
         if self.worker.seq != self.seq:
             raise ValueError(f"worker {self.worker} does not have seq {self.seq}")
+        if self.run_id is not None and self.worker.run_id != self.run_id:
+            raise ValueError(
+                f"worker {self.worker} does not belong to run {self.run_id}"
+            )
 
 
 @dataclass(frozen=True, kw_only=True)

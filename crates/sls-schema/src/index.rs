@@ -184,6 +184,9 @@ pub enum RunIndexLine {
         last_seen_at: f64,
         /// The affected Snakemake jobs (rule, wildcards, job id), one each.
         jobs: Vec<String>,
+        /// Given for a worker of another run that this run adopted (P7).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
     },
     /// This run adopted a worker of a dead run.
     Adopted {
@@ -247,6 +250,7 @@ impl Validate for RunIndexLine {
             submitted_at,
             first_seen_at,
             last_seen_at,
+            run_id,
             ..
         } = self
         {
@@ -261,6 +265,11 @@ impl Validate for RunIndexLine {
             }
             if worker.seq() != *seq {
                 return Err(format!("worker {worker} does not have seq {seq}"));
+            }
+            if let Some(run) = run_id {
+                if worker.run_id() != *run {
+                    return Err(format!("worker {worker} does not belong to run {run}"));
+                }
             }
         }
         Ok(())
