@@ -25,8 +25,10 @@ software-deployment-method: "conda"
 rerun-incomplete: true
 
 # Every held or submitted job counts against `jobs`, and a worker packs up to
-# 2000 runs: keep it high, or workers stay half empty.
-jobs: 50000
+# 2000 runs: keep it high, or workers stay half empty. Keep it above the number
+# of jobs that can be ready at once (after build_tsalign ~48,000): with more
+# ready jobs than `jobs`, Snakemake's main loop can stall (D14, benchmarks.md).
+jobs: 100000
 # Snakemake hands over at most 100 jobs per second by default; raise it so
 # the plugin sees enough ready jobs to fill workers (D12). The pilot measures
 # how fast the main process really is (D14).
@@ -54,9 +56,11 @@ printshellcmds: false
 keep-going: false
 # Greedy: the ILP selector writes solver files into TMPDIR every selection
 # cycle (TSE: "ILP creates files in bad locations"). Greedy's cost per
-# selection cycle grows with the number of ready jobs; see the guide,
-# "Workflow size", for the subsample setting and per-target runs.
+# selection cycle grows with the number of ready jobs (locally 51 jobs/s with
+# 40,000 ready); the subsample bounds it (155 jobs/s). See the guide,
+# "Running a workflow" and "Workflow size".
 scheduler: "greedy"
+scheduler-subsample: 4000
 config: "datadir=/home/sebschmi/git/tsalign/data"
 shadow-prefix: "/home/sebschmi/git/tsalign/shadow"
 
