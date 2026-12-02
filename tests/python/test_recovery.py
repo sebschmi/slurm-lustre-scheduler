@@ -2494,6 +2494,42 @@ def test_review_r7_2_listed_check_sees_claims_above_a_gap(tmp_path: Path) -> Non
     assert Path(f"{base}.3").exists()
 
 
+def test_review_r9_1_stale_claim_of_a_live_run_is_kept(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """A stale compaction claim (its child exited) of a run that still
+    lives is not deleted: that run may still release it by name. Once the
+    run is dead (or ended, or its index is gone), it may go."""
+    c = rig(tmp_path)
+    rigs.append(c)
+    c.engine.start()
+    b = rig(tmp_path, slurm_of(c))
+    rigs.append(b)
+    old = ended_history(b.engine.state)
+    directory = b.engine.state.history_dir("r")
+    child = Claim(
+        **{
+            **stale_compaction_claim(1).__dict__,
+            "claimant": c.engine.run_id,
+        }
+    )
+    (directory / ".compacting.1").write_text(to_canonical(child) + "\n")
+    b.engine.rule_names = ["r"]
+    b.engine.start()
+    assert b.engine.recovery is not None
+    b.engine.recovery.shutdown()
+    assert "not compacted" not in b.host.messages("warning")
+    assert not (directory / f"{old}.jsonl").exists()
+    assert sorted(p.name for p in directory.glob(".compacting.*")) == [".compacting.1"]
+    released = b.engine.recovery._run_released
+    assert not released(child, set())
+    assert released(child, {c.engine.run_id})
+    gone = stale_compaction_claim(2)  # no index
+    assert released(gone, set())
+    die(c)
+    assert released(child, set())
+
+
 def test_review_r7_3_oversized_blocker_releases_a_job_sent_blocked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
