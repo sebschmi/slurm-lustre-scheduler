@@ -355,9 +355,12 @@ def test_claim_files(tmp_path: Path) -> None:
     assert second == tmp_path / "x.recovering.2"
     assert parse_document(Claim, second.read_text().strip()).claimant == r2
     # A live claim: busy.
-    assert acquire_claim(base, claim_of(r1, dead_pid()), alive) is None
+    r3 = str(RunId.from_parts(1_800_000_000, 3))
+    assert acquire_claim(base, claim_of(r3, dead_pid()), alive) is None
+    # Our own claim (same run, an earlier attempt) is ours (review P7R3-1).
+    assert acquire_claim(base, claim_of(r2, me), alive) == second
     recovery.release_claim(second)
-    assert acquire_claim(base, claim_of(r1, me), alive) == second
+    assert acquire_claim(base, claim_of(r3, me), alive) == second
     # An unreadable claim is live while young, stale when old.
     other = tmp_path / "y.recovering"
     Path(f"{other}.1").write_text("{")
@@ -1054,7 +1057,7 @@ def test_dead_run_stays_open_when_our_index_fails(
     assert str(a.engine.run_id) not in ended_runs(b.engine.state)
     dead = index_events(a.engine.state, a.engine.run_id)
     assert not any(isinstance(e, RunIndexEnded) for e in dead)
-    assert "recovered again" in b.host.messages("error")
+    assert "cannot check or recover run" in b.host.messages("error")
 
 
 def test_garbled_squeue_line_of_an_adopted_worker_fails_the_poll(
@@ -1239,7 +1242,9 @@ def test_review_p7_5_compaction_output_never_blocks(
     b = rig(tmp_path)
     rigs.append(b)
     old = ended_history(b.engine.state)
-    rules = [f"rule_{i:05d}" for i in range(2000)]
+    # Few rules keep the test fast (a claim file each); the output goes to
+    # a file, so its size never matters.
+    rules = [f"rule_{i:05d}" for i in range(200)]
     for r in rules:
         d = b.engine.state.history_dir(r)
         d.mkdir(parents=True, exist_ok=True)
@@ -1250,6 +1255,7 @@ def test_review_p7_5_compaction_output_never_blocks(
     assert rec is not None
     assert rec.compaction is not None
     assert rec.compaction.proc.wait(timeout=120) == 0
+    assert rec.compaction.proc.stdout is None
     rec.tick()
     assert rec.compaction is None
     left = sum(
@@ -1328,7 +1334,7 @@ def test_review_p7_9_claim_errors_do_not_stop_the_start(
     ended_history(b.engine.state)
     b.engine.start()
     assert b.engine.started
-    assert "cannot check run" in b.host.messages("error")
+    assert "cannot check or recover run" in b.host.messages("error")
     assert "not compacted" in b.host.messages("warning")
     assert str(a.engine.run_id) not in ended_runs(b.engine.state)
 
@@ -1443,7 +1449,7 @@ def test_review_r2_3_transient_index_error_fails_safe(
     monkeypatch.setattr(recovery, "open_index", flaky)
     b = second_run(tmp_path, rigs, a)
     b.engine.start()
-    assert "cannot check run" in b.host.messages("error")
+    assert "cannot check or recover run" in b.host.messages("error")
     before = sbatch_count(b)
     b.submit(*jobs(2))
     b.cycle()
@@ -1481,9 +1487,9 @@ def test_review_r2_3_persistent_index_error_stops_the_run(
     b = second_run(tmp_path, rigs, a)
     b.engine.start()
     b.submit(*jobs(2))
-    for _ in range(recovery.UNCLAIMED_RETRIES + 2):
+    for _ in range(int(recovery.UNCLAIMED_STOP_S / 61) + 3):
         b.cycle()
-    assert "could not be checked for recovery" in b.host.messages("error")
+    assert "could not be checked or recovered" in b.host.messages("error")
     assert sorted(j for j, _ in b.host.kinds("error")) == [1, 2]
 
 
@@ -1556,3 +1562,230 @@ def test_review_r2_8_compaction_logs_of_ended_runs_are_deleted(
     assert b.engine.recovery is not None
     b.engine.recovery.shutdown()
     assert not log.exists()
+
+
+# ---------------------------------------------------------------------------
+# Review round 3 (#18): the reviewers' repros, inverted.
+
+
+def test_review_r3_1_leaked_own_claim_is_reused(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A claim whose directory fsync failed is unlinked; the retry claims
+    again (an own claim left behind would be reused) and adopts the live
+    orphan: no duplicate."""
+    import errno
+
+    monkeypatch.setenv("SLS_TEST_LIVENESS", "heartbeat")
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    real = getattr(recovery, "fsync_dir")  # noqa: B009
+    failed: list[Path] = []
+
+    def flaky(path: Path) -> None:
+        if not failed and path == a.engine.state.runs:
+            failed.append(path)
+            raise OSError(errno.EIO, "Input/output error")
+        real(path)
+
+    monkeypatch.setattr(recovery, "fsync_dir", flaky)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert failed
+    assert not (b.engine.state.runs / f"{a.engine.run_id}.recovering.1").exists()
+    before = sbatch_count(b)
+    b.submit(*jobs(2))
+    b.cycle()
+    b.cycle()
+    assert len(b.engine.adopted_names) == 1
+    assert str(a.engine.run_id) in ended_runs(b.engine.state)
+    assert sbatch_count(b) == before
+    a.finish(worker, {})
+    make_outputs(a, 2)
+    b.cycle()
+    assert sorted(b.host.kinds("success")) == [1, 2]
+
+
+def two_dead_runs(tmp_path: Path, rigs: list[Rig]) -> tuple[Rig, Rig, str]:
+    """Two dead runs; the one sorted first has a finished worker, the other
+    a live one. Returns them and the output prefix of the live one's job."""
+    a1, w1 = first_run_with_worker(tmp_path, rigs, n=1)
+    a2 = rig(tmp_path, slurm_of(a1))
+    a2.now = a1.now + 5
+    rigs.append(a2)
+    a2.engine.start()
+    a2.submit(*jobs(1, prefix="other"))
+    a2.cycle()
+    a2.cycle()
+    (w2,) = a2.worker_dirs()
+    for j in a2.cluster.jobs.values():
+        j["state"] = "RUNNING"
+    pairs = sorted(
+        [(a1, w1, "res"), (a2, w2, "other")], key=lambda x: str(x[0].engine.run_id)
+    )
+    pairs[0][0].finish(pairs[0][1], {})
+    die(a1)
+    die(a2)
+    return pairs[0][0], pairs[1][0], pairs[1][2]
+
+
+def test_review_r3_2_history_error_is_advisory(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A history write error during recovery is a warning: the live orphan
+    of the other dead run is still adopted."""
+    import errno
+
+    _done, live, _w = two_dead_runs(tmp_path, rigs)
+
+    def broken(self: Any, record: Any) -> None:
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(statefiles.HistoryWriter, "append", broken)
+    b = second_run(tmp_path, rigs, live)
+    b.engine.start()
+    assert "cannot write history records" in b.host.messages("warning")
+    assert len(b.engine.adopted_names) == 1
+
+
+def test_review_r3_2_any_recovery_error_fails_safe(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any exception inside the recovery keeps every new job waiting and is
+    retried at the next poll; then the live orphan is adopted."""
+    _done, live, prefix = two_dead_runs(tmp_path, rigs)
+    real = recovery.Recovery._collect
+    calls: list[int] = []
+
+    def failing_once(self: Any, *args: Any, **kwargs: Any) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("injected")
+        real(self, *args, **kwargs)
+
+    monkeypatch.setattr(recovery.Recovery, "_collect", failing_once)
+    b = second_run(tmp_path, rigs, live)
+    b.engine.start()
+    assert "cannot check or recover run" in b.host.messages("error")
+    before = sbatch_count(b)
+    b.submit(*jobs(1, prefix=prefix))  # the live orphan's job
+    b.cycle()
+    b.cycle()
+    assert len(b.engine.adopted_names) == 1
+    assert sbatch_count(b) == before
+    assert ended_runs(b.engine.state)
+
+
+def test_review_r3_3_compaction_respects_claims_in_flock_mode(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """A flock-mode compactor creates and respects claim files too: a live
+    heartbeat-mode compactor's claim (flock invisible) keeps it away."""
+    b = rig(tmp_path)
+    rigs.append(b)
+    old = ended_history(b.engine.state)
+    directory = b.engine.state.history_dir("r")
+    claim = claim_of("20261201T000000Z-00000000000000aa", os.getpid())
+    claim = Claim(**{**claim.__dict__, "purpose": "compaction", "target": "r"})
+    (directory / ".compacting.1").write_text(to_canonical(claim) + "\n")
+    b.engine.rule_names = ["r"]
+    b.engine.start()
+    assert b.engine.index is not None
+    assert b.engine.index.liveness == "flock"
+    assert b.engine.recovery is not None
+    assert b.engine.recovery.compaction is None
+    assert (directory / f"{old}.jsonl").exists()
+
+
+def test_review_r3_3_flock_recoverer_creates_a_claim_file(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    created: list[Path | None] = []
+    real = recovery.acquire_claim
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        got = real(*args, **kwargs)
+        created.append(got)
+        return got
+
+    monkeypatch.setattr(recovery, "acquire_claim", spy)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert b.engine.index is not None
+    assert b.engine.index.liveness == "flock"
+    assert created
+    assert created[0] == b.engine.state.runs / f"{a.engine.run_id}.recovering.1"
+    assert not created[0].exists()  # released after the `end` line
+
+
+def test_review_r3_4_retry_adoption_is_quiet(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Orphans adopted by a retry are younger than the held jobs: their
+    conflicts are still quiet; the held jobs are entered again behind the
+    orphans and wait only for what they really conflict with (P7R3-6)."""
+    import errno
+
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    real = recovery.open_index
+    dead = a.engine.run_id
+
+    def flaky(state: Any, run_id: Any, write: bool) -> Any:
+        if run_id == dead and write:
+            raise OSError(errno.EIO, "Input/output error")
+        return real(state, run_id, write)
+
+    monkeypatch.setattr(recovery, "open_index", flaky)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    before = sbatch_count(b)
+    b.submit(*jobs(2), *jobs(1, prefix="elsewhere"))
+    b.cycle()
+    assert sbatch_count(b) == before
+    monkeypatch.setattr(recovery, "open_index", real)
+    b.cycle()
+    b.cycle()
+    assert len(b.engine.adopted_names) == 1
+    assert not b.engine.conflicts.pairs
+    # The unrelated job runs; the orphan's two wait for it.
+    assert sbatch_count(b) == before + 1
+    assert sum(1 for e in b.engine.entries.values() if e.blocked) == 2
+    a.finish(worker, {})
+    make_outputs(a, 2)
+    b.cycle()
+    assert 1 in b.host.kinds("success")
+    assert 2 in b.host.kinds("success")
+
+
+def test_review_r3_6_many_released_jobs_replay_once(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Releasing more than UNBLOCK_BATCH jobs restarts plan --serve with a
+    replay instead of one update each."""
+    monkeypatch.setattr(recovery, "UNBLOCK_BATCH", 3)
+    a, worker = first_run_with_worker(tmp_path, rigs, n=1)
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    # Jobs that read where the orphan writes (each in its own dir).
+    b.submit(
+        *[
+            Job(
+                jobid=10 + i,
+                output=[IOFile(f"res/y{i}/o.txt")],
+                input={"x": IOFile("res/0/out.txt")},
+                wildcards={"i": str(i)},
+            )
+            for i in range(5)
+        ]
+    )
+    b.cycle()
+    assert all(e.blocked for e in b.engine.entries.values())
+    plan = b.engine.plan
+    a.finish(worker, {"1-1": "error"})
+    b.cycle()
+    assert b.engine.plan is not plan
+    assert not any(e.blocked for e in b.engine.entries.values())

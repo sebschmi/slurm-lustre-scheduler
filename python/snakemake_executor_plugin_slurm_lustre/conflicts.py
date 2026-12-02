@@ -247,7 +247,7 @@ class ConflictMap:
             self._rt.add(d, order)
         conflicts = []
         for other, found_conflict in found.items():
-            if self._entries[other].quiet:
+            if quiet or self._entries[other].quiet:
                 conflicts.append(
                     Conflict(found_conflict.dir, found_conflict.kind, True)
                 )
