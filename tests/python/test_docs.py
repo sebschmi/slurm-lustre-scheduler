@@ -1,0 +1,200 @@
+"""Consistency of the user guide and the TSE example profile with the code
+(P8: X1, A14, I2, D14 docs rows)."""
+
+import re
+from dataclasses import MISSING, fields
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from conftest import plugin_ran, wheel_installed
+from snakemake_executor_plugin_slurm_lustre.profile_check import (
+    problems_in_profile,
+    read_profile_file,
+)
+from snakemake_executor_plugin_slurm_lustre.settings import (
+    ExecutorSettings,
+    parse_settings,
+)
+from test_smoke import run_snakemake
+
+ROOT = Path(__file__).resolve().parents[2]
+GUIDE = ROOT / "docs" / "user-guide.md"
+PROFILE = ROOT / "profiles" / "tse" / "config.yaml"
+PREFIX = "slurm-lustre-"
+
+#: The rules of template-switch-experiments (Snakefile at commit b1b60c8)
+#: that the profile may name.
+TSE_RULES = (
+    "compare_ts",
+    "tsverify",
+    "tsalign_preprocess",
+    "tsalign",
+    "tsshow",
+    "fpa_scan",
+    "generate_sequence_pair",
+    "build_tsalign",
+)
+
+ROW = re.compile(r"^\| `slurm-lustre-([a-z0-9-]+)` \| `([^`]*)` \|")
+
+
+def render_default(value: Any) -> str:
+    """How the guide writes a default."""
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def guide_rows() -> dict[str, str]:
+    rows: dict[str, str] = {}
+    for line in GUIDE.read_text().splitlines():
+        m = ROW.match(line)
+        if m:
+            name = m.group(1).replace("-", "_")
+            assert name not in rows, f"{name} listed twice"
+            rows[name] = m.group(2)
+    return rows
+
+
+def test_user_guide_lists_every_setting_with_its_default() -> None:
+    rows = guide_rows()
+    expected = {}
+    for f in fields(ExecutorSettings):
+        assert f.default is not MISSING, f.name
+        default = f.default
+        expected[f.name] = render_default(default)
+    assert rows == expected
+
+
+def test_user_guide_covers_the_required_topics() -> None:
+    text = GUIDE.read_text()
+    for needle in (
+        "--rerun-incomplete",
+        "--unlock",
+        "--max-jobs-per-timespan",
+        "jobs:",
+        "--drop-metadata",
+        "latency-wait",
+        "logs/{rule}/{sample}.log",
+        "results/{sample}.x",
+        "compare_ts",
+        "profiles/tse/config.yaml",
+        "undeclared",
+        "local rule",
+        "slurm_extra",
+    ):
+        assert needle in text, needle
+
+
+def load_profile() -> dict[str, Any]:
+    """Read like Snakemake reads profiles (YAML via yte)."""
+    data = read_profile_file(PROFILE)
+    assert isinstance(data, dict)
+    return data
+
+
+def test_tse_profile_core_keys() -> None:
+    profile = load_profile()
+    assert profile["executor"] == "slurm-lustre"
+    assert profile["rerun-incomplete"] is True
+    assert profile["jobs"] >= 10000
+    rate = profile["max-jobs-per-timespan"]
+    count, _, span = rate.partition("/")
+    assert int(count) > 100
+    assert span == "1s"
+    # Settings the plugin would ignore are not in the example.
+    text = PROFILE.read_text()
+    for ignored in ("slurm_extra=", "slurm-requeue:", "clusters=", "slurm_partition="):
+        assert ignored not in text
+
+
+def test_tse_profile_plugin_settings_are_valid() -> None:
+    profile = load_profile()
+    assert problems_in_profile(profile, str(PROFILE)) == []
+    known = {f.name: f for f in fields(ExecutorSettings)}
+    values: dict[str, Any] = {}
+    for key, value in profile.items():
+        if not key.startswith(PREFIX):
+            continue
+        name = key[len(PREFIX) :].replace("-", "_")
+        assert name in known, key
+        values[name] = value
+    assert {"input_wildcards", "version_inputs", "version_factor_by"} <= set(values)
+    parsed = parse_settings(ExecutorSettings(**values))
+    parsed.check_rule_names(TSE_RULES)
+    assert parsed.version_factor_by == {"tsalign": ("alignment_method",)}
+    assert parsed.input_wildcards["tsalign"] == ("test_sequence_name", "length", "seed")
+
+
+def test_tse_profile_starts_the_executor(tmp_path: Path, fake_binary: Path) -> None:
+    """Snakemake 9.27.1 reads the profile, the plugin validates its settings
+    against a workflow with TSE's rule names and runs the job (which requests
+    a GPU, so it is refused without any Slurm call)."""
+    pytest.importorskip("snakemake")
+    workdir = tmp_path / "wf"
+    workdir.mkdir()
+    rules = "".join(
+        f'rule {r}:\n    output: "{r}/{{x}}.txt"\n    shell: "touch {{output}}"\n'
+        for r in TSE_RULES
+    )
+    (workdir / "Snakefile").write_text(
+        'rule all:\n    output: "a.txt"\n    resources: gpu=1\n'
+        '    shell: "touch {output}"\n' + rules
+    )
+    args = ["--profile", str(PROFILE.parent), "--shadow-prefix", str(tmp_path)]
+    if not wheel_installed():
+        args += ["--slurm-lustre-binary", str(fake_binary)]
+    result = run_snakemake(args, workdir)
+    output = result.stdout + result.stderr
+    assert plugin_ran(output), output
+    assert "rerun-incomplete" not in output, output
+    assert "not in the workflow" not in output, output
+
+
+#: Backticked names in the test columns that are not tests (settings,
+#: blocks, fields).
+NOT_TESTS = {"d", "inbox_quiet", "msrv", "test_"}
+TEST_NAME = re.compile(r"[a-z_][a-z0-9_]*")
+
+
+def requirement_test_names() -> dict[str, set[str]]:
+    """Backticked names in the test column of every requirements file,
+    without planned tests (in italics) and without settings."""
+    settings = {f.name for f in fields(ExecutorSettings)}
+    names: dict[str, set[str]] = {}
+    for path in sorted((ROOT / "docs" / "requirements").glob("P*.md")):
+        for line in path.read_text().splitlines():
+            cols = line.split(" | ")
+            if not line.startswith("| ") or line.startswith("| id ") or len(cols) < 5:
+                continue
+            cell = re.sub(r"\*[^*]*\*", "", cols[-2])
+            for raw in re.findall(r"`([^`]+)`", cell):
+                m = re.fullmatch(r"(\w*)\{([\w,]+)\}(\w*)", raw)
+                parts = (
+                    [m.group(1) + x + m.group(3) for x in m.group(2).split(",")]
+                    if m
+                    else [raw.split("[")[0]]
+                )
+                for name in parts:
+                    if TEST_NAME.fullmatch(name) and name not in NOT_TESTS | settings:
+                        names.setdefault(path.name, set()).add(name)
+    return names
+
+
+def test_requirement_files_name_existing_tests() -> None:
+    sources = [
+        *ROOT.glob("tests/**/*.py"),
+        *ROOT.glob("crates/**/*.rs"),
+    ]
+    text = "\n".join(p.read_text() for p in sources)
+    defined = set(re.findall(r"\b(?:fn|def) ([a-z_][a-z0-9_]*)", text))
+    missing = {
+        f: sorted(n - defined)
+        for f, n in requirement_test_names().items()
+        if n - defined
+    }
+    assert missing == {}

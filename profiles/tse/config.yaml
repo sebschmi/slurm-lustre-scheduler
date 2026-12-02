@@ -1,0 +1,75 @@
+# Example profile: the TSE pipeline (template-switch-experiments) on turso
+# with the slurm-lustre executor. Explained in docs/user-guide.md
+# ("Example: the TSE profile"). Use it instead of TSE's config/turso profile:
+#   snakemake --profile /path/to/slurm-lustre-scheduler/profiles/tse
+# (or copy it next to the Snakefile). Adjust `config:` to your data dir.
+#
+# Not used any more, because the plugin ignores them (with one warning):
+# slurm_extra, slurm-requeue, constraint, clusters, slurm_partition. Workers
+# always get --constraint="ukko&c" (setting slurm-lustre-constraint),
+# --no-requeue and their own --signal.
+#
+# TSE change still needed (Q6): rule compare_ts is a `run:` rule, so each of
+# its ~5,800 jobs runs an inner Snakemake in its own Slurm job. Make it a
+# local rule (`localrules: compare_ts`) or turn it into a `shell:` rule.
+
+executor: slurm-lustre
+software-deployment-method: "conda"
+
+# Required: a restart after a crash or kill of this Snakemake process must
+# recover the workers it left behind (docs/recovery.md). After a SIGKILL also
+# run `snakemake --unlock` (with the same profile) before restarting.
+rerun-incomplete: true
+
+# Every held or submitted job counts against `jobs`, and a worker packs up to
+# 2000 runs: keep it high, or workers stay half empty.
+jobs: 50000
+# Snakemake hands over at most 100 jobs per second by default; raise it so
+# the plugin sees enough ready jobs to fill workers (D12). The pilot measures
+# how fast the main process really is (D14).
+max-jobs-per-timespan: "2000/1s"
+# Snakemake's own resource bookkeeping: cores must not limit the jobs above.
+cores: 100000
+# Local rules run on the login node (4 cores, 31 GB, shared with Snakemake
+# and plan --serve).
+local-cores: 2
+# Lustre is coherent across nodes, and outputs are checked only after the
+# worker left squeue: a short wait suffices (a missing output fails after it).
+latency-wait: 30
+# If the pilot shows that the per-job metadata writes of the main process are
+# the bottleneck (D14), drop them (rerun triggers on params/code changes are
+# then lost; TSE's binary is an input, so code changes still rerun):
+# drop-metadata: true
+
+# Cold-start resources for rules that declare none (the plugin learns the
+# real ones; the declared values are the first kill limits).
+default-resources:
+  - runtime=60
+  - mem_mb=100
+
+printshellcmds: false
+keep-going: false
+scheduler: "greedy"
+config: "datadir=/home/sebschmi/git/tsalign/data"
+shadow-prefix: "/home/sebschmi/git/tsalign/shadow"
+
+# --- slurm-lustre settings (see docs/user-guide.md for all of them) --------
+# Per-rule settings are ONE quoted string 'rule:a,b;rule2:c' (never a YAML
+# mapping, which Snakemake drops), an empty value is `none`.
+#
+# The input of a run: the test sequence pair it aligns.
+slurm-lustre-input-wildcards: "tsalign:test_sequence_name,length,seed;fpa_scan:test_sequence_name,length,seed;tsverify:test_sequence_name,length,seed;tsshow:test_sequence_name,length,seed"
+# The code version of a run: the hash of the binary it runs (TSE rebuilds the
+# binaries as rule outputs; the shell templates rarely change).
+slurm-lustre-version-inputs: "tsalign:binary;tsalign_preprocess:binary;fpa_scan:binary;tsverify:binary;tsshow:binary;generate_sequence_pair:binary"
+# A new tsalign version changes runtimes differently per alignment method
+# (as in the evaluation).
+slurm-lustre-version-factor-by: "tsalign:alignment_method"
+# The defaults fit turso; listed here as the knobs most likely to be tuned
+# after the pilot.
+slurm-lustre-hold-time: 30
+slurm-lustre-target-worker-time: 3600
+slurm-lustre-worker-cores: 16
+slurm-lustre-worker-mem-gib: 64
+slurm-lustre-calibration-runs: 20
+slurm-lustre-keep-worker-dirs: "failed"

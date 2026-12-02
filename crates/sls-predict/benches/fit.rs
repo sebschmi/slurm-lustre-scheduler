@@ -4,8 +4,13 @@
 //! (6 wildcards, 1440 param sets, 1000 inputs, 3 versions in 2 factor
 //! groups, ~1 run per cell at 1M records, 5 % censored).
 //!
-//! `cargo bench -p sls-predict --bench fit -- [records] [predictions]`
+//! `cargo bench -p sls-predict --bench fit -- [records] [predictions] [--files]`
 //! (defaults 1000000 and 10000). Single-threaded.
+//!
+//! With `--files` the records are first written as a history run file
+//! (JSONL under `$TMPDIR`, deleted afterwards), and the start-up path of
+//! `plan --serve` is timed from there: read + parse + deduplicate
+//! (`store::read_rule_history`), load into `HistoryData`, cold fit.
 
 use std::time::Instant;
 
@@ -88,6 +93,7 @@ fn secs(t: Instant) -> f64 {
 }
 
 fn main() {
+    let files = std::env::args().any(|a| a == "--files");
     let args: Vec<u64> = std::env::args()
         .skip(1)
         .filter_map(|a| a.parse().ok())
@@ -98,12 +104,45 @@ fn main() {
     let worker = WorkerName::new(&run, 0);
     let mut rng = Rng(42);
 
-    let t = Instant::now();
     let mut data = HistoryData::new("align");
-    for i in 0..n {
-        data.add(&record(&mut rng, &run, &worker, i));
-    }
-    let load = secs(t);
+    let load = if files {
+        let records: Vec<HistoryRecord> =
+            (0..n).map(|i| record(&mut rng, &run, &worker, i)).collect();
+        let tmp = std::env::var("TMPDIR").expect("set TMPDIR");
+        let dir = std::path::Path::new(&tmp).join(format!("fit-bench-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let t = Instant::now();
+        let mut text = Vec::new();
+        for r in &records {
+            text.extend(sls_schema::jsonl::to_line(r).unwrap());
+        }
+        let path = dir.join(sls_predict::store::run_file_name(&run));
+        std::fs::write(&path, &text).unwrap();
+        println!(
+            "write history file       {:.2} s  ({:.0} MB)",
+            secs(t),
+            text.len() as f64 / 1e6
+        );
+        drop((records, text));
+        let t = Instant::now();
+        let (read, report) =
+            sls_predict::store::read_rule_history(&dir, std::slice::from_ref(&run));
+        let parse = secs(t);
+        assert_eq!(read.len() as u64, n, "{report:?}");
+        let t = Instant::now();
+        data.extend(&read);
+        let extend = secs(t);
+        println!("read+parse+dedup         {parse:.2} s");
+        println!("load into HistoryData    {extend:.2} s");
+        std::fs::remove_dir_all(&dir).unwrap();
+        parse + extend
+    } else {
+        let t = Instant::now();
+        for i in 0..n {
+            data.add(&record(&mut rng, &run, &worker, i));
+        }
+        secs(t)
+    };
 
     let t = Instant::now();
     let model = fit(&data, None, &FitOptions::default()).unwrap();
@@ -144,7 +183,9 @@ fn main() {
     assert_eq!(restored.predict(&queries[0]), warm.predict(&queries[0]));
 
     println!("records                  {n}");
-    println!("load into HistoryData    {load:.2} s");
+    if !files {
+        println!("load into HistoryData    {load:.2} s");
+    }
     println!(
         "cold fit                 {cold:.2} s  (sweeps: time {} converged {}, mem {} converged {})",
         sweeps[0].0, sweeps[0].1, sweeps[1].0, sweeps[1].1
@@ -164,4 +205,7 @@ fn main() {
         "snapshot                 {:.1} MB, build+serialize {snap_write:.2} s, parse+restore {snap_read:.2} s",
         text.len() as f64 / 1e6
     );
+    if files {
+        println!("start-up (read+load+fit) {:.2} s", load + cold);
+    }
 }

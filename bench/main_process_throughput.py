@@ -1,0 +1,275 @@
+"""Main-process throughput (D14): how many trivial jobs per second Snakemake +
+the plugin push through, and the CPU time and peak memory of the Snakemake
+main process and of ``plan --serve``.
+
+A LOCAL benchmark and a pilot tool, not run in CI (a smoke test runs it at a
+tiny size against the fake Slurm). With ``--slurm fake`` (default) the jobs
+run on this machine under the fake Slurm (tests/fake-slurm); with
+``--slurm real`` it submits real Slurm jobs (the pilot on turso, see the
+real-cluster test plan) - never run that by accident.
+
+usage:
+  python bench/main_process_throughput.py --workdir DIR --jobs N
+      [--slurm fake|real] [--snakemake-jobs J] [--rate R/1s]
+      [--binary PATH] [--json FILE] [-- extra snakemake args]
+
+The workflow: N independent jobs ``results/{i}/out.txt`` (one directory per
+job, so nothing conflicts), each ``echo`` into its output, plus a target rule.
+Measured (from /proc, sampled every 0.5 s): wall time, the time from the
+first to the last finished job as Snakemake logs them, jobs/s over that
+span, user+system CPU seconds and peak RSS of the Snakemake process and of
+``plan --serve``. The workdir is created and must not exist.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+CLK_TCK = os.sysconf("SC_CLK_TCK")
+PAGE = os.sysconf("SC_PAGE_SIZE")
+
+SNAKEFILE = """\
+N = {n}
+
+rule all:
+    input: expand("results/{{i}}/out.txt", i=range(N))
+
+rule work:
+    output: "results/{{i}}/out.txt"
+    threads: 1
+    resources: runtime=10, mem_mb=100
+    shell: "echo {{wildcards.i}} > {{output}}"
+"""
+
+#: Settings for a local run (seconds instead of minutes); a real run keeps
+#: the defaults unless the caller passes its own.
+FAKE_SETTINGS = [
+    "--slurm-lustre-status-interval=1",
+    "--slurm-lustre-slurm-poll-interval=2",
+    "--slurm-lustre-hold-time=2",
+    "--slurm-lustre-calibration-runs=0",
+]
+
+
+@dataclass
+class ProcStats:
+    cpu_s: float = 0.0
+    peak_rss: int = 0
+
+
+def _children(pid: int) -> list[int]:
+    found = []
+    with contextlib.suppress(OSError):
+        for task in os.listdir(f"/proc/{pid}/task"):
+            with open(f"/proc/{pid}/task/{task}/children") as f:
+                found += [int(p) for p in f.read().split()]
+    return found
+
+
+def _cmdline(pid: int) -> list[str]:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def _cpu(pid: int) -> float | None:
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
+    except OSError:
+        return None
+    return (int(fields[11]) + int(fields[12])) / CLK_TCK
+
+
+def _rss(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/statm") as f:
+            return int(f.read().split()[1]) * PAGE
+    except OSError:
+        return 0
+
+
+def find_binary(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    candidate = Path(sys.prefix) / "bin" / "slurm-lustre-scheduler"
+    if candidate.exists():
+        return str(candidate)
+    raise SystemExit("no slurm-lustre-scheduler binary: pass --binary")
+
+
+TIMESTAMP = re.compile(r"^\[(\w{3} \w{3}\s+\d+ \d\d:\d\d:\d\d \d{4})\]")
+
+
+def finished_span(log: str) -> tuple[float | None, int]:
+    """Seconds between the first and the last 'Finished jobid' block (by
+    Snakemake's timestamps, 1 s resolution) and the number of finished
+    jobs."""
+    stamps: list[float] = []
+    current: float | None = None
+    for line in log.splitlines():
+        m = TIMESTAMP.match(line)
+        if m:
+            current = time.mktime(time.strptime(m.group(1), "%a %b %d %H:%M:%S %Y"))
+        elif line.startswith("Finished jobid") and current is not None:
+            stamps.append(current)
+    if len(stamps) < 2:
+        return None, len(stamps)
+    return stamps[-1] - stamps[0], len(stamps)
+
+
+def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: PLR0915
+    workdir: Path = args.workdir.resolve()
+    workdir.mkdir(parents=True)
+    (workdir / "Snakefile").write_text(SNAKEFILE.format(n=args.jobs))
+    tmp = workdir / "tmp"
+    tmp.mkdir()
+    env = dict(os.environ)
+    env["TMPDIR"] = str(tmp)
+    env.pop("SNAKEMAKE_PROFILE", None)
+    fake = None
+    settings: list[str] = []
+    if args.slurm == "fake":
+        sys.path.insert(0, str(ROOT / "tests" / "fake-slurm"))
+        from fake_slurm import FakeSlurm
+
+        fake = FakeSlurm(
+            workdir / "slurm",
+            time_factor=1.0,
+            seed=1,
+            configuring_time=0.1,
+            completing_min=0.1,
+            completing_max=0.3,
+            align_start=False,
+            kill_wait_real=25.0,
+            signal_jitter_max=0.0,
+        )
+        env.update(fake.env())
+        env["TMPDIR"] = str(tmp)
+        settings = FAKE_SETTINGS
+    argv = [
+        sys.executable,
+        "-m",
+        "snakemake",
+        "--executor",
+        "slurm-lustre",
+        "--jobs",
+        str(args.snakemake_jobs),
+        "--max-jobs-per-timespan",
+        args.rate,
+        "--latency-wait",
+        "5",
+        "--rerun-incomplete",
+        "--slurm-lustre-binary",
+        find_binary(args.binary),
+        *settings,
+        *extra,
+    ]
+    log_path = workdir / "snakemake.log"
+    main = ProcStats()
+    serve = ProcStats()
+    serve_cpu: dict[int, float] = {}
+    start = time.monotonic()
+    try:
+        with open(log_path, "w") as log:
+            proc = subprocess.Popen(
+                argv,
+                cwd=workdir,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                while proc.poll() is None:
+                    cpu = _cpu(proc.pid)
+                    if cpu is not None:
+                        main.cpu_s = cpu
+                    main.peak_rss = max(main.peak_rss, _rss(proc.pid))
+                    for child in _children(proc.pid):
+                        cmd = _cmdline(child)
+                        if "plan" in cmd and "--serve" in cmd:
+                            c = _cpu(child)
+                            if c is not None:
+                                serve_cpu[child] = c
+                            serve.peak_rss = max(serve.peak_rss, _rss(child))
+                    if time.monotonic() - start > args.timeout:
+                        os.killpg(proc.pid, signal.SIGINT)
+                        proc.wait(60)
+                        break
+                    time.sleep(0.5)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                raise
+    finally:
+        if fake is not None:
+            fake.shutdown()
+    wall = time.monotonic() - start
+    text = log_path.read_text(errors="replace")
+    span, finished = finished_span(text)
+    serve.cpu_s = sum(serve_cpu.values())
+    result = {
+        "jobs": args.jobs,
+        "slurm": args.slurm,
+        "snakemake_jobs": args.snakemake_jobs,
+        "rate": args.rate,
+        "returncode": proc.returncode,
+        "wall_s": round(wall, 2),
+        "finished_jobs": finished,
+        "finish_span_s": span,
+        "jobs_per_s": round(finished / span, 2) if span else None,
+        "jobs_per_s_wall": round(args.jobs / wall, 2),
+        "snakemake_cpu_s": round(main.cpu_s, 2),
+        "snakemake_peak_rss_mb": round(main.peak_rss / 2**20, 1),
+        "plan_serve_cpu_s": round(serve.cpu_s, 2),
+        "plan_serve_peak_rss_mb": round(serve.peak_rss / 2**20, 1),
+        "workers": text.count("slurm-lustre: submitted worker"),
+        "log": str(log_path),
+    }
+    return result
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    extra: list[str] = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, extra = argv[:i], argv[i + 1 :]
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--workdir", type=Path, required=True)
+    parser.add_argument("--jobs", type=int, required=True, help="Snakemake jobs")
+    parser.add_argument("--slurm", choices=("fake", "real"), default="fake")
+    parser.add_argument(
+        "--snakemake-jobs", type=int, default=50000, help="Snakemake's --jobs"
+    )
+    parser.add_argument(
+        "--rate", default="1000/1s", help="Snakemake's --max-jobs-per-timespan"
+    )
+    parser.add_argument("--binary", help="slurm-lustre-scheduler binary")
+    parser.add_argument("--timeout", type=float, default=3600.0)
+    parser.add_argument("--json", type=Path)
+    args = parser.parse_args(argv)
+    result = run(args, extra)
+    print(json.dumps(result, indent=1))
+    if args.json:
+        args.json.write_text(json.dumps(result, indent=1) + "\n")
+    return 0 if result["returncode"] == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
