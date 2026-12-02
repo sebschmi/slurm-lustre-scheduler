@@ -153,7 +153,12 @@ class Host(Protocol):
     def debug(self, message: str) -> None: ...
 
 
-EntryState = Literal["held", "submitting", "submitted"]
+#: "submitted" covers every worker the plugin created, also one whose sbatch
+#: failed and whose existence check is pending: plan --serve knows such
+#: tasks as ``submitting``; after a co-process restart it does not know
+#: them, and a later ``release`` returns them as ``unknown`` so they are
+#: added again (``_release``; R2-9).
+EntryState = Literal["held", "submitted"]
 WorkerState = Literal["submitting", "submitted", "ended"]
 
 
@@ -174,6 +179,8 @@ class Entry:
     counters: outcomes.TaskCounters = field(default_factory=outcomes.TaskCounters)
     prediction: Prediction | None = None
     limits: outcomes.TaskLimits | None = None
+    #: Released from the conflict map; plan --serve not told yet.
+    unblock_pending: bool = False
 
 
 @dataclass
@@ -208,6 +215,9 @@ class Worker:
     #: Last scancel of a fatal-pending worker (re-issued while listed, B4).
     last_scancel: float = 0.0
     inconclusive_warned: bool = False
+    decisions: dict[TaskId, outcomes.Decision] = field(default_factory=dict)
+    #: Tasks whose history record was written (once, R3-5).
+    recorded: set[TaskId] = field(default_factory=set)
 
 
 def max_worker_overhead(max_worker_mem_bytes: int) -> int:
@@ -402,8 +412,12 @@ class Engine:
         self.idle = threading.Event()
         self.idle.set()
         self._snapshot: tuple[str, ...] = ()
+        self._snapshot_names: tuple[str, ...] = ()
 
         self.run_id = RunId.new()
+        # A squeue line of this run's workers that does not parse fails the
+        # poll (R3-1).
+        self.slurm.worker_prefix = WorkerName.prefix(self.run_id)
         self.index: RunIndex | None = None
         self.heartbeat: Heartbeat | None = None
         self.history: HistoryWriter | None = None
@@ -445,6 +459,7 @@ class Engine:
         self.index_failed = False
         self.hold_episode = False
         self.kept_dirs = 0
+        self.history_errors = 0
         self.calibrations_done: set[tuple[str, str, str | None]] = set()
 
     # ------------------------------------------------------------------
@@ -523,6 +538,10 @@ class Engine:
             self._snapshot = tuple(
                 w.job_id for w in self.workers.values() if w.job_id is not None
             )
+            self._snapshot_names = tuple(
+                [w.name for w in self.workers.values() if w.job_id is None]
+                + sorted(self.adopted_names)
+            )
             self.idle.set()
 
     def _cycle_failed(self, e: Exception) -> None:
@@ -545,8 +564,21 @@ class Engine:
             )
 
     def _run_cycle(self) -> None:
-        self._ensure_plan()
         self._check_stopping()
+        stop = self._stop_reason()
+        if stop is not None:
+            # Idempotent; also catches jobs a crashed earlier attempt left
+            # held (#17 R2-5).
+            self._fail_held(stop)
+        try:
+            self._ensure_plan()
+            plan_error: Exception | None = None
+        except Exception as e:
+            # R3-2: without the co-process, still drain, poll and collect
+            # (its requests there are best-effort); only packing needs it.
+            # The cycle counts as failed, so after max_cycle_error_time the
+            # held jobs (also those drained now) are reported.
+            plan_error = e
         drained = self._drain_inbox()
         ended: list[Worker] = []
         if self.poll_due or self._poll_interval_passed():
@@ -559,11 +591,18 @@ class Engine:
         if self.recovery is not None:
             self.recovery.tick()
         self._check_stopping()
-        if self.stopping is None and not self.index_failed and not self.cancelled:
+        if (
+            plan_error is None
+            and self.stopping is None
+            and not self.index_failed
+            and not self.cancelled
+        ):
             self._pack_and_submit(inbox_quiet=drained == 0)
         self._update_hold_episode()
         if self.plan is not None:
             self.plan.drain_stderr()
+        if plan_error is not None:
+            raise CycleError(f"plan --serve cannot be started: {plan_error}")
 
     def _poll_interval_passed(self) -> bool:
         return (
@@ -590,11 +629,13 @@ class Engine:
         if self.plan is not None and self.plan.alive():
             return
         replay = self.plan is not None or self.plan_restarts > 0
+        recorded = False
         if self.plan is not None:
             self.plan.kill()
             self.plan = None
             self.crashes.record()
-        no_history = self.crashes.no_history
+            recorded = True
+        no_history = self.crashes.history_off()
         if replay:
             self.host.warning(
                 "slurm-lustre: restarting plan --serve"
@@ -605,31 +646,33 @@ class Engine:
                 )
                 + "; replaying its state."
             )
-        plan = PlanProcess(
-            self.binary, no_history=no_history, log=self._plan_log, env=self.plan_env
-        )
+        plan: PlanProcess | None = None
         try:
+            plan = PlanProcess(
+                self.binary,
+                no_history=no_history,
+                log=self._plan_log,
+                env=self.plan_env,
+            )
             plan.hello(
                 __version__, self.state.root.resolve(), self.run_id, self.plan_settings
             )
         except Exception:
-            plan.kill()
-            self.crashes.record()
+            if plan is not None:
+                plan.kill()
+            if not recorded:
+                # One event per failed start attempt (R4-3).
+                self.crashes.record()
             self.plan_restarts += 1
             raise
+        assert plan is not None
         self.plan = plan
         if replay:
             self._replay()
         self.plan_restarts += 1
 
     def _replay(self) -> None:
-        tasks = [
-            self._plan_task(
-                e, state="submitting" if e.state == "submitting" else "held"
-            )
-            for e in self.entries.values()
-            if e.state in ("held", "submitting")
-        ]
+        tasks = [self._plan_task(e) for e in self.entries.values() if e.state == "held"]
         if tasks:
             reply = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
             self._store_predictions(reply, tasks)
@@ -643,7 +686,8 @@ class Engine:
         """One request. A crash, and also an ``error`` reply, kills the
         co-process: the next cycle restarts it and replays the mirror, so
         its state never diverges from the plugin's (#17 A1)."""
-        assert self.plan is not None
+        if self.plan is None or not self.plan.alive():
+            raise PlanCrash("plan --serve is not running")
         try:
             return self.plan.request(make, expect)
         except PlanCrash:
@@ -652,6 +696,14 @@ class Engine:
         except PlanError as e:
             self.plan.kill()
             raise PlanCrash(f"plan --serve refused a request: {e}") from e
+
+    def _soft(self, what: str, action: Callable[[], None]) -> None:
+        """A request whose loss the replay repairs: a crash is logged, the
+        co-process is restarted next cycle (R3-2)."""
+        try:
+            action()
+        except PlanCrash as e:
+            self.host.debug(f"slurm-lustre: {what} not sent ({e}).")
 
     def _ack(self, make: Callable[[int], Any]) -> None:
         from .formats import AckReply
@@ -707,6 +759,13 @@ class Engine:
     # ------------------------------------------------------------------
     # Stopping (D22) and failing held jobs.
 
+    def _stop_reason(self) -> str | None:
+        if self.stopping is not None:
+            return self.stopping
+        if self.index_failed:
+            return "the run index cannot be written"
+        return None
+
     def _check_stopping(self) -> None:
         if self.stopping is not None:
             return
@@ -721,12 +780,16 @@ class Engine:
         self._fail_held(reason)
 
     def _fail_held(self, reason: str) -> None:
+        """Reports every held job as an error. All reports come first; the
+        ``remove`` to plan --serve is best-effort and no ``update`` is sent
+        for jobs failed anyway (#17 R2-5). Idempotent: called every cycle
+        while the plugin stops submitting."""
         held = [e for e in self.entries.values() if e.state == "held"]
         if not held:
             return
         ids = [e.task_id for e in held]
         for e in held:
-            self._report_error(e, f"Not run: {reason}.", [])
+            self._finish_error(e, f"Not run: {reason}.", [])
         with contextlib.suppress(Exception):
             if self.plan is not None and self.plan.alive():
                 self._ack(lambda i: RemoveRequest(id=i, task_ids=ids))
@@ -758,25 +821,21 @@ class Engine:
                 break
             drained += 1
             if rec.error is not None:
-                self.host.report_error(
+                self._report_job_error(
                     rec.job,
-                    None,
                     f"slurm-lustre could not prepare the job: "
                     f"{type(rec.error).__name__}: {rec.error}",
-                    [],
                 )
                 continue
             if rec.refused is not None:
-                self.host.report_error(
-                    rec.job, None, f"slurm-lustre refuses the job: {rec.refused}.", []
+                self._report_job_error(
+                    rec.job, f"slurm-lustre refuses the job: {rec.refused}."
                 )
                 continue
             if self.stopping is not None or self.index_failed or self.cancelled:
-                self.host.report_error(
+                self._report_job_error(
                     rec.job,
-                    None,
                     f"Not run: {self.stopping or 'the plugin stopped submitting'}.",
-                    [],
                 )
                 continue
             if rec.job in self.entries:
@@ -793,18 +852,27 @@ class Engine:
             except Exception as e:
                 # One bad record never strands the others (#17 A1).
                 self.conflicts.remove(rec.job)
-                self.entries.pop(rec.job, None)
-                self.host.report_error(
+                entry = self.entries.pop(rec.job, None)
+                if entry is not None:
+                    self.by_task.pop(entry.task_id, None)
+                self._report_job_error(
                     rec.job,
-                    None,
                     f"slurm-lustre could not accept the job: {type(e).__name__}: {e}",
-                    [],
                 )
         if new:
-            tasks = [self._plan_task(e) for e in new]
+            self._add_soft(new)
+        return drained
+
+    def _add_soft(self, entries: list[Entry]) -> None:
+        """``add`` of held jobs; if plan --serve is down, the replay of the
+        restarted co-process adds them."""
+        tasks = [self._plan_task(e) for e in entries]
+
+        def add() -> None:
             reply = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
             self._store_predictions(reply, tasks)
-        return drained
+
+        self._soft("add", add)
 
     def _accept(self, rec: JobRecord) -> Entry:
         """Enters one job into the registry and the conflict map."""
@@ -1079,17 +1147,24 @@ class Engine:
             escalation = self.escalations.setdefault(
                 entry.rec.outputs_key(), outcomes.Escalation()
             )
-            decision = outcomes.decide(
-                line,
-                entry.limits,
-                entry.counters,
-                escalation,
-                self.caps,
-                self.raw.max_interruptions,
-            )
-            record = self._history(entry, w, decision)
-            if record is not None:
-                records.append(record)
+            decision = w.decisions.get(task_id)
+            if decision is None:
+                # Once per (worker, task): a repeated collection never
+                # counts an interruption or a limit hit twice (R2-2).
+                decision = outcomes.decide(
+                    line,
+                    entry.limits,
+                    entry.counters,
+                    escalation,
+                    self.caps,
+                    self.raw.max_interruptions,
+                )
+                w.decisions[task_id] = decision
+            if task_id not in w.recorded:
+                w.recorded.add(task_id)
+                record = self._history(entry, w, decision)
+                if record is not None:
+                    records.append(record)
             aux = (
                 self._aux_logs(w, task_id, line)
                 if decision.action is outcomes.Action.ERROR
@@ -1121,8 +1196,7 @@ class Engine:
         # make the worker be collected (and reported) twice; a restarted
         # co-process gets the new state by replay.
         del self.workers[w.seq]
-        if self._index(RunIndexCollected(at=self.now(), seq=w.seq)):
-            self._retention(w, any_failed or w.manifest_unreadable)
+        collected_written = self._index(RunIndexCollected(at=self.now(), seq=w.seq))
         request = self.mirror.collected(collected_ids)
         new_tasks = []
         stop = self.stopping or (
@@ -1141,16 +1215,25 @@ class Engine:
                 released += self._finish_error(entry, f"Not retried: {stop}.", [])
             else:
                 new_tasks.append(self._plan_task(entry))
+        # Retention last of the state changes (it never raises, R2-3), then
+        # the requests to plan --serve.
+        if collected_written:
+            self._retention(w, any_failed or w.manifest_unreadable)
         if records:
             from .formats import ObserveRequest
 
-            self._ack(lambda i: ObserveRequest(id=i, records=records))
+            self._soft(
+                "observe",
+                lambda: self._ack(lambda i: ObserveRequest(id=i, records=records)),
+            )
         if request is not None:
             ids = request.task_ids
-            self._ack(lambda i: CollectedRequest(id=i, task_ids=ids))
+            self._soft(
+                "collected",
+                lambda: self._ack(lambda i: CollectedRequest(id=i, task_ids=ids)),
+            )
         if new_tasks:
-            reply = self._call(lambda i: AddRequest(id=i, tasks=new_tasks), AddReply)
-            self._store_predictions(reply, new_tasks)
+            self._add_soft([e for e in rehold if self.entries.get(e.rec.job) is e])
         self._unblock(released)
 
     def _log_rehold(self, entry: Entry, d: outcomes.Decision, where: str) -> None:
@@ -1194,7 +1277,7 @@ class Engine:
             if spans is not None:
                 with contextlib.suppress(OSError):
                     rebuild_task_file(path, stream, spans)
-            if path.exists():
+            if os.path.exists(path):  # never raises (R3-5)
                 result.append(str(path))
         return result
 
@@ -1235,7 +1318,16 @@ class Engine:
             slurm_job_id=SlurmJobId(w.job_id) if w.job_id else None,
             host=w.host,
         )
-        self.history.append(record)
+        try:
+            self.history.append(record)
+        except OSError as e:
+            # History is advisory: never block a collection (#17 R2-2).
+            self.history_errors += 1
+            if self.history_errors == 1:
+                self.host.warning(
+                    f"slurm-lustre: cannot write the history ({e}); predictions "
+                    "will not learn from this run's results."
+                )
         return record
 
     def _finish_success(self, entry: Entry) -> list[Any]:
@@ -1244,18 +1336,43 @@ class Engine:
         info = entry.info or self.host.report_submission(entry.rec.job, "")
         self._forget(entry)
         self.host.report_success(info)
-        return self.conflicts.remove(entry.rec.job)
+        return self._leave_conflicts(entry)
+
+    def _leave_conflicts(self, entry: Entry) -> list[Any]:
+        """Removes a reported job from the conflict map and clears the
+        ``blocked`` flag of every job it released, at once (#17 R2-1). The
+        ``update`` requests to plan --serve come later and are best-effort
+        (:meth:`_unblock`): a restarted co-process gets the flags by replay."""
+        released = self.conflicts.remove(entry.rec.job)
+        for key in released:
+            other = self.entries.get(key)
+            if other is not None and other.blocked:
+                other.blocked = False
+                other.unblock_pending = True
+        return released
 
     def _finish_error(self, entry: Entry, message: str, aux: list[str]) -> list[Any]:
         if self.entries.get(entry.rec.job) is not entry:
             return []  # already reported
         self._forget(entry)
+        # R3-3: before the report; Snakemake's scheduler thread may raise
+        # job.attempt for a restart as soon as the error is queued.
+        stops = self.host.error_stops(entry.rec.job)
         self.host.report_error(entry.rec.job, entry.info, message, aux)
-        if self.predicted_stop is None and self.host.error_stops(entry.rec.job):
-            # D22: Snakemake enters its error state when its scheduler thread
-            # handles this error; stop submitting now, not a cycle later.
+        self._note_error(stops)
+        return self._leave_conflicts(entry)
+
+    def _note_error(self, stops: bool) -> None:
+        """D22: Snakemake enters its error state when its scheduler thread
+        handles this error; stop submitting now, not a cycle later."""
+        if self.predicted_stop is None and stops:
             self.predicted_stop = "a job failed and --keep-going is not set"
-        return self.conflicts.remove(entry.rec.job)
+
+    def _report_job_error(self, job: Any, message: str) -> None:
+        """A job that never entered the registry (drain refusals, R2-8)."""
+        stops = self.host.error_stops(job)
+        self.host.report_error(job, None, message, [])
+        self._note_error(stops)
 
     def _report_error(self, entry: Entry, message: str, aux: list[str]) -> None:
         """Reports a job as an error and unblocks the jobs waiting for it."""
@@ -1269,23 +1386,33 @@ class Engine:
         self.mirror.removed([entry.task_id])
 
     def _unblock(self, keys: Iterable[Any]) -> None:
+        """Tells plan --serve about jobs released from the conflict map (the
+        plugin's flags were cleared by :meth:`_leave_conflicts` already).
+        Best-effort: if the co-process dies, the next cycle restarts it and
+        the replay carries the right flags (#17 R2-1)."""
         for key in keys:
             entry = self.entries.get(key)
-            if entry is None or not entry.blocked:
+            if entry is None or not entry.unblock_pending:
                 continue
-            entry.blocked = False
-            if entry.state == "held":
-                flags = entry.rec.flags(False, entry.own_worker)
-                escalation = self.escalations.get(entry.rec.outputs_key())
-                esc = escalation.limits if escalation and escalation.retries else None
-                request = UpdateRequest(
-                    id=0,
-                    task_id=entry.task_id,
-                    flags=flags,
-                    not_before=entry.not_before,
-                    escalated=esc,
-                )
+            entry.unblock_pending = False
+            if entry.state != "held" or entry.blocked:
+                continue
+            if self.plan is None or not self.plan.alive():
+                continue  # replayed with the right flags
+            flags = entry.rec.flags(False, entry.own_worker)
+            escalation = self.escalations.get(entry.rec.outputs_key())
+            esc = escalation.limits if escalation and escalation.retries else None
+            request = UpdateRequest(
+                id=0,
+                task_id=entry.task_id,
+                flags=flags,
+                not_before=entry.not_before,
+                escalated=esc,
+            )
+            try:
                 self._ack(_with_id(request))
+            except PlanCrash as e:
+                self.host.warning(f"slurm-lustre: {e}; plan --serve is restarted.")
 
     def _retention(self, w: Worker, failed: bool) -> None:
         policy = self.raw.keep_worker_dirs
@@ -1318,7 +1445,7 @@ class Engine:
             return []
         return self._existence_check(pending)
 
-    def _existence_check(self, workers: list[Worker]) -> list[Worker]:
+    def _existence_check(self, workers: list[Worker]) -> list[Worker]:  # noqa: PLR0912
         for w in workers:
             if not w.tombstoned:
                 tombstone(w.dir)
@@ -1330,7 +1457,7 @@ class Engine:
             names=[w.name for w in workers],
             start=self.index.header.started_at,
             # Asked only once squeue answered without the job (B5).
-            manifest_exists=lambda name: (dirs[name] / MANIFEST).exists(),
+            manifest_exists=lambda name: os.path.exists(dirs[name] / MANIFEST),
         )
         verdicts = query.run(self.slurm)
         ended = []
@@ -1349,18 +1476,26 @@ class Engine:
             w.needs_check = False
             if v.kind in (Existence.RUNNING, Existence.ENDED):
                 w.job_id = v.job_id or w.job_id
-                # In memory first, then the index (B2).
-                self._mark_submitted(w)
+                # The plugin's state, the files and the index first, the
+                # request to plan --serve last (B2, R3-4).
+                w.state = "submitted"
+                if v.kind is Existence.RUNNING:
+                    with contextlib.suppress(OSError):
+                        untombstone(w.dir)
+                        w.tombstoned = False
+                        if v.detail == "PENDING":
+                            # Renamed back before it could start: it runs
+                            # normally, a missing line is an interruption
+                            # again (R4-6).
+                            w.ever_tombstoned = False
                 if w.job_id is not None:
                     self._index(
                         RunIndexSubmitted(
                             at=now, seq=w.seq, slurm_job_id=SlurmJobId(w.job_id)
                         )
                     )
+                self._mark_submitted(w)
                 if v.kind is Existence.RUNNING:
-                    with contextlib.suppress(FileNotFoundError):
-                        untombstone(w.dir)
-                    w.tombstoned = False
                     self.host.info(
                         f"slurm-lustre: worker {w.name} exists although sbatch "
                         f"failed (Slurm job {w.job_id or '?'}, {v.detail})."
@@ -1423,15 +1558,17 @@ class Engine:
             e.limits = None
             e.not_before = not_before
         ids = [e.task_id for e in entries]
-        reply = self._call(
-            lambda i: ReleaseRequest(id=i, task_ids=ids, not_before=not_before),
-            ReleaseReply,
-        )
-        unknown = set(reply.unknown)
-        if unknown:
-            tasks = [self._plan_task(e) for e in entries if e.task_id in unknown]
-            add = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
-            self._store_predictions(add, tasks)
+
+        def release() -> None:
+            reply = self._call(
+                lambda i: ReleaseRequest(id=i, task_ids=ids, not_before=not_before),
+                ReleaseReply,
+            )
+            unknown = set(reply.unknown)
+            if unknown:
+                self._add_soft([e for e in entries if e.task_id in unknown])
+
+        self._soft("release", release)
 
     def _mark_submitted(self, w: Worker) -> None:
         """The worker exists in Slurm: polled from now on. The plugin's
@@ -1439,7 +1576,10 @@ class Engine:
         w.state = "submitted"
         ids = list(w.task_ids)
         self.mirror.forget(ids)
-        self._ack(lambda i: SubmittedRequest(id=i, task_ids=ids))
+        self._soft(
+            "submitted",
+            lambda: self._ack(lambda i: SubmittedRequest(id=i, task_ids=ids)),
+        )
 
     def _index(self, line: Any) -> bool:
         """Appends to the run index. A failure stops submission (T12) and
@@ -1515,10 +1655,25 @@ class Engine:
                 for t in packed.tasks
                 if t.task_id in self.by_task
             ]
-            if failed or self.stop.is_set():
+            if (
+                failed
+                or self.stop.is_set()
+                or self.predicted_stop is not None
+                or self.stopping is not None
+                or self.index_failed
+            ):
+                # R2-8, R4-4: also after an error that stops Snakemake or a
+                # failed index write.
                 unsubmitted += entries
                 continue
-            worker = self._submit(packed)
+            try:
+                worker = self._submit(packed)
+            except Exception:
+                # R4-5: plan --serve may hold the remaining packed tasks as
+                # "submitting"; restart it so that the replay restores them.
+                if self.plan is not None:
+                    self.plan.kill()
+                raise
             if worker is not None and worker.needs_check:
                 failed.append(worker)
         if failed:
@@ -1828,14 +1983,21 @@ class Engine:
                     tombstone(w.dir)
                     w.tombstoned = True
         ids = [w.job_id for w in self.workers.values() if w.job_id is not None]
+        names: list[str] = [w.name for w in self.workers.values() if w.job_id is None]
+        names += sorted(self.adopted_names)
+        # R2-10: the id-less workers' ids from one squeue, then one scancel
+        # for everything; by name only for what squeue could not answer.
+        unresolved = list(names)
+        if names:
+            with contextlib.suppress(Exception):
+                rows, _ = self.slurm.squeue_all_names(names)
+                if rows is not None:
+                    ids += [r.job_id for r in rows if not is_terminal(r.state)]
+                    unresolved = []
         with contextlib.suppress(Exception):
             if ids:
                 self.slurm.scancel_ids(ids)
-        for w in self.workers.values():
-            if w.job_id is None:
-                with contextlib.suppress(Exception):
-                    self.slurm.scancel_name(w.name)
-        for name in self.adopted_names:
+        for name in unresolved:
             with contextlib.suppress(Exception):
                 self.slurm.scancel_name(name)
         if self.index is not None:
@@ -1848,11 +2010,15 @@ class Engine:
             )
 
     def best_effort_cancel(self) -> None:
-        """``cancel_jobs`` without an acknowledgement (another thread)."""
+        """``cancel_jobs`` without an acknowledgement (another thread): the
+        snapshot's ids, then its id-less workers by name (R2-10)."""
         with contextlib.suppress(Exception):
             ids = list(self.snapshot_ids())
             if ids:
                 self.slurm.scancel_ids(ids)
+        for name in self._snapshot_names:
+            with contextlib.suppress(Exception):
+                self.slurm.scancel_name(name)
 
     def shutdown(
         self, local_jobs: Iterable[tuple[str, JobDirs, frozenset[Any]]] = ()

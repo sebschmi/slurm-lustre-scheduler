@@ -139,3 +139,16 @@ def test_coprocess_crash_restart_no_history() -> None:
     t[0] = 800
     counter.record()
     assert counter.no_history
+
+
+def test_no_history_ends_after_a_healthy_period() -> None:
+    """R4-3: --no-history is dropped after 30 min without a crash."""
+    t = [0.0]
+    counter = CrashCounter(now=lambda: t[0])
+    for t[0] in (0.0, 10.0, 20.0):
+        counter.record()
+    assert counter.history_off()
+    t[0] = 20.0 + 1799
+    assert counter.history_off()
+    t[0] = 20.0 + 1800
+    assert not counter.history_off()

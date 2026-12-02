@@ -99,6 +99,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from . import outcomes
 from .conflicts import JobDirs
+from .core import FATAL_RESCANCEL_S, MANIFEST_RETRIES, Worker, slurm_output
 from .formats import (
     ActiveLine,
     Batch,
@@ -303,6 +304,26 @@ def read_active(state: StateDir) -> list[ActiveLine]:
     return list(read_self_describing(ActiveLine, data).lines)
 
 
+def read_manifest(path: Path) -> tuple[ManifestSummary | None, str, str | None]:
+    """An orphan's manifest: (summary, host, problem). The problem is set
+    when a retry may help (an I/O error other than ENOENT, an invalid or
+    torn header), as ``Engine._read_manifest`` (#17 B8); a missing manifest
+    is no problem (the worker ran nothing)."""
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None, "unknown", None
+    except OSError as e:
+        return None, "unknown", f"cannot read the manifest: {e}"
+    try:
+        read = read_with_header(ManifestHeader, ManifestLine, data)
+    except FormatError as e:
+        return None, "unknown", f"invalid manifest: {e}"
+    if read.header is None:
+        return None, "unknown", "the manifest has no valid header"
+    return ManifestSummary.from_lines(read.lines), read.header.host, None
+
+
 # ---------------------------------------------------------------------------
 # Claim files.
 
@@ -476,6 +497,9 @@ def classify(ref: WorkerRef, rows: Sequence[QueueRow] | None) -> Act:
 OrphanStatus = Literal["adopted", "unknown"]
 
 
+MatchKey = tuple[tuple[str, ...], str]
+
+
 @dataclass
 class Orphan:
     """A worker of a dead run that this run adopted."""
@@ -493,6 +517,19 @@ class Orphan:
     status: OrphanStatus = "adopted"
     tombstoned: bool = False
     keys: list[Hashable] = field(default_factory=list)
+    #: Tasks whose history line is written (a retried collection writes
+    #: none twice, as ``Worker.recorded``).
+    recorded: set[str] = field(default_factory=set)
+    #: ``.tasks.json`` could not be read (review P7-2): the orphan blocks
+    #: every new job and is cancelled.
+    unreadable: bool = False
+    #: Collections retried because the manifest was unreadable (P7-4).
+    manifest_retries: int = 0
+    retry_collect: bool = False
+    #: The fatal-pending state (A1, review P7-1), as for an own worker.
+    pending: Worker | None = None
+    #: The match keys its collection added (review P7-7).
+    match_keys: list[MatchKey] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -503,9 +540,6 @@ class OrphanSuccess:
     worker: WorkerName
     task_id: str
     started_at: float
-
-
-MatchKey = tuple[tuple[str, ...], str]
 
 
 def match_key(outputs: Iterable[str], shellcmd_sha256: str) -> MatchKey:
@@ -550,6 +584,7 @@ class Compaction:
     fds: list[int]
     claims: list[Path]
     rules: list[str]
+    log: Path
 
 
 # ---------------------------------------------------------------------------
@@ -574,6 +609,11 @@ class Recovery:
         self.observations: list[HistoryRecord] = []
         self.compaction: Compaction | None = None
         self.counts: dict[str, int] = {}
+        #: Drained jobs by match key while orphans are adopted (P7-7): the
+        #: jobs a collected orphan may have run, without scanning all.
+        self.by_match: dict[MatchKey, list[Any]] = {}
+        #: Task ids to remove from plan --serve in one request (P7-7).
+        self.removals: list[Any] = []
 
     @property
     def run_id(self) -> RunId:
@@ -599,7 +639,16 @@ class Recovery:
             for run_id in open_runs(read_active(self.state)):
                 if run_id == self.run_id:
                     continue
-                got = self._claim(run_id)
+                try:
+                    got = self._claim(run_id)
+                except OSError as e:
+                    # Review P7-9: one unreadable run never stops the start;
+                    # it stays open and a later run tries again.
+                    self.engine.host.warning(
+                        f"slurm-lustre: cannot check run {run_id} for recovery "
+                        f"({e}); it is left alone."
+                    )
+                    continue
                 if got is not None:
                     claimed.append(got)
             if not claimed:
@@ -651,7 +700,10 @@ class Recovery:
                 view.close()
                 return None
             foreign = header.host != self.me.host
-            if foreign and self.setting == "never":
+            flock_proof = header.liveness == "flock" and self.mode == "flock"
+            if foreign and self.setting == "never" and not flock_proof:
+                # Review P7-8: `never` covers only what the coherent flock
+                # cannot prove (heartbeat mode on either side).
                 view.close()
                 return None
             state = process_state(Identity.of(header), self.me)
@@ -755,8 +807,8 @@ class Recovery:
         state = process_state(Identity.of(claim), self.me)
         if state is not ProcessState.UNKNOWN:
             return state is ProcessState.ALIVE
-        if self.setting == "always":
-            return False
+        # Review P7-3: `always` applies to candidates only, never to the
+        # claims of other recoverers.
         view = open_index(self.state, claim.claimant, write=True)
         if view is None or view.header is None:
             if view is not None:
@@ -797,6 +849,10 @@ class Recovery:
 
     def _recover(self, claimed: list[Claimed]) -> None:  # noqa: PLR0912
         refs = worker_refs(c.view for c in claimed)
+        # Garbled squeue lines of the dead runs' workers fail closed.
+        self.engine.slurm.adopted_prefixes |= {
+            WorkerName.prefix(r.run_id) for r in refs.values()
+        }
         started = {
             str(c.view.run_id): c.view.header.started_at
             for c in claimed
@@ -829,7 +885,7 @@ class Recovery:
                 self._discard_files(ref.run_id, ref.seq)
                 self._count("abandoned")
                 continue
-            tasks = self._load_tasks(ref)
+            tasks, readable = self._load_tasks(ref)
             if tasks is None:
                 self._count("already collected")
                 continue
@@ -843,6 +899,7 @@ class Recovery:
                 or self._started_at(ref.run_id)
                 or fallback_start,
                 job_id=ref.job_id,
+                unreadable=not readable,
             )
             if act is Act.CHECK:
                 check.append(orphan)
@@ -852,10 +909,17 @@ class Recovery:
                 self._adopt(orphan)
         if check:
             self._existence_check(check)
+        self._update_prefixes()
         if self.counts:
             summary = ", ".join(f"{n} {what}" for what, n in self.counts.items())
             runs = ", ".join(f"{c.view.run_id} ({c.reason})" for c in claimed)
             self._log(f"recovered runs {runs}: workers: {summary}.")
+
+    def _update_prefixes(self) -> None:
+        """Only runs with an orphan still in Slurm keep their prefix."""
+        self.engine.slurm.adopted_prefixes = {
+            WorkerName.prefix(o.run_id) for o in self.orphans.values()
+        }
 
     def _count(self, what: str) -> None:
         self.counts[what] = self.counts.get(what, 0) + 1
@@ -866,23 +930,24 @@ class Recovery:
             return None
         return view.header.started_at
 
-    def _load_tasks(self, ref: WorkerRef) -> list[TaskPaths] | None:
-        """The worker's ``.tasks.json``; None if it is gone (the worker was
-        collected and cleaned up, T6). An unreadable file gives no tasks
-        (the worker is still handled in Slurm)."""
+    def _load_tasks(self, ref: WorkerRef) -> tuple[list[TaskPaths] | None, bool]:
+        """The worker's ``.tasks.json`` and whether it was readable; None if
+        it is gone (the worker was collected and cleaned up, T6). An
+        unreadable file (EIO, another format version) gives no tasks and
+        False: such a worker, if alive, blocks everything (review P7-2)."""
         path = self.state.tasks_json(ref.run_id, ref.seq)
         try:
             text = path.read_text()
         except FileNotFoundError:
-            return None
+            return None, True
         except OSError as e:
             self.engine.host.warning(f"slurm-lustre: cannot read {path}: {e}")
-            return []
+            return [], False
         try:
-            return list(parse_document(WorkerTasks, text.strip()).tasks)
+            return list(parse_document(WorkerTasks, text.strip()).tasks), True
         except FormatError as e:
             self.engine.host.warning(f"slurm-lustre: {path}: {e}")
-            return []
+            return [], False
 
     # ------------------------------------------------------------------
     # Adopting, checking, collecting.
@@ -911,9 +976,31 @@ class Recovery:
             )
             self.engine.conflicts.add(key, dirs)
             o.keys.append(key)
+        if o.unreadable:
+            self._block_everything(o)
         self.orphans[(str(o.run_id), o.seq)] = o
         self.engine.adopted_names.add(str(o.name))
         self._count("adopted" if status == "adopted" else "adopted (unknown)")
+
+    def _block_everything(self, o: Orphan) -> None:
+        """Review P7-2 (fail safe): a live orphan whose tasks are unknown
+        could be running any job. It enters the conflict map as a writer of
+        the whole tree ``/``, so every new job waits until it has left the
+        queue, and it is cancelled (its results could never be matched).
+        Then it is collected without tasks and the jobs run here."""
+        key = ("orphan-unknown", str(o.run_id), o.seq)
+        self.engine.conflicts.add(key, JobDirs(write_trees=frozenset({"/"})))
+        o.keys.append(key)
+        self.engine.host.error(
+            f"slurm-lustre: worker {o.name} of a dead run is still in Slurm, but "
+            f"its task list {self.state.tasks_json(o.run_id, o.seq)} cannot be "
+            "read, so its jobs are unknown: it is cancelled, and no job is "
+            "started until it has left the queue."
+        )
+        if o.job_id is not None:
+            self.engine.slurm.scancel_ids([o.job_id])
+        else:
+            self.engine.slurm.scancel_name(o.name)
 
     def _existence_check(self, orphans: list[Orphan]) -> None:
         for o in orphans:
@@ -978,36 +1065,67 @@ class Recovery:
         self.orphans.pop((str(o.run_id), o.seq), None)
         self.engine.adopted_names.discard(str(o.name))
         released: list[Any] = []
-        if self.matches:
-            # Jobs whose result the orphan produced are done, whatever else
-            # still blocks them.
-            for entry in list(self.engine.entries.values()):
-                if entry.state == "held" and self._matches(entry.rec):
+        # Jobs whose result the orphan produced are done, whatever else
+        # still blocks them; only the jobs with its match keys are looked at
+        # (review P7-7).
+        for mkey in o.match_keys:
+            for job in self.by_match.pop(mkey, []):
+                entry = self.engine.entries.get(job)
+                if (
+                    entry is not None
+                    and entry.state == "held"
+                    and self._matches(entry.rec)
+                ):
                     released += self._succeed(entry)
+        o.match_keys = []
+        if not self.orphans:
+            self.by_match.clear()
         for key in o.keys:
-            released += self.engine.conflicts.remove(key)
+            # As Engine._leave_conflicts: the released jobs' flags are
+            # cleared at once, plan --serve is told by _unblock.
+            for other_key in self.engine.conflicts.remove(key):
+                other = self.engine.entries.get(other_key)
+                if other is not None and other.blocked:
+                    other.blocked = False
+                    other.unblock_pending = True
+                released.append(other_key)
         o.keys = []
+        self._update_prefixes()
         self._release_blocked(released)
 
     def _release_blocked(self, keys: Iterable[Any]) -> None:
+        """Released jobs: those an orphan already ran are done (R4), the
+        others are unblocked."""
         engine = self.engine
         pending = list(keys)
         while pending:
             key = pending.pop()
             entry = engine.entries.get(key)
-            if entry is None or not entry.blocked:
+            if entry is None:
                 continue
             if entry.state == "held" and self._matches(entry.rec):
                 pending += self._succeed(entry)
             else:
                 engine._unblock([key])
+        self._flush_removals()
 
     def _succeed(self, entry: Any) -> list[Any]:
-        """A held job whose result an orphan produced: removed from
-        ``plan`` and reported successful. Returns the released keys."""
-        task_id = entry.task_id
-        self.engine._ack(lambda i: RemoveRequest(id=i, task_ids=[task_id]))
+        """A held job whose result an orphan produced: reported successful
+        and queued for one ``remove`` (:meth:`_flush_removals`). Returns
+        the released keys."""
+        self.removals.append(entry.task_id)
         return self.engine._finish_success(entry)
+
+    def _flush_removals(self) -> None:
+        """One ``remove`` for all jobs an orphan ran (review P7-7);
+        best-effort: a restarted co-process never sees them again."""
+        if not self.removals:
+            return
+        ids, self.removals = list(self.removals), []
+        self.engine._soft(
+            "remove",
+            lambda: self.engine._ack(lambda i: RemoveRequest(id=i, task_ids=ids)),
+        )
 
     def _batch(self, o: Orphan) -> Batch | None:
         for name in (BATCH, ABANDONED):
@@ -1024,16 +1142,21 @@ class Recovery:
         engine = self.engine
         batch = self._batch(o)
         limits = {t.task_id: t for t in batch.tasks} if batch is not None else {}
-        summary: ManifestSummary | None = None
-        host = "unknown"
-        try:
-            data = (o.dir / MANIFEST).read_bytes()
-            read = read_with_header(ManifestHeader, ManifestLine, data)
-            if read.header is not None:
-                host = read.header.host
-                summary = ManifestSummary.from_lines(read.lines)
-        except (OSError, FormatError):
-            summary = None
+        summary, host, problem = read_manifest(o.dir / MANIFEST)
+        if problem is not None and o.manifest_retries < MANIFEST_RETRIES:
+            # Review P7-4, as #17 B8: on Lustre an unreadable manifest may
+            # be passing. The orphan is adopted (it blocks) and collected
+            # again at the next poll.
+            o.manifest_retries += 1
+            o.retry_collect = True
+            engine.host.warning(
+                f"slurm-lustre: worker {o.name} of a dead run: {problem}; "
+                f"collecting it again at the next poll ({o.manifest_retries}/"
+                f"{MANIFEST_RETRIES})."
+            )
+            if not adopted:
+                self._adopt(o)
+            return
         any_failed = False
         records: list[HistoryRecord] = []
         for t in o.tasks:
@@ -1052,7 +1175,12 @@ class Recovery:
                 engine.caps,
                 1 << 30,
             )
-            if d.history is not None and d.measured is not None:
+            if (
+                d.history is not None
+                and d.measured is not None
+                and str(t.task_id) not in o.recorded
+            ):
+                o.recorded.add(str(t.task_id))
                 m = d.measured
                 records.append(
                     HistoryRecord(
@@ -1090,6 +1218,7 @@ class Recovery:
                 self.matches[key] = OrphanSuccess(
                     o.run_id, o.name, str(t.task_id), line.started_at
                 )
+                o.match_keys.append(key)
         if records and engine.history is not None:
             for r in records:
                 engine.history.append(r)
@@ -1110,8 +1239,13 @@ class Recovery:
 
     def _observe(self, records: list[HistoryRecord]) -> None:
         engine = self.engine
-        if engine.started and engine.plan is not None and engine.plan.alive():
-            engine._ack(lambda i: ObserveRequest(id=i, records=records))
+        if engine.started:
+            # A lost observe is repaired: a restarted plan --serve reads
+            # these records from this run's history files.
+            engine._soft(
+                "observe",
+                lambda: engine._ack(lambda i: ObserveRequest(id=i, records=records)),
+            )
         else:
             self.observations += records
 
@@ -1128,8 +1262,6 @@ class Recovery:
             self.state.tasks_json(run_id, seq),
         ]
         dirs = [wdir / "tasks", wdir / "tmp"]
-        from .core import slurm_output
-
         files.append(slurm_output(wdir, WorkerName.make(run_id, seq)))
         if job_id is not None:
             # The name before P6 #17 B11 (runs of an older plugin version).
@@ -1178,15 +1310,29 @@ class Recovery:
         then the background compaction."""
         if self.observations:
             records, self.observations = self.observations, []
-            self.engine._ack(lambda i: ObserveRequest(id=i, records=records))
+            self.engine._soft(
+                "observe",
+                lambda: self.engine._ack(
+                    lambda i: ObserveRequest(id=i, records=records)
+                ),
+            )
         self.start_compaction(self.engine.rule_names)
 
     def match(self, rec: JobRecord) -> OrphanSuccess | None:
         """A drained job whose result an orphan already produced (R4): the
-        entry is removed from the map."""
-        if not self.matches:
-            return None
-        return self._matches(rec)
+        entry is removed from the map. While orphans are adopted, other
+        shell jobs are indexed by their match key (review P7-7)."""
+        hit = self._matches(rec) if self.matches else None
+        if (
+            hit is None
+            and self.orphans
+            and rec.kind == "shell"
+            and rec.shellcmd_sha256 is not None
+            and rec.outputs
+        ):
+            key = match_key((o.path for o in rec.outputs), rec.shellcmd_sha256)
+            self.by_match.setdefault(key, []).append(rec.job)
+        return hit
 
     def _matches(self, rec: JobRecord) -> OrphanSuccess | None:
         if rec.kind != "shell" or rec.shellcmd_sha256 is None or not rec.outputs:
@@ -1209,7 +1355,7 @@ class Recovery:
         )
         return hit
 
-    def on_poll(self, rows: Sequence[QueueRow]) -> None:
+    def on_poll(self, rows: Sequence[QueueRow]) -> None:  # noqa: PLR0912
         """After every successful ``squeue --me`` of the engine: adopted
         orphans that left the queue are collected (W1); late jobs of
         never-submitted orphans are cancelled; unknown ones are checked."""
@@ -1224,18 +1370,70 @@ class Recovery:
             )
             self.engine.slurm.scancel_ids(late)
         unknown = []
+        now = self.now()
+        confirmed: list[tuple[Orphan, Worker]] = []
+        recancel: list[Worker] = []
         for o in list(self.orphans.values()):
             if o.status == "unknown":
                 unknown.append(o)
                 continue
             live = [r for r in by_name.get(str(o.name), []) if not is_terminal(r.state)]
-            if live:
+            if live and not o.retry_collect:
+                row = live[0]
                 if o.job_id is None:
-                    o.job_id = live[0].job_id
+                    o.job_id = row.job_id
+                w = self._pending_state(o)
+                if w.fatal_reason is not None:
+                    if now - w.last_scancel >= FATAL_RESCANCEL_S:
+                        recancel.append(w)
+                elif row.state == "PENDING":
+                    if self.engine._pending(w, row.reason, now):
+                        confirmed.append((o, w))
+                else:
+                    w.pending_reason = None
+                    w.fatal_candidate = None
                 continue
+            o.retry_collect = False
             self._collect(o, adopted=True)
+        if confirmed:
+            self._cancel_fatal(confirmed, now)
+        if recancel:
+            self.engine._scancel_workers(recancel, now)
         if unknown:
             self._existence_check(unknown)
+
+    def _pending_state(self, o: Orphan) -> Worker:
+        """The fatal-pending bookkeeping of an adopted orphan (review P7-1):
+        an engine :class:`~.core.Worker` used only for ``_pending`` and
+        ``_cancel_fatal``."""
+        if o.pending is None:
+            o.pending = Worker(
+                o.seq,
+                o.name,
+                o.dir,
+                [],
+                "adopted",
+                state="submitted",
+                submitted_at=o.run_started_at,
+            )
+        o.pending.job_id = o.job_id
+        return o.pending
+
+    def _cancel_fatal(self, cancel: list[tuple[Orphan, Worker]], now: float) -> None:
+        """A1 for adopted orphans: logged and cancelled like an own worker;
+        once it has left the queue it is collected (its tasks did not run)
+        and the jobs it blocked run here."""
+        for o, _ in cancel:
+            jobs = "; ".join(
+                f"rule {t.rule}, outputs {', '.join(x.path for x in t.outputs)}"
+                for t in o.tasks
+            )
+            self.engine.host.error(
+                f"slurm-lustre: worker {o.name} of the dead run {o.run_id} is "
+                f"cancelled (fatal pending reason, below); its tasks: {jobs or '-'}. "
+                "The jobs it blocked run here once it has left the queue."
+            )
+        self.engine._cancel_fatal([w for _, w in cancel], now)
 
     def tick(self) -> None:
         """Every cycle: finishes the background compaction once it ended."""
@@ -1256,24 +1454,32 @@ class Recovery:
             directory = self.state.history_dir(rule)
             if "/" in rule or rule in ("", ".", "..") or not directory.is_dir():
                 continue
+            fd = -1
             try:
                 fd = os.open(directory / COMPACTION_LOCK, os.O_RDWR | os.O_CREAT, 0o644)
-            except OSError:
-                continue
-            if not try_flock(fd):
-                os.close(fd)
-                continue
-            claim = None
-            if self.mode == "heartbeat":
-                claim = acquire_claim(
-                    directory / COMPACTION_LOCK,
-                    self._claim_record("compaction", rule),
-                    self._claimant_alive,
-                )
-                if claim is None:
+                if not try_flock(fd):
                     os.close(fd)
                     continue
-                claims.append(claim)
+                claim = None
+                if self.mode == "heartbeat":
+                    claim = acquire_claim(
+                        directory / COMPACTION_LOCK,
+                        self._claim_record("compaction", rule),
+                        self._claimant_alive,
+                    )
+                    if claim is None:
+                        os.close(fd)
+                        continue
+                    claims.append(claim)
+            except OSError as e:
+                # Review P7-9: compaction is optional; skip the rule.
+                engine.host.warning(
+                    f"slurm-lustre: history of rule {rule} not compacted: {e}"
+                )
+                if fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                continue
             fds.append(fd)
             locked.append(rule)
         if not locked:
@@ -1287,16 +1493,20 @@ class Recovery:
             str(self.run_id),
             *locked,
         ]
+        log = self.state.runs / f"{self.run_id}.compact.log"
         try:
-            proc = subprocess.Popen(
-                argv,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-                pass_fds=fds,
-            )
+            # Review P7-5: the output goes to a file, never a pipe that
+            # could fill up while nobody reads it.
+            with open(log, "w") as out:
+                proc = subprocess.Popen(
+                    argv,
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    start_new_session=True,
+                    pass_fds=fds,
+                )
         except OSError as e:
             engine.host.warning(f"slurm-lustre: cannot start the compaction: {e}")
             for fd in fds:
@@ -1304,19 +1514,56 @@ class Recovery:
             for claim in claims:
                 release_claim(claim)
             return
-        self.compaction = Compaction(proc, fds, claims, locked)
+        # Review P7-6: the claims name the child, so they stay valid while
+        # it runs even if this process dies.
+        for claim in claims:
+            with contextlib.suppress(OSError):
+                self._reassign_claim(claim, proc.pid)
+        self.compaction = Compaction(proc, fds, claims, locked, log)
+
+    def _reassign_claim(self, path: Path, pid: int) -> None:
+        """Rewrites our claim with the identity of the process doing the
+        work (write a temporary file, then rename over our own claim)."""
+        claim = parse_document(Claim, path.read_text().strip())
+        new = Claim(
+            purpose=claim.purpose,
+            target=claim.target,
+            claimant=claim.claimant,
+            host=claim.host,
+            boot_id=claim.boot_id,
+            pid=pid,
+            pid_start_ticks=pid_start_ticks(pid),
+            at=claim.at,
+        )
+        tmp = path.with_name(f".{path.name}.tmp.{self.run_id}")
+        tmp.write_text(to_canonical(new) + "\n")
+        os.replace(tmp, path)
 
     def _finish_compaction(self, c: Compaction, timeout: float | None = None) -> None:
         try:
-            out, err = c.proc.communicate(timeout=timeout)
+            c.proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             with contextlib.suppress(OSError):
                 os.killpg(c.proc.pid, 9)
-            out, err = c.proc.communicate()
-        for line in out.splitlines():
-            self.engine.host.debug(f"slurm-lustre: history {line}")
-        for line in err.splitlines():
+            c.proc.wait()
+        try:
+            lines = c.log.read_text(errors="replace").splitlines()
+        except OSError:
+            lines = []
+        errors = [ln for ln in lines if ln.startswith("compact")]
+        for line in lines:
+            if not line.startswith("compact"):
+                self.engine.host.debug(f"slurm-lustre: history {line}")
+        for line in errors[:20]:
             self.engine.host.warning(f"slurm-lustre: history compaction: {line}")
+        if len(errors) > 20:
+            self.engine.host.warning(
+                f"slurm-lustre: history compaction: {len(errors) - 20} more errors "
+                f"(see {c.log})."
+            )
+        else:
+            with contextlib.suppress(OSError):
+                c.log.unlink()
         for fd in c.fds:
             with contextlib.suppress(OSError):
                 os.close(fd)
