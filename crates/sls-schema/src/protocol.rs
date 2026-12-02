@@ -459,6 +459,13 @@ pub enum PlanRequest {
         id: u64,
         task_ids: Vec<TaskId>,
     },
+    /// Clears the `blocked` flag of many held tasks at once (a released
+    /// conflict); unknown ids are ignored. One line instead of one
+    /// `update` per task (P7 review P7R4-2).
+    Unblock {
+        id: u64,
+        task_ids: Vec<TaskId>,
+    },
     /// New observations; the refit runs asynchronously.
     Observe {
         id: u64,
@@ -515,6 +522,7 @@ impl PlanRequest {
             PlanRequest::Add { id, .. }
             | PlanRequest::Update { id, .. }
             | PlanRequest::Remove { id, .. }
+            | PlanRequest::Unblock { id, .. }
             | PlanRequest::Observe { id, .. }
             | PlanRequest::Calibration { id, .. }
             | PlanRequest::Pack { id, .. }
@@ -816,6 +824,7 @@ impl Validate for PlanRequest {
                 escalated.as_ref().map_or(Ok(()), Validate::validate)
             }
             PlanRequest::Remove { task_ids, .. }
+            | PlanRequest::Unblock { task_ids, .. }
             | PlanRequest::Submitted { task_ids, .. }
             | PlanRequest::Collected { task_ids, .. } => check_unique("task_id", task_ids),
             PlanRequest::Observe { records, .. } => records.iter().try_for_each(Validate::validate),

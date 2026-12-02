@@ -10,3 +10,4 @@
 {"op":"remove","id":9,"task_ids":["7-2","13-1"]}
 {"op":"collected","id":10,"task_ids":["12-1","7-2"]}
 {"op":"shutdown","id":11}
+{"op":"unblock","id":12,"task_ids":["7-2","13-1"]}

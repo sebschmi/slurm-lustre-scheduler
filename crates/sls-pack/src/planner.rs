@@ -275,6 +275,15 @@ impl Planner {
         true
     }
 
+    /// Clears the `blocked` flag of these tasks (unknown ids are ignored).
+    pub fn unblock(&mut self, ids: &[TaskId]) {
+        for id in ids {
+            if let Some(h) = self.tasks.get_mut(id) {
+                h.task.flags.blocked = false;
+            }
+        }
+    }
+
     /// Re-predicts tasks: `f` returns the new prediction of a task, or None
     /// to keep it.
     pub fn repredict(&mut self, mut f: impl FnMut(&PlanTask) -> Option<Prediction>) {

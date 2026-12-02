@@ -634,6 +634,34 @@
     },
     {
       "additionalProperties": false,
+      "description": "Clears the `blocked` flag of many held tasks at once (a released\nconflict); unknown ids are ignored. One line instead of one\n`update` per task (P7 review P7R4-2).",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "unblock",
+          "type": "string"
+        },
+        "task_ids": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "task_ids"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
       "description": "New observations; the refit runs asynchronously.",
       "properties": {
         "id": {

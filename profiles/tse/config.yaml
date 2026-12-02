@@ -17,8 +17,11 @@ executor: slurm-lustre
 software-deployment-method: "conda"
 
 # Required: a restart after a crash or kill of this Snakemake process must
-# recover the workers it left behind (docs/recovery.md). After a SIGKILL also
-# run `snakemake --unlock` (with the same profile) before restarting.
+# recover the workers it left behind (docs/recovery.md). After a SIGKILL or a
+# lost session: first make sure the old Snakemake process is gone
+# (`pgrep -u $USER -af snakemake` on its login node), then run
+# `snakemake --unlock` (same profile) and restart; never use --nolock for this
+# (docs/user-guide.md, "Restarts and recovery").
 rerun-incomplete: true
 
 # Every held or submitted job counts against `jobs`, and a worker packs up to
@@ -49,6 +52,10 @@ default-resources:
 
 printshellcmds: false
 keep-going: false
+# Greedy: the ILP selector writes solver files into TMPDIR every selection
+# cycle (TSE: "ILP creates files in bad locations"). Greedy's cost per
+# selection cycle grows with the number of ready jobs; see the guide,
+# "Workflow size", for the subsample setting and per-target runs.
 scheduler: "greedy"
 config: "datadir=/home/sebschmi/git/tsalign/data"
 shadow-prefix: "/home/sebschmi/git/tsalign/shadow"

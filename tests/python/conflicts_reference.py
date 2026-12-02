@@ -1,5 +1,7 @@
-"""The conflict map as of P8 (commit 2b6789f), kept verbatim as the reference
-for the randomized equivalence tests of the P9 structure (test_conflicts.py).
+"""The conflict map as of P7/P8 (agent/p8-guide 218d2c2, with P7's quiet
+entries and the ``/`` rule for jobs without paths), kept verbatim as the
+reference for the randomized equivalence tests of the P9 structure
+(test_conflicts.py).
 
 It records every older conflicting job as a blocker (quadratic in the
 number of jobs sharing a directory) and keeps the dirs in a sorted list
@@ -79,6 +81,7 @@ class _Entry:
     dirs: JobDirs
     blockers: set[int] = field(default_factory=set)
     blocking: set[int] = field(default_factory=set)
+    quiet: bool = False
 
 
 class ConflictMap:
@@ -108,6 +111,12 @@ class ConflictMap:
 
         def hit(job: int, path: str, kind: Kind) -> None:
             found.setdefault(job, Conflict(path, kind))
+
+        if not dirs.all_dirs():
+            # A job without outputs, logs or inputs: only a writer of the
+            # whole tree (an orphan whose jobs are unknown, P7) blocks it.
+            for j in self._wt.at("/"):
+                hit(j, "/", "write-write")
 
         for d in dirs.write_dirs:
             for j in self._wd.at(d):
@@ -145,15 +154,16 @@ class ConflictMap:
                 hit(j, p, "read-write")
         return found
 
-    def add(self, key: Hashable, dirs: JobDirs) -> list[Conflict]:
+    def add(self, key: Hashable, dirs: JobDirs, quiet: bool = False) -> list[Conflict]:
         """Enters a job (the youngest). Returns the conflicts with older
-        jobs; the job is blocked while any of them is in the map."""
+        jobs; the job is blocked while any of them is in the map. Conflicts
+        with ``quiet`` entries are marked and not counted."""
         if key in self._by_key:
             raise ValueError(f"{key!r} is already in the conflict map")
         found = self._conflicts_with(dirs)
         order = self._next
         self._next += 1
-        entry = _Entry(key, order, dirs, blockers=set(found))
+        entry = _Entry(key, order, dirs, blockers=set(found), quiet=quiet)
         for other in found:
             self._entries[other].blocking.add(order)
         self._entries[order] = entry
@@ -166,9 +176,15 @@ class ConflictMap:
             self._rd.add(d, order)
         for d in dirs.read_trees:
             self._rt.add(d, order)
-        conflicts = list(found.values())
-        for c in conflicts:
-            self.pairs[c] += 1
+        conflicts = []
+        for other, found_conflict in found.items():
+            if quiet or self._entries[other].quiet:
+                conflicts.append(
+                    Conflict(found_conflict.dir, found_conflict.kind, True)
+                )
+            else:
+                self.pairs[found_conflict] += 1
+                conflicts.append(found_conflict)
         return conflicts
 
     def is_blocked(self, key: Hashable) -> bool:
@@ -214,25 +230,26 @@ def local_conflicts(
 
     Each local job comes with the remote jobs it is ordered with in the DAG
     (its ancestors and descendants): they never ran at the same time, so
-    they are not counted."""
-    remote = ConflictMap()
-    keys: dict[int, Hashable] = {}
-    for key, dirs in remote_jobs:
-        order = remote._next
-        remote._next += 1
-        keys[order] = key
-        remote._entries[order] = _Entry(key, order, dirs)
-        for d in dirs.write_dirs:
-            remote._wd.add(d, order)
-        for d in dirs.write_trees:
-            remote._wt.add(d, order)
-        for d in dirs.read_dirs:
-            remote._rd.add(d, order)
-        for d in dirs.read_trees:
-            remote._rt.add(d, order)
+    they are not counted. Only the (few) local jobs are indexed; every
+    remote job is one lookup, so this is linear in the remote jobs (R2-7)."""
+    local = list(local_jobs)
     result: Counter[tuple[str, str]] = Counter()
-    for rule, dirs, related in local_jobs:
-        for order, c in remote._conflicts_with(dirs).items():
-            if keys[order] not in related:
+    if not local:
+        return result
+    index = ConflictMap()
+    for order, (_, dirs, _) in enumerate(local):
+        index._entries[order] = _Entry(order, order, dirs)
+        for d in dirs.write_dirs:
+            index._wd.add(d, order)
+        for d in dirs.write_trees:
+            index._wt.add(d, order)
+        for d in dirs.read_dirs:
+            index._rd.add(d, order)
+        for d in dirs.read_trees:
+            index._rt.add(d, order)
+    for key, dirs in remote_jobs:
+        for order, c in index._conflicts_with(dirs).items():
+            rule, _, related = local[order]
+            if key not in related:
                 result[(c.dir, rule)] += 1
     return result

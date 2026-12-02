@@ -232,10 +232,15 @@ class RunIndex:
     a lock, because the heartbeat thread (heartbeat mode only) also appends.
     """
 
-    def __init__(self, path: Path, fd: int, liveness: Liveness) -> None:
+    def __init__(
+        self, path: Path, fd: int, liveness: Liveness, flock_errno: int | None = None
+    ) -> None:
         self.path = path
         self.fd = fd
         self.liveness = liveness
+        #: The errno of this run's own flock attempt, if it failed: the
+        #: state dir's "no flock" (P7 review P7R4-3).
+        self.flock_errno = flock_errno
         self._lock = threading.Lock()
         self.failed: OSError | None = None
 
@@ -258,8 +263,10 @@ class RunIndex:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 flock_works = True
-            except OSError:
+                flock_errno = None
+            except OSError as e:
                 flock_works = False
+                flock_errno = e.errno
             liveness = liveness_mode(state.root, flock_works, mounts_text)
             pid = os.getpid()
             header = RunIndexHeader(
@@ -280,7 +287,7 @@ class RunIndex:
         except BaseException:
             os.close(fd)
             raise
-        index = cls(path, fd, liveness)
+        index = cls(path, fd, liveness, flock_errno)
         index.header = header
         # 4. only then: start in active.jsonl.
         append_and_sync(
@@ -377,15 +384,22 @@ def untombstone(worker_dir: Path) -> None:
 @dataclass
 class RemovalResult:
     kept_dirs: list[Path]
+    kept_files: list[Path]
 
 
 def remove_known(files: Iterable[Path], dirs: Iterable[Path]) -> RemovalResult:
     """Unlinks the known files (ENOENT is fine), then rmdirs the known dirs
-    (deepest first). A dir that cannot be removed (not empty) stays and is
-    reported. Never lists a directory."""
+    (deepest first). Never raises (#17 R2-3): a file or dir that cannot be
+    removed (EIO, ESTALE, EACCES, not empty) stays and is reported. Never
+    lists a directory."""
+    kept_files = []
     for path in files:
-        with contextlib.suppress(FileNotFoundError):
+        try:
             os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            kept_files.append(path)
     kept = []
     for path in sorted(set(dirs), key=lambda p: len(p.parts), reverse=True):
         try:
@@ -394,7 +408,7 @@ def remove_known(files: Iterable[Path], dirs: Iterable[Path]) -> RemovalResult:
             pass
         except OSError:
             kept.append(path)
-    return RemovalResult(kept)
+    return RemovalResult(kept, kept_files)
 
 
 # ---------------------------------------------------------------------------

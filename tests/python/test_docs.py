@@ -130,10 +130,12 @@ def test_tse_profile_plugin_settings_are_valid() -> None:
     assert parsed.input_wildcards["tsalign"] == ("test_sequence_name", "length", "seed")
 
 
-def test_tse_profile_starts_the_executor(tmp_path: Path, fake_binary: Path) -> None:
-    """Snakemake 9.27.1 reads the profile, the plugin validates its settings
-    against a workflow with TSE's rule names and runs the job (which requests
-    a GPU, so it is refused without any Slurm call)."""
+RERUN_WARNING = "slurm-lustre: --rerun-incomplete is not set"
+
+
+def run_with_tse_profile(tmp_path: Path, fake_binary: Path, profile_dir: Path) -> str:
+    """Runs a workflow with TSE's rule names and the given profile; its job
+    requests a GPU, so the plugin refuses it without any Slurm call."""
     pytest.importorskip("snakemake")
     workdir = tmp_path / "wf"
     workdir.mkdir()
@@ -145,14 +147,70 @@ def test_tse_profile_starts_the_executor(tmp_path: Path, fake_binary: Path) -> N
         'rule all:\n    output: "a.txt"\n    resources: gpu=1\n'
         '    shell: "touch {output}"\n' + rules
     )
-    args = ["--profile", str(PROFILE.parent), "--shadow-prefix", str(tmp_path)]
+    args = ["--profile", str(profile_dir), "--shadow-prefix", str(tmp_path)]
     if not wheel_installed():
         args += ["--slurm-lustre-binary", str(fake_binary)]
     result = run_snakemake(args, workdir)
     output = result.stdout + result.stderr
     assert plugin_ran(output), output
-    assert "rerun-incomplete" not in output, output
+    return output
+
+
+CONDA_LINE = 'software-deployment-method: "conda"\n'
+
+
+def tse_profile_copy(tmp_path: Path, *drop: str) -> Path:
+    """A copy of the TSE profile without conda deployment (TSE needs conda,
+    but Snakemake then runs `conda info` at start-up, and CI has no conda;
+    no rule of the test workflow uses an env) and without the lines in
+    ``drop``."""
+    text = PROFILE.read_text()
+    for line in (CONDA_LINE, *drop):
+        assert line in text, line
+        text = text.replace(line, "")
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    (profile / "config.yaml").write_text(text)
+    return profile
+
+
+def test_tse_profile_starts_the_executor(tmp_path: Path, fake_binary: Path) -> None:
+    """Snakemake 9.27.1 reads the profile and the plugin validates its
+    settings against a workflow with TSE's rule names."""
+    output = run_with_tse_profile(tmp_path, fake_binary, tse_profile_copy(tmp_path))
+    assert RERUN_WARNING not in output, output
     assert "not in the workflow" not in output, output
+
+
+def test_rerun_incomplete_warning_without_the_key(
+    tmp_path: Path, fake_binary: Path
+) -> None:
+    """I2: the same profile without rerun-incomplete gets the start-up
+    warning (so the check above is not vacuous)."""
+    profile = tse_profile_copy(tmp_path, "rerun-incomplete: true\n")
+    output = run_with_tse_profile(tmp_path, fake_binary, profile)
+    assert output.count(RERUN_WARNING) == 1, output
+
+
+def _settings_lines(text: str) -> list[str]:
+    """Non-empty lines without comments (a whole-line comment is dropped,
+    a trailing one cut off)."""
+    lines = []
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        kept = re.sub(r"\s+#.*$", "", line).rstrip()
+        if kept:
+            lines.append(kept)
+    return lines
+
+
+def test_guide_shows_the_tse_profile() -> None:
+    """The profile shown in the user guide is the file (without comments)."""
+    text = GUIDE.read_text()
+    section = text[text.index("## Example: the TSE profile") :]
+    block = section.split("```yaml\n", 1)[1].split("```", 1)[0]
+    assert _settings_lines(block) == _settings_lines(PROFILE.read_text())
 
 
 #: Backticked names in the test columns that are not tests (settings,
@@ -167,11 +225,20 @@ def requirement_test_names() -> dict[str, set[str]]:
     settings = {f.name for f in fields(ExecutorSettings)}
     names: dict[str, set[str]] = {}
     for path in sorted((ROOT / "docs" / "requirements").glob("P*.md")):
+        # Each table names its columns; the test column is counted from the
+        # end (some rows leave out the "also" column).
+        from_end: int | None = None
         for line in path.read_text().splitlines():
             cols = line.split(" | ")
-            if not line.startswith("| ") or line.startswith("| id ") or len(cols) < 5:
+            if line.startswith("| id "):
+                header = [c.strip(" |") for c in cols]
+                from_end = (
+                    len(header) - header.index("test") if "test" in header else None
+                )
                 continue
-            cell = re.sub(r"\*[^*]*\*", "", cols[-2])
+            if not line.startswith("| ") or from_end is None or len(cols) < 5:
+                continue
+            cell = re.sub(r"\*[^*]*\*", "", cols[-from_end])
             for raw in re.findall(r"`([^`]+)`", cell):
                 m = re.fullmatch(r"(\w*)\{([\w,]+)\}(\w*)", raw)
                 parts = (
@@ -198,3 +265,22 @@ def test_requirement_files_name_existing_tests() -> None:
         if n - defined
     }
     assert missing == {}
+
+
+def test_guide_prose_numbers_follow_the_defaults() -> None:
+    """The numbers in the guide's "How it works" follow the defaults."""
+    d = ExecutorSettings()
+    long_run_min = (d.target_worker_time - d.walltime_extra) / d.slack / 60
+    holding = next(
+        line for line in GUIDE.read_text().splitlines() if "**Holding.**" in line
+    )
+    for needle in (
+        f"about {d.target_worker_time // 3600} h of predicted work",
+        f"or {d.max_tasks_per_worker} runs",
+        f"`hold_time` ({d.hold_time} s)",
+        f"about {round(long_run_min, -1):.0f} min",
+        f"+ {d.walltime_extra // 60} min would not fit",
+        f"{d.calibration_runs} random runs go first",
+        f"at most {d.calibration_max_wait // 60} min",
+    ):
+        assert needle in holding, needle

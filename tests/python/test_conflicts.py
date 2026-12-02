@@ -164,6 +164,9 @@ def _reasons(new: JobDirs, old: JobDirs) -> set[Conflict]:
     """Every (dir, kind) in which the job ``new`` conflicts with ``old``
     (the rule of the module docstring, pair by pair)."""
     found: set[Conflict] = set()
+    if not new.all_dirs() and "/" in old.write_trees:
+        # P7: a job without paths waits for a writer of the whole tree.
+        found.add(Conflict("/", "write-write"))
     for d in new.write_dirs:
         found |= {Conflict(d, "write-write") for p in old.write_dirs if p == d}
         found |= {Conflict(d, "read-write") for p in old.read_dirs if p == d}
@@ -200,6 +203,11 @@ def _plain(d: JobDirs) -> JobDirs:
 
 
 def _random_job(rng: random.Random, k: int, trees: bool) -> JobDirs:
+    if rng.random() < 0.05:
+        return JobDirs()  # no declared paths
+    if trees and rng.random() < 0.03:
+        return JobDirs(write_trees=frozenset({"/"}))  # P7: unknown orphan
+
     def some(n: int) -> list[str]:
         return [f"{rng.choice(_DIRS)}/f{k}_{i}" for i in range(rng.randrange(n))]
 
@@ -217,22 +225,38 @@ def _random_job(rng: random.Random, k: int, trees: bool) -> JobDirs:
 
 
 def _check_against_reference(  # noqa: PLR0915
-    seed: int, trees: bool, steps: int, brute: bool = True, p_add: float = 0.5
+    seed: int,
+    *,
+    trees: bool,
+    steps: int,
+    brute: bool = True,
+    p_add: float = 0.5,
+    p_quiet: float = 0.0,
 ) -> None:
     rng = random.Random(seed)
     new = ConflictMap()
     ref = ReferenceMap()
     jobs: dict[int, JobDirs] = {}  # in the map, in age order
+    quiet: set[int] = set()
     k = 0
     for _ in range(steps):
         op = rng.random()
         if op < p_add or not jobs:
             d = _random_job(rng, k, trees)
             older = dict(jobs)
-            got = new.add(k, d)
-            want = ref.add(k, d)
+            q = rng.random() < p_quiet
+            pairs_before = sum(new.pairs.values())
+            got = new.add(k, d, quiet=q)
+            want = ref.add(k, d, quiet=q)
+            if q:
+                quiet.add(k)
+                assert all(c.quiet for c in got)
+                assert sum(new.pairs.values()) == pairs_before
             assert bool(got) == bool(want)
-            assert len(set(got)) == len(got)
+            tagged = [(c.dir, c.kind, c.quiet) for c in got]
+            assert len(set(tagged)) == len(tagged)
+            # Quiet exactly when a conflicting older job or this one is quiet.
+            assert any(c.quiet for c in got) == any(c.quiet for c in want)
             if not brute:
                 jobs[k] = d
                 k += 1
@@ -247,7 +271,10 @@ def _check_against_reference(  # noqa: PLR0915
             # and writes a dir counts as its writer there; subtree reasons:
             # one per blocker, as before).
             plain = {
-                c.dir for od in older.values() for c in _reasons(_plain(d), _plain(od))
+                c.dir
+                for o, od in older.items()
+                if not q and o not in quiet
+                for c in _reasons(_plain(d), _plain(od))
             }
             assert plain <= {c.dir for c in got}
             # Each conflicting older job is covered by a reported reason.
@@ -304,11 +331,23 @@ def test_conflict_map_matches_reference_with_subtrees() -> None:
         _check_against_reference(1000 + seed, trees=True, steps=120)
 
 
+def test_conflict_map_matches_reference_with_quiet_entries() -> None:
+    """P7's quiet entries (adopted orphans), "/" writers and jobs without
+    paths, against P7's map and the brute-force model."""
+    for seed in range(150):
+        _check_against_reference(3000 + seed, trees=True, steps=120, p_quiet=0.15)
+
+
 def test_conflict_map_matches_reference_long_runs() -> None:
     """Long runs with many jobs per dir (the queues compact their fronts)."""
     for seed in range(4):
         _check_against_reference(
-            2000 + seed, trees=seed % 2 == 1, steps=3000, brute=False, p_add=0.55
+            2000 + seed,
+            trees=seed % 2 == 1,
+            steps=3000,
+            brute=False,
+            p_add=0.55,
+            p_quiet=0.02 * (seed % 2),
         )
 
 
@@ -390,3 +429,15 @@ def test_local_conflicts_match_reference() -> None:
         for (d_, r), _n in got.items():
             rule_dirs = next(ld for name, ld, _ in local if name == r)
             assert any(c.dir == d_ for _, rd in remote for c in _reasons(rule_dirs, rd))
+
+
+def test_local_conflicts_scale_linearly() -> None:
+    """R2-7: no local job, no work; many remote jobs, one lookup each."""
+    import time
+
+    remote = [(i, dirs(out=[f"/w/r/{i}/x"], inp=[f"/w/in/{i}"])) for i in range(50_000)]
+    assert local_conflicts([], remote) == {}
+    start = time.monotonic()
+    found = local_conflicts([("merge", dirs(inp=["/w/r/7/x"]), frozenset())], remote)
+    assert time.monotonic() - start < 5
+    assert found == {("/w/r/7", "merge"): 1}

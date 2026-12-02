@@ -7,7 +7,7 @@ This review goes through the design (#1, version of 2026-12-01 with Sebastian's 
 - **missing**: not implemented;
 - **deviates**: implemented differently from the design's wording, with the decision that allows it.
 
-State reviewed: the stack up to P7 (`agent/p7-recovery` at 6f02a2a) plus P8. P6 and P7 were still in review when this was written; their later fixes may close or open items.
+State reviewed: the stack up to P7 (`agent/p7-recovery` at f05e302, with the P6 and P7 review-round-1 fixes) plus P8 and its review round 1 (#19).
 
 **Overall:** every requirement of #1 is implemented, and the owner decisions are applied. Nothing has run on the real cluster yet: everything that depends on turso's Slurm, cgroups or Lustre is tested only against the fake Slurm (P3) and is verified by the pilot ([real-cluster test plan](#gaps-and-open-items)). The gaps are listed at the end.
 
@@ -22,7 +22,7 @@ Also checked in P8: every test named in a requirements file exists (`test_requir
 | 3 | Polls `squeue`/`sacct` at a low rate | P6 A4 (one `squeue --me` per 60 s, sacct only at collection) | met |
 | 4 | Reads a worker's dir only after its Slurm job ended; marks jobs done/failed; requeues failures with larger limits | P6 A5, A6, X2; P4 M10 | met |
 | 5 | On normal exit or interrupt, the plugin cancels its workers | P6 A7, R2 (`test_e2e_ctrl_c_cancels_workers`) | met |
-| 6 | After a crash, a restart finds the workers via the worker index, waits for running ones, collects finished ones, matches them by outputs and command | P7 A8, D1, R4 | met (fake Slurm) |
+| 6 | After a crash, a restart finds the workers via the worker index, waits for running ones, collects finished ones, matches them by outputs and command | P7 A8, D1, R4; P7-1 (an adopted worker pending for a fatal reason is cancelled), P7-2 (a live worker whose `.tasks.json` cannot be read blocks every new job and is cancelled: fail-safe) | met (fake Slurm) |
 | 7 | "If cheap, a restart should not need `--rerun-incomplete`" | P6 I2, P7 A8, P8 I2: required, warned at start-up, documented | deviates: I2 decided (#4): avoiding it is not cheap |
 | 8 | Rust core, thin Python; one binary in the wheel via maturin | P0 A9, D17a, X1 | met |
 | 9 | `plan` (prediction, packing, retries; JSON) and `run` (worker) | P5 A10, P2 A11 | met (`plan` is a co-process, `plan --serve`, plan §1.2) |
@@ -56,7 +56,7 @@ Also checked in P8: every test named in a requirements file exists (`test_requir
 | 27 | `{resources.tmpdir}` rendered with the worker's tmp dir | P6 T9 | met |
 | 28 | Undeclared writes are invisible to the conflict check (documented) | P8 T11 | met (documented) |
 | 29 | Jobs without a rendered command run through one inner Snakemake, each in its own worker; optional sequential batching (Q6); one info message per rule | P6 F1, F3, F4; P5 F2 | met |
-| 30 | TSE: `compare_ts` should become a local or `shell:` rule (Q6) | P8 Q6d (guide, profile) | met in the docs; the TSE change itself is Sebastian's (open) |
+| 30 | TSE: `compare_ts` should become a local or `shell:` rule (Q6) | P8 Q6d (guide, profile) | met in the docs; the TSE change itself is Sebastian's (open, G6) |
 
 ## Holding ready jobs
 
@@ -66,7 +66,7 @@ Also checked in P8: every test named in a requirements file exists (`test_requir
 | 32 | Rule 2 hold time 30 s (packable age) | P5 H3 | met |
 | 33 | Rule 3 nothing more can arrive | P5 H4, P6 H4 (plan choice, D12) | met |
 | 34 | Rule 4 long run gets its own worker | P5 H5 | met |
-| 35 | Rule 5 calibration of a new (rule, version): 20 random runs in one short worker, the rest waits ≤ 20 min (Q3) | P5 M12 | met |
+| 35 | Rule 5 calibration of a new (rule, version): 20 random runs in one short worker, the rest waits ≤ 20 min (Q3) | P5 M12 (planner); P8 Q3e: `test_e2e_calibration_sample_goes_first`, `test_e2e_calibration_released_after_max_wait`, `test_e2e_calibration_survives_a_coprocess_restart` (tests/e2e/test_e2e_calibration.py, plugin side) | met |
 | 36 | Rules 1–3 pack all held runs; long runs and samples go alone (I1) | P5 I1 | met |
 | 37 | Holding in `check_active_jobs`, no extra thread | P6 H7 | met (the heartbeat timer of the fallback liveness mode is the one exception, plan §1.1) |
 | 38 | Held jobs only in memory; the batch file is the durable record | P7 H8 | met |
@@ -120,7 +120,7 @@ Also checked in P8: every test named in a requirements file exists (`test_requir
 | 66 | QOS `long` later | — | not planned now (design: "an option for later") |
 | 67 | 1000 CPU-days budget | — | enforced by Slurm (`GrpTRESRunMins`); a worker pending for it only waits (not a fatal reason) |
 | 68 | Per-task limits below the job limit (cgroup v2, `memory.oom.group=0`) | P2 D5 | met; `memory.oom.group` on the workers' cgroups is checked in pilot S1 |
-| 69 | sacct's OUT_OF_MEMORY is ignored; status from the manifest | P6 K2 | met |
+| 69 | sacct's OUT_OF_MEMORY is ignored; status from the manifest | P6 K2; P8 K2e: `test_e2e_sacct_out_of_memory_does_not_fail_ok_tasks` (every worker ends OUT_OF_MEMORY in sacct, all tasks succeed) | met |
 | 70 | `/tmp` and `/dev/shm` avoided | P2 W4 | met |
 | 71 | `--constraint="ukko&c"` always | P6 K3, W7 | met |
 | 72 | ≤ 500 GB per worker; larger runs are reported, never moved | P5 S3, S4, T4; P6 D20 | met |
@@ -134,7 +134,7 @@ Also checked in P8: every test named in a requirements file exists (`test_requir
 |---|---|---|
 | Q1 plugin creates parent dirs | P2 T4b, P6 T4 | met |
 | Q2 strict conflict rule, no opt-out, documented | P6 C5, P8 Q2d | met |
-| Q3 calibration hold | P5 M12 | met |
+| Q3 calibration hold | P5 M12; P8 Q3e (e2e) | met |
 | Q4 mean for planning | P5 M8 | met |
 | Q5 admission by kill limits | P2 S19, P5 S15 | met |
 | Q6 fallback one per worker, optional batching; TSE `compare_ts` change | P5 F2, P6 F3, P8 Q6d | met (TSE change open, Sebastian's) |
@@ -144,22 +144,21 @@ Also checked in P8: every test named in a requirements file exists (`test_requir
 | Q10 2000 runs per worker | P5 H2 | met |
 | A1 fatal pending reasons | P6 D19 | met |
 | I1 rules 4/5 alone | P5 I1 | met |
-| I2 `--rerun-incomplete` required, warned, documented | P6 I2, P7 A8, P8 I2 | met (the warning has no dedicated assertion; it shows in every e2e run without the flag) |
+| I2 `--rerun-incomplete` required, warned, documented | P6 I2, P7 A8, P8 I2 (`test_rerun_incomplete_warning_without_the_key`) | met |
 | I3 one TMPDIR per worker | P2 W4, P6 I3 | met |
 | Packaging: BSD-2-Clause, `snakemake>=9.27,<10` | P0 D21, LICENSE, pyproject.toml | met |
 | Design review resolutions D1–D22 (#3) | each D row in P0–P8 (D1 P7; D2, D11, D19, D22 P6; D3 P5/P6; D5 P2; D6 P6/P8; D7 P0/P4; D8, D13, D20 P6; D9 P2; D12 P5/P6/P8; D14 P8; D15 P5; D16 P6; D17 P0/P1; D18 P6; D21 P0) | met, except D5 (15: partly) and D14 (gap G1) |
-| Plan reviews #4 P1–P30, #5 R1–R26 | rows in P0–P7 (every id appears; R24 "test gaps" is the test rows themselves) | met |
+| Plan reviews #4 P1–P30, #5 R1–R26 | rows in P0–P7 | traced: every id has a row (R24 "test gaps" is the test rows themselves) and every test named there exists (`test_requirement_files_name_existing_tests`); the rows were sampled, not all re-verified, in this review |
 
 ## Gaps and open items
 
 | id | gap | status | what closes it |
 |---|---|---|---|
 | G1 | **Nothing has run on turso.** All Slurm, cgroup and Lustre behaviour is tested on the fake Slurm only. | open | the real-cluster test plan (issue), steps S0–S7 |
-| G2 | **D14, main-process throughput:** measured locally (fake Slurm, trivial jobs): 238 jobs/s at 20,000 jobs but 68 jobs/s at 100,000; the Snakemake process is CPU-bound on one core and its CPU per job grows with the workflow size (4.6 → 11.3 ms), RSS ~13–17 KB per job. A single ~1M-job TSE run from turso's 4-core / 31 GB login node is not feasible as is. About half of the profiled time is the plugin's own (validating JSON writers, conflict check), the rest Snakemake's per-job postprocessing and job selection (docs/benchmarks.md). | gap (performance) | pilot S5 on turso; run TSE per target; then optimize the plugin's per-job writers and profile the growth at 100k+ |
+| G2 | **D14, main-process throughput** (fake Slurm, trivial jobs, docs/benchmarks.md): remote jobs pass at 308 / 265 / 118 jobs/s with 20k / 40k / 100k jobs in the workflow; the Snakemake process's CPU per remote job grows only mildly (3.0 → 4.4 ms), but while many jobs are pending Snakemake hands them over more slowly (at 100k the plugin drained its inbox for 40 of 77 workers). Separately, Snakemake's handling of one job with N inputs is quadratic (21 s at 20k inputs, 530 s at 100k): TSE's aggregate rules cost seconds to minutes each. Snakemake's RSS grows ~16 KB per job (~16 GB for 1M). About 40 % of the per-job CPU is the plugin's own (validating JSON writers). Unverified on turso's 4-core / 31 GB login node; TSE should run per target until then. | gap (performance) | pilot S5; then optimize the plugin's per-job writers and profile Snakemake's hand-over rate |
 | G3 | **Forbidden layouts cost quadratic plugin time** (P8: 8000 jobs in one directory took ~41 s of status-thread time to add). P9: per directory, the writers in age order and the readers waiting for an older writer; a job counts the directories it waits in, so an add or a remove touches only the jobs it releases: 8000 such jobs take 0.06 s to add (docs/benchmarks.md, `conflicts-serialized`). The strict rule (Q2) is unchanged (randomized equivalence tests against the P8 map). | closed (P9) | |
 | G4 | **Kernel-OOM classification on turso** (row 15): the worker reads `memory.events` of its own leaf cgroup; whether the kernel counts the kill there or only in the job's cgroup is unverified. If only above, kernel-OOM victims become `error_sigkill` (reported as errors instead of re-held). | partly | pilot S1 |
 | G5 | **Memory kept for the local-conflict summary:** the engine keeps the directory sets of every remote job it saw until shutdown: 2.4 KB per job with TSE's path lengths in P8, 1.2 KB in P9 (interned dir strings, shared empty sets); ~1.2 GB per million jobs. | limit (documented) | acceptable; pilot S5 measures the main process's RSS |
 | G9 | **Conflict index inserts were O(n)** (`bisect.insort` into a Python list; P8: 29 / 43 / 155 µs per add with 10k / 100k / 1M jobs in the map; the end-of-run `local_conflicts` for 1M remote + 500k local jobs ~136 s). P9: a trie of path components (O(depth)), built only when a `directory()` path needs a subtree query; plain dirs are dict lookups. Add 8 / 15 / 16 µs per job with 10k / 100k / 1M jobs in the map; `local_conflicts` 1M remote + 500k local jobs 3.6 s (P8: 136 s). | closed (P9) | |
-| G6 | `compare_ts` in TSE is still a `run:` rule (Q6) | open (Sebastian's TSE change) | TSE commit before the pilot's S6 |
+| G6 | **TSE changes (recommendations for Sebastian; TSE is not changed here):** `compare_ts` is still a `run:` rule (Q6: make it local); `tsverify` writes into the tsalign leaf that `tsshow` reads and reads the ground-truth leaf that another `tsverify` writes into, so these jobs are serialized (make `tsverify` local, or let it write into its own directory). See the user guide's TSE section. | open (Sebastian's TSE change) | TSE commit before the pilot's S6 |
 | G7 | Q9 (worker-side retries) is to be revisited after the pilot | open | pilot S7 |
-| G8 | The I2 start-up warning has no dedicated assertion (it is exercised by every e2e run without the flag) | minor | a unit test asserting the warning text (P6 follow-up) |

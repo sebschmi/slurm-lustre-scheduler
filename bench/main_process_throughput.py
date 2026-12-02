@@ -11,14 +11,35 @@ real-cluster test plan) - never run that by accident.
 usage:
   python bench/main_process_throughput.py --workdir DIR --jobs N
       [--slurm fake|real] [--snakemake-jobs J] [--rate R/1s]
+      [--scheduler greedy|ilp] [--scheduler-subsample N] [--timeout S]
       [--binary PATH] [--json FILE] [-- extra snakemake args]
 
-The workflow: N independent jobs ``results/{i}/out.txt`` (one directory per
-job, so nothing conflicts), each ``echo`` into its output, plus a target rule.
-Measured (from /proc, sampled every 0.5 s): wall time, the time from the
-first to the last finished job as Snakemake logs them, jobs/s over that
-span, user+system CPU seconds and peak RSS of the Snakemake process and of
-``plan --serve``. The workdir is created and must not exist.
+The workflow: N independent remote jobs ``results/{i}/out.txt`` (one
+directory per job, so nothing conflicts), each ``echo`` into its output,
+plus one local target rule ``all`` with all N outputs as inputs.
+Measured (from /proc, sampled every 0.5 s, and Snakemake's log time stamps,
+1 s resolution):
+
+- the remote jobs alone: the span from the first to the last finished
+  remote job, jobs/s over it (``remote_jobs_per_s``), the Snakemake
+  process's CPU (with its finished children) per remote job from its start
+  (``remote_cpu_ms_per_job``, DAG building included) and between the first
+  and the last finished remote job (``remote_steady_cpu_ms_per_job``);
+- the aggregate target: the time from the last remote job to the end of
+  ``all`` (``aggregate_s``). Snakemake's handling of one job with N inputs
+  is quadratic in N (``Job.is_pipe_or_service_input``), so this part is
+  reported separately;
+- the selector: ``--scheduler`` (default ``greedy``, as in the TSE profile)
+  and ``--scheduler-subsample`` are passed to Snakemake and recorded. With
+  ``ilp`` the solver writes its model files into TMPDIR (``<workdir>/tmp``)
+  every selection cycle: never use it with a workdir on Lustre;
+- CPU: of the Snakemake process plus its finished children (the ILP solver,
+  Slurm commands); ``plan --serve`` separately;
+- overall: wall time, all finished jobs over the whole span (``jobs_per_s``,
+  kept for comparison), total CPU seconds and peak RSS of Snakemake and of
+  ``plan --serve``, the number of workers.
+
+The workdir is created and must not exist.
 """
 
 from __future__ import annotations
@@ -86,13 +107,18 @@ def _cmdline(pid: int) -> list[str]:
         return []
 
 
-def _cpu(pid: int) -> float | None:
+def _cpu(pid: int, children: bool = False) -> float | None:
+    """utime + stime of ``pid``; with ``children`` also the CPU of its
+    waited-for children (cutime + cstime: the ILP solver, Slurm commands)."""
     try:
         with open(f"/proc/{pid}/stat") as f:
             fields = f.read().rsplit(")", 1)[1].split()
     except OSError:
         return None
-    return (int(fields[11]) + int(fields[12])) / CLK_TCK
+    ticks = int(fields[11]) + int(fields[12])
+    if children:
+        ticks += int(fields[13]) + int(fields[14])
+    return ticks / CLK_TCK
 
 
 def _rss(pid: int) -> int:
@@ -115,21 +141,42 @@ def find_binary(explicit: str | None) -> str:
 TIMESTAMP = re.compile(r"^\[(\w{3} \w{3}\s+\d+ \d\d:\d\d:\d\d \d{4})\]")
 
 
-def finished_span(log: str) -> tuple[float | None, int]:
-    """Seconds between the first and the last 'Finished jobid' block (by
-    Snakemake's timestamps, 1 s resolution) and the number of finished
-    jobs."""
-    stamps: list[float] = []
+FINISHED = re.compile(r"^Finished jobid: \S+ \(Rule: ([^)]+)\)")
+
+
+def finished_stamps(log: str) -> list[tuple[float, str]]:
+    """(time stamp, rule) of every 'Finished jobid' block of the log."""
+    stamps: list[tuple[float, str]] = []
     current: float | None = None
     for line in log.splitlines():
         m = TIMESTAMP.match(line)
         if m:
             current = time.mktime(time.strptime(m.group(1), "%a %b %d %H:%M:%S %Y"))
-        elif line.startswith("Finished jobid") and current is not None:
-            stamps.append(current)
+            continue
+        f = FINISHED.match(line)
+        if f and current is not None:
+            stamps.append((current, f.group(1)))
+    return stamps
+
+
+def finished_span(log: str) -> tuple[float | None, int]:
+    """Seconds between the first and the last 'Finished jobid' block (by
+    Snakemake's timestamps, 1 s resolution) and the number of finished
+    jobs."""
+    stamps = finished_stamps(log)
     if len(stamps) < 2:
         return None, len(stamps)
-    return stamps[-1] - stamps[0], len(stamps)
+    return stamps[-1][0] - stamps[0][0], len(stamps)
+
+
+def cpu_at(samples: list[tuple[float, float]], when: float) -> float | None:
+    """The sampled CPU seconds at wall-clock time ``when`` (the last sample
+    up to it)."""
+    best = None
+    for t, cpu in samples:
+        if t <= when:
+            best = cpu
+    return best
 
 
 def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: PLR0915
@@ -174,6 +221,13 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
         "--latency-wait",
         "5",
         "--rerun-incomplete",
+        "--scheduler",
+        args.scheduler,
+        *(
+            ["--scheduler-subsample", str(args.scheduler_subsample)]
+            if args.scheduler_subsample
+            else []
+        ),
         "--slurm-lustre-binary",
         find_binary(args.binary),
         *settings,
@@ -181,8 +235,11 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
     ]
     log_path = workdir / "snakemake.log"
     main = ProcStats()
+    children_cpu = 0.0
+    timed_out = False
     serve = ProcStats()
     serve_cpu: dict[int, float] = {}
+    cpu_samples: list[tuple[float, float]] = []
     start = time.monotonic()
     try:
         with open(log_path, "w") as log:
@@ -197,8 +254,11 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
             try:
                 while proc.poll() is None:
                     cpu = _cpu(proc.pid)
-                    if cpu is not None:
+                    with_children = _cpu(proc.pid, children=True)
+                    if cpu is not None and with_children is not None:
                         main.cpu_s = cpu
+                        children_cpu = with_children - cpu
+                        cpu_samples.append((time.time(), with_children))
                     main.peak_rss = max(main.peak_rss, _rss(proc.pid))
                     for child in _children(proc.pid):
                         cmd = _cmdline(child)
@@ -208,6 +268,7 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
                                 serve_cpu[child] = c
                             serve.peak_rss = max(serve.peak_rss, _rss(child))
                     if time.monotonic() - start > args.timeout:
+                        timed_out = True
                         os.killpg(proc.pid, signal.SIGINT)
                         proc.wait(60)
                         break
@@ -222,19 +283,46 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
     wall = time.monotonic() - start
     text = log_path.read_text(errors="replace")
     span, finished = finished_span(text)
+    stamps = finished_stamps(text)
+    remote = [t for t, rule in stamps if rule != "all"]
+    aggregate = [t for t, rule in stamps if rule == "all"]
+    remote_span = remote[-1] - remote[0] if len(remote) > 1 else None
+    # The log stamps have 1 s resolution: allow for the last second.
+    remote_cpu = cpu_at(cpu_samples, remote[-1] + 1) if remote else None
+    first_cpu = cpu_at(cpu_samples, remote[0]) if remote else None
+    steady = (
+        round((remote_cpu - first_cpu) / (len(remote) - 1) * 1000, 2)
+        if remote_cpu is not None and first_cpu is not None and len(remote) > 1
+        else None
+    )
     serve.cpu_s = sum(serve_cpu.values())
     result = {
         "jobs": args.jobs,
         "slurm": args.slurm,
         "snakemake_jobs": args.snakemake_jobs,
         "rate": args.rate,
+        "scheduler": args.scheduler,
+        "scheduler_subsample": args.scheduler_subsample,
+        "timed_out": timed_out,
         "returncode": proc.returncode,
         "wall_s": round(wall, 2),
         "finished_jobs": finished,
         "finish_span_s": span,
         "jobs_per_s": round(finished / span, 2) if span else None,
         "jobs_per_s_wall": round(args.jobs / wall, 2),
+        "remote_finished": len(remote),
+        "remote_finish_span_s": remote_span,
+        "remote_jobs_per_s": (
+            round(len(remote) / remote_span, 2) if remote_span else None
+        ),
+        "snakemake_cpu_s_remote": remote_cpu,
+        "remote_cpu_ms_per_job": (
+            round(remote_cpu / len(remote) * 1000, 2) if remote_cpu else None
+        ),
+        "remote_steady_cpu_ms_per_job": steady,
+        "aggregate_s": (aggregate[-1] - remote[-1]) if aggregate and remote else None,
         "snakemake_cpu_s": round(main.cpu_s, 2),
+        "snakemake_children_cpu_s": round(children_cpu, 2),
         "snakemake_peak_rss_mb": round(main.peak_rss / 2**20, 1),
         "plan_serve_cpu_s": round(serve.cpu_s, 2),
         "plan_serve_peak_rss_mb": round(serve.peak_rss / 2**20, 1),
@@ -259,6 +347,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--rate", default="1000/1s", help="Snakemake's --max-jobs-per-timespan"
+    )
+    parser.add_argument(
+        "--scheduler",
+        choices=("greedy", "ilp"),
+        default="greedy",
+        help="Snakemake's job selector (default greedy, as the TSE profile; ilp "
+        "writes solver files into TMPDIR every selection cycle)",
+    )
+    parser.add_argument(
+        "--scheduler-subsample",
+        type=int,
+        help="Snakemake's --scheduler-subsample (ready jobs considered per cycle)",
     )
     parser.add_argument("--binary", help="slurm-lustre-scheduler binary")
     parser.add_argument("--timeout", type=float, default=3600.0)

@@ -5,7 +5,9 @@
 //! groups, ~1 run per cell at 1M records, 5 % censored).
 //!
 //! `cargo bench -p sls-predict --bench fit -- [records] [predictions] [--files]`
-//! (defaults 1000000 and 10000). Single-threaded.
+//! (defaults 1000000 and 10000). The fit runs its two targets (time and
+//! memory) on 2 threads, as `plan --serve` does; everything else is
+//! single-threaded.
 //!
 //! With `--files` the records are first written as a history run file
 //! (JSONL under `$TMPDIR`, deleted afterwards), and the start-up path of

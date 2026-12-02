@@ -2,7 +2,7 @@
 
 Plan §7 asks for benchmarks of the hot paths: fit, predict, pack, conflict check, manifest parsing. They are **local** benchmarks: CI compiles the Rust benches (`cargo clippy --all-targets`) and runs the Python scripts at tiny sizes (`tests/python/test_benches.py`), but timings on shared CI runners would be noise, so the numbers are recorded here.
 
-**Machine:** dx3, AMD Ryzen Threadripper PRO 5975WX (32 cores, 64 threads), Linux 6.8, data on ZFS (`/abga/work`), shared with other users (load ~2 during the runs). rustc 1.99.0 (release profile), Python 3.12.3, Snakemake 9.27.1. **Every benchmark is single-threaded** (the Rust benches use one thread; the Python code is pure Python; `RAYON_NUM_THREADS` etc. play no role). The data are synthetic and shaped like the TSE workflow (template-switch-experiments): its wildcard and path structure, about one run per (parameter set, input, version) cell. Date: 2026-12-02, commit of this file.
+**Machine:** dx3, AMD Ryzen Threadripper PRO 5975WX (32 cores, 64 threads), Linux 6.8, data on ZFS (`/abga/work`), shared with other users (load ~2 during the runs). rustc 1.99.0 (release profile), Python 3.12.3, Snakemake 9.27.1. **The fit uses 2 threads** (its time and memory targets in parallel, as in `plan --serve`); **everything else is single-threaded** (the other Rust benches use one thread; the Python code is pure Python; `RAYON_NUM_THREADS` etc. play no role). The data are synthetic and shaped like the TSE workflow (template-switch-experiments): its wildcard and path structure, about one run per (parameter set, input, version) cell. Date: 2026-12-02, commit of this file.
 
 ## Summary against the targets
 
@@ -15,7 +15,7 @@ Plan §7 asks for benchmarks of the hot paths: fit, predict, pack, conflict chec
 | conflict check, per job (TSE layout, up to 1M jobs in the map) | (none) | add 8–16 µs, remove 3–4 µs (P9; P8: 29–155 / 3–59 µs) | fine (G9 closed in P9) |
 | conflict check, forbidden layout (all jobs share one dir) | (none) | linear: 8000 jobs in flight 0.06 s to add (P9; P8: 42 s, quadratic) | fine (G3 closed in P9; the jobs still run one after another) |
 | manifest parsing (2000-task worker) | (none) | 127 ms per worker = 63 µs per task | fine |
-| main-process throughput (D14) | measured in the pilot | 238 jobs/s at 20k jobs, 68 jobs/s at 100k (CPU per job grows with the workflow size) | gap G2; pilot S5 |
+| main-process throughput (D14) | measured in the pilot | remote jobs: 308 / 265 / 118 jobs/s at 20k / 40k / 100k jobs (3.0 / 3.3 / 4.4 ms Snakemake CPU per job); one aggregate job with N inputs: 21 / 83 / 530 s (quadratic in N, Snakemake) | gap G2; pilot S5 |
 
 ## Rust
 
@@ -36,7 +36,7 @@ cargo bench -p slurm-lustre-scheduler --bench plan_serve           # 50,000 task
 | write the history file (598 MB JSONL; not part of start-up) | 1.13 s |
 | read + parse + deduplicate (`store::read_rule_history`, as `plan --serve` does at start-up) | 2.96 s |
 | load into `HistoryData` | 0.73 s (1.32 s when built from records in memory) |
-| cold fit (time 12 sweeps, memory 11 sweeps, converged) | 1.23–1.28 s |
+| cold fit (time 12 sweeps, memory 11 sweeps, converged; 2 threads) | 1.23–1.28 s |
 | fit with a fixed 10 sweeps | 1.02–1.06 s |
 | warm refit after adding 1 % (6 sweeps each) | 0.91–0.96 s |
 | **start-up total** (read + load + fit) | **4.98 s** |
@@ -66,30 +66,36 @@ TSE layout: each tsalign-like job writes `log.txt` and `statistics-raw.toml` int
 | | 100,000 jobs | 43 µs / 8.7 µs per job |
 | | 1,000,000 jobs | 155 µs / 59 µs per job (`bisect.insort` into a list is O(n): gap G9) |
 | `conflicts-serialized`: every job writes into one `logs/align/` dir | 1000 / 2000 / 4000 / 8000 jobs | add 0.58 / 2.4 / 10.1 / 42.3 s in total (quadratic, gap G3); remove 0.05 / 0.23 / 1.1 / 4.9 s |
-| `local-conflicts` (end of run): remote jobs seen vs. local jobs | 100,000 / 50,000 | 2.6 s |
-| | 1,000,000 / 500,000 | 136 s (gap G9) |
+| `local-conflicts` (end of run): remote jobs seen vs. local jobs | 100,000 / 50,000 | 3.0 s |
+| | 1,000,000 / 500,000 | 60 s (after P7's R2-7 fix, which indexes the local jobs and looks up each remote job once; before: 136 s). Linear in the remote jobs; the 500,000 local jobs' index inserts are the O(n) part (G9). With TSE's few aggregate local jobs it is seconds. |
 | `seen-dirs-memory`: directory sets kept per remote job for that check | 100,000 / 1,000,000 jobs | 2.43 KB per job (243 MB / 2.43 GB) |
 | `closures`: related jobs of each local job (`Executor._local_jobs`), TSE-shaped DAG | 100,000 / 1,000,000 remote jobs (101,001 / 1,001,001 local) | 0.21 s / 2.9 s |
 | `manifest`: `read_with_header` + `ManifestSummary`, 2000 tasks (713 KB) | per worker | 127 ms (63 µs per task; 500 workers = 1M tasks: 63 s in total) |
 | `batch`: build + serialize a 2000-task `batch.json` (1.5 MB, validated canonical JSON) | per worker | 10 ms + 358 ms (184 µs per task) |
 | `history-line`: serialize one history record | 100,000 records | 183 µs per record |
 
-Per job, the plugin's own main-process work is therefore about 0.5 ms (conflict add + remove ~0.05 ms, batch ~0.18 ms, manifest ~0.06 ms, history record ~0.18 ms), dominated by the validating JSON writers. That is small against Snakemake's own per-job cost (below), but it is the first place to optimize if the pilot shows the plugin's status thread as the bottleneck.
+Per job, the plugin's own main-process work in these micro-benchmarks is about 0.5 ms (conflict add + remove ~0.05 ms, batch ~0.18 ms, manifest ~0.06 ms, history record ~0.18 ms), dominated by the validating JSON writers. In the throughput runs below the Snakemake process spends 3.0–4.4 ms of CPU per remote job; the profile there attributes roughly 40 % of it to the plugin (its JSON writers and `.tasks.json`/history writes), the rest to Snakemake's per-job postprocessing and job selection.
 
 ## Main-process throughput (D14)
 
-Command: `python bench/main_process_throughput.py --workdir DIR --jobs N [--snakemake-jobs J] [--rate R/1s]` (fake Slurm on dx3; the real-cluster test plan runs the same script with `--slurm real` on turso). N independent trivial jobs (`echo` into `results/{i}/out.txt`), Snakemake `--jobs 50000 --max-jobs-per-timespan 1000/1s --latency-wait 5`; plugin `status-interval 1`, `slurm-poll-interval 2`, `hold-time 2`, `calibration-runs 0`; the fake Slurm starts jobs at once. A worker runs its 2000 trivial tasks in ~2 s (~900 tasks/s), so the workers are never the bottleneck.
+Command: `python bench/main_process_throughput.py --workdir DIR --jobs N --timeout 14400 [--snakemake-jobs J] [--rate R/1s]` (fake Slurm on dx3; the real-cluster test plan runs the same script with `--slurm real` on turso). N independent trivial remote jobs (`echo` into `results/{i}/out.txt`) and one local target `all` with all N outputs as inputs; Snakemake `--jobs 50000 --max-jobs-per-timespan 1000/1s --latency-wait 5`; plugin `status-interval 1`, `slurm-poll-interval 2`, `hold-time 2`, `calibration-runs 0`; the fake Slurm starts jobs at once. A worker runs its 2000 trivial tasks in ~2 s (~900 tasks/s), so the workers are never the bottleneck. The script reports the remote jobs and the aggregate target separately (review P8-1): Snakemake's handling of the one job with N inputs is quadratic in N (`Job.is_pipe_or_service_input`, jobs.py:949, loops over all dependencies for each input) and dominated the first version of these numbers.
 
-| jobs | Snakemake `--jobs` | wall | jobs/s (finished span) | Snakemake CPU | CPU per job | Snakemake peak RSS | `plan --serve` CPU / RSS | workers |
+| jobs | remote jobs/s | Snakemake CPU per remote job (steady / incl. start-up) | aggregate `all` (N inputs) | wall | Snakemake CPU total | Snakemake peak RSS | `plan --serve` CPU / RSS | workers |
 |---|---|---|---|---|---|---|---|---|
-| 20,000 | 50,000 | 99 s | 238 | 93 s | 4.6 ms | 448 MB | 0.6 s / 54 MB | 14 |
-| 40,000 | 100,000 | 273 s | 164 | 245 s | 6.1 ms | 785 MB | 1.2 s / 101 MB | 25 |
-| 40,000 | 10,000 | 300 s | 148 | 264 s | 6.6 ms | 719 MB | 1.4 s / 100 MB | 25 |
-| 100,000 | 50,000 | 1569 s | 68 | 1130 s | 11.3 ms | 1671 MB | 7.4 s / 211 MB | 62 |
+| 20,000 | 308 | 3.0 / 3.6 ms | 21 s | 105 s | 95 s | 476 MB | 0.5 s / 54 MB | 13 |
+| 40,000 | 265 | 3.3 / 3.8 ms | 83 s | 263 s | 238 s | 781 MB | 1.4 s / 101 MB | 24 |
+| 100,000 | 118 | 4.4 / 4.9 ms | 530 s | 1462 s | 1027 s | 1664 MB | 7.6 s / 218 MB | 77 |
 
-**The main process is CPU-bound on one core, and its CPU time per job grows with the size of the workflow** (4.6 ms at 20k jobs, 11.3 ms at 100k), so the total grows faster than linearly. Snakemake's `--jobs` (10,000 vs 100,000 in flight) hardly matters. `plan --serve` is negligible. Snakemake's RSS grows by ~13–17 KB per job. Extrapolated naively to TSE's ~1M jobs in one DAG this would be ~15+ GB of RSS and well over a day of main-process CPU: **a single 1M-job run from turso's 4-core / 31 GB login node is not feasible as is** (gap G2); run TSE per experiment target, and measure on turso (pilot S5).
+(2026-12-02, after the P7 review fixes; job `sls-p8-throughput`. "Steady" = Snakemake CPU between the first and the last finished remote job, per job.)
 
-Where the time goes (cProfile of the 20,000-job run; cProfile roughly doubles the run time, 199 s profiled): the plugin's `check_active_jobs` 78 s and `run_jobs` 66 s cumulative, both including the Snakemake callbacks they trigger (`report_job_submission`/`report_job_success` → Snakemake's per-job postprocessing, 63 s in `_finish_jobs`); within the plugin, the validating JSON writers (`formats.to_canonical`: `.tasks.json`, `batch.json`, history lines) take 38 s and the conflict check 36 s, of which 24 s is the end-of-run `local_conflicts` for the one local target job with 20,000 inputs; Snakemake's job selection 31 s. One Snakemake hot spot is quadratic in a job's number of inputs: `Job.is_pipe_or_service_input` (jobs.py:949) loops over all dependencies for each input, 46 s for the 20,000-input target job (TSE's aggregate rules have thousands of inputs). Which part grows with the workflow size was not profiled at 100k (ptrace is not permitted on dx3, so no py-spy); the pilot should profile it if S5 confirms the trend.
+What this shows:
+
+- **One job with very many inputs is expensive in Snakemake:** 21 s at 20,000 inputs, 83 s at 40,000, 530 s at 100,000 (×4 per doubling). TSE's aggregate rules (`compute_statistics_*`) have about 10⁴–10⁵ inputs each, so each costs seconds to minutes of main-process time; a single target over 10⁶ files would cost hours. This is Snakemake's cost, independent of the executor.
+- **Remote jobs:** the CPU per remote job grows only mildly with the workflow size (3.0 → 4.4 ms from 20k to 100k), but the throughput drops more (308 → 118 jobs/s), and at 100k the Snakemake process is busy only ~57 % of the span. The rate rises over the run: in the 100k run 4,000 jobs finished in the first minute and 15,000 in the last, and 40 of the 77 workers were submitted by rule 3 ("nothing more can arrive"), i.e. the plugin had drained what Snakemake had handed over. So the limit is how fast Snakemake selects and hands over jobs while many are pending, not the plugin or the workers. The exact cause in Snakemake was not profiled at 100k (ptrace is not permitted on dx3).
+- **Memory:** Snakemake's RSS grows by ~16 KB per job (1.66 GB at 100k); extrapolated, a 1M-job DAG needs ~16 GB, half of turso's login node. `plan --serve` stays small.
+- **For TSE (~10⁶ jobs in total):** run it per experiment target rather than as one DAG, until the pilot (S5) has measured turso's login node.
+
+Where the time goes (cProfile of the earlier 20,000-job run, 199 s under cProfile; `tasks/sls-impl-p8/results/snakemake-20k.prof` on dx3): Snakemake's handling of `all` (`is_pipe_or_service_input`, 46 s) and its per-job postprocessing (`_finish_jobs`, 63 s cumulative incl. that) and job selection (31 s); in the plugin, the validating JSON writers (`formats.to_canonical`: `.tasks.json`, `batch.json`, history lines) 38 s, and the end-of-run local-conflict check for `all`'s 20,000 inputs 24 s (before P7's R2-7 fix; it is linear now). Without the `all`-related parts (70 s), the plugin's share of the remaining ~130 s is roughly 40 % (~55 s).
 
 ## P9: the plugin's main-process cost (#30)
 

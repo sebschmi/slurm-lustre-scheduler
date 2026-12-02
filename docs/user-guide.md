@@ -8,11 +8,11 @@ More detail: [plan.md](plan.md) (the implementation plan), [worker.md](worker.md
 
 ## Installation
 
-One wheel holds the Python plugin and the Rust binary `slurm-lustre-scheduler`. CI builds a `manylinux_2_34` wheel (it runs on turso, EL9 with glibc 2.34; artifact `wheel` of the CI run), or build it yourself:
+One wheel holds the Python plugin and the Rust binary `slurm-lustre-scheduler`. **Use the wheel CI builds** (artifact `wheel` of the CI run): it is built in a `manylinux_2_34` container, so it runs on turso (EL9, glibc 2.34). A wheel built with `maturin build` on a machine with a newer glibc (for example Ubuntu) does not run on turso; build it yourself only on turso or in a `manylinux_2_34` container:
 
 ```sh
 pip install -r requirements-dev.txt          # maturin, snakemake 9.27.1, ...
-maturin build --release --out dist
+maturin build --release --out dist           # on turso, or in quay.io/pypa/manylinux_2_34_x86_64
 ```
 
 Install it into the **same environment as Snakemake** (Python ≥ 3.11, `snakemake>=9.27,<10`):
@@ -30,12 +30,12 @@ The plugin relies on internals of Snakemake's `Job`, `Rule` and scheduler object
 ## How it works
 
 - **No extra daemon.** The plugin runs inside the Snakemake process (on the login node) for the whole run. It starts one helper process, `slurm-lustre-scheduler plan --serve`, which predicts resources and packs workers.
-- **Holding.** Ready jobs are held for a short time, then packed into workers. A worker is submitted when the held work fills it (about 1 h of predicted work over its cores, or 2000 runs), when the oldest held job has waited `hold_time` (30 s), when nothing more can arrive (no worker of ours queued or running and no new jobs), or at once for a run predicted to take longer than about 1 h (it gets its own worker). For a new code version of a rule, 20 random runs go first in one short worker (calibration); the rest waits for them, at most 20 min.
+- **Holding.** Ready jobs are held for a short time, then packed into workers. A worker is submitted when the held work fills it (about 1 h of predicted work over its cores, or 2000 runs), when the oldest held job has waited `hold_time` (30 s), when nothing more can arrive (no worker of ours queued or running and no new jobs), or at once for a run predicted to take longer than about 40 min (planned time × slack + 6 min would not fit a 1 h worker; it gets its own worker). For a new code version of a rule, 20 random runs go first in one short worker (calibration); the rest waits for them, at most 20 min.
 - **The worker** (`slurm-lustre-scheduler run <dir>`, one Slurm job, no `srun`) reads its `batch.json`, runs the tasks in parallel within its cores and memory, kills a task alone when it exceeds its own time or memory limit, and records each task's result, wall time and peak memory in `manifest.jsonl`. Each task is the shell command Snakemake rendered for the job, run with `bash -c 'set -euo pipefail; …'`.
 - **Go-dark.** While a worker is in Slurm's queue, nobody reads its directory. The plugin polls `squeue --me` once a minute; when a worker has left the queue, it reads the manifest once and reports each job as done or failed to Snakemake. Everything after the job (output checks, `touch()`, `temp()` clean-up, metadata) stays with Snakemake, as with any remote executor.
 - **Retries.** A run killed at its time or memory limit is held again with that limit doubled (at most `max_limit_retries` times, never beyond the caps). Other failures are reported to Snakemake (its `--retries` applies).
 - **Prediction.** Per rule, log runtime and log peak memory are modelled from the run history (parameters, input, code version; see [plan.md §5](plan.md)). The kill limits are the 0.99 (time) and 0.8 (memory) quantiles; workers are filled by the predicted mean. A rule without history starts from its declared `runtime`/`mem_mb` (`cold_start_runtime`, 1 h, if none). History lives in `.snakemake/slurm-lustre/history/`.
-- **Rules without a shell command** (`run:`, `script:`, `notebook:`, `wrapper:`, group, shadow, benchmark, container jobs; "fallback" jobs) run an inner Snakemake for just that job, one job per worker by default (`fallback_tasks_per_worker`). That costs one Slurm job and one Snakemake start-up per job, so bulk rules should be `shell:` rules or local rules.
+- **Jobs that cannot run as a plain shell command** ("fallback" jobs) run an inner Snakemake for just that job, one job per worker by default (`fallback_tasks_per_worker`). These are: group jobs; rules without a shell command (`run:`, `script:`, `notebook:`, `wrapper:`, `cwl:`); `shadow:` and `benchmark:` rules; jobs in a container (with `--sdm apptainer`) or with environment modules (with `--sdm env-modules`); jobs with a `pipe()`, `service()`, `update()` or **`protected()`** output; jobs with storage-plugin files; and commands whose `{resources.tmpdir}` cannot be rendered. The plugin logs one info message per such rule with the reason. Each fallback job costs one Slurm job and one Snakemake start-up, so bulk rules should be plain `shell:` rules (or local rules).
 
 ## Running a workflow
 
@@ -69,7 +69,7 @@ Every setting is a command-line option `--slurm-lustre-<name>` and a profile key
 | `slurm-lustre-binary` | `none` | Path of the `slurm-lustre-scheduler` binary; default: the one installed with the plugin (see Installation). |
 | `slurm-lustre-keep-worker-dirs` | `failed` | Which worker directories to keep after collection: `never`, `failed` (those with a failed task, for the error logs) or `always`. |
 | `slurm-lustre-per-task-tmpdir` | `false` | One TMPDIR per task instead of one per worker (`<worker dir>/tmp/`, shared by its tasks; fewer metadata operations). |
-| `slurm-lustre-recover-foreign-runs` | `auto` | Whether start-up recovery takes over the workers of dead runs of other hosts: `auto` (decided by the run index lock, or the heartbeat where `flock` does not work), `never` or `always`. |
+| `slurm-lustre-recover-foreign-runs` | `auto` | Whether start-up recovery takes over the workers of dead runs of other hosts. `auto`: a run is dead when its index lock is free (flock mode), or, where only the heartbeat can tell, when it has been silent for 15 min. `never`: runs of other hosts that only the heartbeat can judge are never recovered (a flock-mode run whose lock is free is proven dead and still recovered). `always`: such runs are recovered without waiting for the silence. In every mode a recoverer also takes a claim file (`runs/<dead-id>.recovering.<n>`) and respects the live claims of others; on a file system without flock support (decided once, by the run's own index lock) the claim files alone exclude. All hosts running the workflow should mount the file system with the same options (`flock` on Lustre). |
 
 ### Status checks and Slurm
 
@@ -138,7 +138,7 @@ This keeps Lustre fast (a directory written from many nodes at once makes every 
 
 Give every job its own directory instead, for example `results/{sample}/x` and `logs/{sample}/{rule}.log` (or the log next to the output). Creating the output directories is not a conflict: the plugin creates all output and log parent directories itself, in the main process, before `sbatch`; workers never create directories outside their own.
 
-When conflicts occur, the plugin logs one warning per directory and kind, and at the end a summary of the serialized directories. Two limits of the check:
+When conflicts occur, the plugin logs one warning per directory and kind, and at the end a summary of the serialized directories. (Workers of a dead run that this run adopted also block the jobs that conflict with them, but these are not reported as layout conflicts.) Two limits of the check:
 
 - Only what the Snakefile **declares** is visible. Files a command reads or writes without declaring them (undeclared writes such as a `mkdir -p` of a cache directory in the shell command) cannot be checked.
 - **A local rule** runs in the Snakemake process and is not seen by the plugin while it runs: a conflict between a local job and remote jobs cannot be prevented. At the end, the plugin lists possible conflicts between the local jobs that ran and the remote jobs (from the DAG, leaving out jobs the DAG orders before or after the local job), marked "not preventable".
@@ -146,8 +146,14 @@ When conflicts occur, the plugin logs one warning per directory and kind, and at
 ## Restarts and recovery
 
 - **`--rerun-incomplete` is required** (keep `rerun-incomplete: true` in the profile; the plugin warns at start-up without it). After a crash or kill of the Snakemake process, the outputs of its running workers carry Snakemake's incomplete markers, and without the flag Snakemake stops before the plugin can recover them. Snakemake checks these markers before any executor exists, so the plugin cannot avoid this (#4, I2).
-- **After a SIGKILL** (or a lost login session) Snakemake's directory lock is left behind: run `snakemake --unlock` (same profile) first, or start with `--nolock`.
+- **After a SIGKILL** (or a lost login session) Snakemake's directory lock is left behind. **First make sure the old Snakemake process is really gone**: after a lost session it may still run (in tmux, under `nohup`, or on another login node): `pgrep -u $USER -af snakemake` on the login node it ran on. Then run `snakemake --unlock` (same profile) and restart. Do not use `--nolock` to get around a lock: if the old run is still alive, the new one schedules the same jobs again (the plugin leaves the live run's workers alone, but Snakemake does not know them), and they run twice.
 - On start-up the plugin recovers the workers of dead runs of the same state directory: queued or running ones are **adopted** (their jobs wait for them), finished ones are **collected**. A job whose result a finished worker already produced is reported as done without running again, if the run started after the last change of every input and all outputs exist. Details: [recovery.md](recovery.md).
+- **Fail-safe, recovery never fails open:**
+  - A live worker of a dead run whose task list (`runs/<run-id>/<seq>.tasks.json`) cannot be read (an I/O error, or a format version from another plugin version after an upgrade) could be running any job: it blocks every new job and is cancelled at once, and again every minute while it is listed; once it has left the queue its jobs run in the new run, and its directory is kept for inspection. Upgrade the plugin only between runs.
+  - A dead run that cannot be checked or recovered at all (an I/O error on its index or a claim file) may have live workers: every new job waits, and the recovery is tried again at every poll. If it still fails after 15 minutes, the run stops submitting and reports its held jobs as errors, with a message naming the dead run and the remedy ([recovery.md](recovery.md#how-it-works), step 3): check the file system (`lfs check servers`); if the run is dead, `scancel` its workers (`sls-<dead-id>-<n>` in `squeue --me`, and those it had adopted, which the message lists); append the `end` line the message shows to `runs/active.jsonl`; restart.
+  - A dead run whose index lock is still busy for a moment (another run's liveness probe holds it for a few syscalls) is tried again for about 100 ms; if it stays busy without a live claim file, it counts as an error (every new job waits, retried), never as proof that the run lives.
+  - While a dead run's recovery or its `end` line is pending, this run does not end cleanly either (no `end` of its own), so a later run recovers both together.
+  - An adopted worker that pends for a fatal reason is cancelled like an own one.
 - **Ctrl-C** cancels the run's workers (`scancel`); the next run collects what they left. After a job error without `--keep-going`, the plugin stops submitting and reports its held jobs as errors, while Snakemake waits for the running workers as usual.
 - Held jobs live only in memory: after a crash Snakemake schedules them again.
 
@@ -159,11 +165,14 @@ All messages go through Snakemake's log, prefixed `slurm-lustre:`.
 |---|---|
 | `holding N jobs to pack them into workers (up to S s)` | normal: the plugin collects jobs for a worker |
 | `submitted worker sls-<run>-<seq> (Slurm job ID): N runs (…), C cores, M MiB, time limit …, triggered by …` | one per worker; the trigger is the holding rule |
-| `rule R: new code version …` | a new version was detected; a calibration sample runs first |
+| `submitted worker … triggered by calibration` | a new code version (or a rule without history): a sample of `calibration_runs` jobs runs first; the rest of the rule waits for it (at most `calibration_max_wait`) |
+| `rule R: the new code version V is calibrated; its jobs are packed normally now` | the sample is collected |
 | `--rerun-incomplete is not set` | add it to the profile (see above) |
 | `jobs that were serialized because of directory conflicts` | the layout serializes jobs; fix the paths |
 | `possible conflicts with local jobs (not preventable)` | a local rule writes where remote jobs read or write |
 | `worker … has been pending for …` / `cancelling worker …` | a pending reason persists for over 1 h, or is fatal |
+| `cannot check or recover run <id> …` | a dead run's files cannot be read; every new job waits and the recovery is retried at every poll (see Restarts) |
+| `run <id> of this state dir could not be checked or recovered for 15 min …` | the run stops submitting; follow the remedy in the message ([recovery.md](recovery.md#how-it-works), step 3) |
 | `sbatch of worker … failed` | Slurm refused or timed out; retried with backoff |
 | `status cycle failed …` | an internal error, retried; after `max_cycle_error_time` the held jobs fail |
 
@@ -171,6 +180,7 @@ Where to look:
 
 - **State directory** `.snakemake/slurm-lustre/`: `runs/active.jsonl` (runs), `runs/<run-id>.jsonl` (the run index: every submitted, collected, cancelled worker), `workers/<run-id>/<seq>/` (per worker: `batch.json`, `manifest.jsonl`, `<worker name>.out` = the worker's own log and Slurm's output, `output.out`/`output.err` = all tasks' stdout/stderr, `tasks/<id>.out|.err` for failed tasks), `history/<rule>/` (measurements, `model.json`).
 - A failed job's error report (`aux_logs`) points to its `tasks/<id>.out|.err`. Worker directories with a failed task are kept (`keep_worker_dirs = failed`); others are deleted after collection.
+- History compaction runs in a background thread at start-up, under a lock and a claim file per rule; its output goes to `runs/<run-id>.compact.log` (deleted unless it had more than 20 errors; such a log stays for inspection, and the log a dead run left is deleted when the run is recovered). Each start checks only the runs that ended since the rule's last compaction. An I/O error on a compaction lock or claim skips that rule with a warning. Run `slurm-lustre-scheduler import-history` only while no pipeline is running.
 - `slurm-lustre-scheduler check <file>` validates any of these files.
 - A job's stdout/stderr is only for debugging: redirect what you need into declared output or log files in the shell command.
 - Each worker has one TMPDIR, `tmp/` in its directory (`TMPDIR`, `TMP`, `TEMP`, `TEMPDIR`, `{resources.tmpdir}`), emptied at exit. Workers never use `/tmp` or `/dev/shm` (they count against the job's memory on turso).
@@ -180,11 +190,11 @@ Where to look:
 - **Snakemake 9.27–9.x only** (internals, checked at start-up), Linux, Python ≥ 3.11, Slurm with `squeue --me`, cgroup v2 nodes for kernel-OOM detection.
 - Jobs with GPU resources or more than 128 threads (`max_worker_cores`) are refused.
 - A worker requests at most 500 GiB (`max_worker_mem_gib`) and 11 h 30 min (`max_walltime`). A run that needs more is reported as an error; it is never moved to other nodes.
-- Fallback jobs (`run:`, `script:`, …) cost one Slurm job and one inner Snakemake each; use `shell:` or local rules for bulk work.
+- Fallback jobs (see [How it works](#how-it-works) for the full list, including jobs with `protected()` outputs) cost one Slurm job and one inner Snakemake each; use plain `shell:` or local rules for bulk work.
 - Rules that render `{resources.*}` or `{attempt}` into their command get one warning: their limit hits go to Snakemake's `--retries` instead of the plugin's own escalation.
 - The conflict check sees declared paths only, and not local rules (above). A forbidden layout makes its jobs wait for each other; the plugin's own cost stays small (8000 jobs in one directory take 0.06 s to enter the conflict map, see [benchmarks.md](benchmarks.md)).
-- The main process keeps the directories of every remote job it saw for the end-of-run local-conflict summary (about 2.4 KB per job with TSE's path lengths, about 2.4 GB per million jobs); with a million remote jobs that summary takes about 2 minutes at the end of the run.
-- **Workflow size.** The Snakemake main process is CPU-bound on one core, and its CPU time per job grows with the number of jobs in the workflow (locally: 4.6 ms per job at 20,000 jobs, 11.3 ms at 100,000; [benchmarks.md](benchmarks.md)). Split very large workflows (hundreds of thousands of jobs) into several runs by target until the pilot has measured turso's login node.
+- The main process keeps the directories of every remote job it saw for the end-of-run local-conflict summary (about 1.2 KB per job with TSE's path lengths, about 1.2 GB per million jobs); the summary itself is linear in the remote jobs (seconds for TSE).
+- **Workflow size.** The Snakemake main process passes a few hundred trivial jobs per second locally (308 jobs/s with 20,000 jobs in the workflow, 118 jobs/s with 100,000; [benchmarks.md](benchmarks.md)) and needs ~16 KB of memory per job. **A single job with very many inputs** (an aggregate target) costs Snakemake time quadratic in its number of inputs: ~20 s at 20,000 inputs, ~9 min at 100,000. Until the pilot has measured turso's login node, run very large workflows (hundreds of thousands of jobs) per target rather than as one DAG.
 - History is per state directory; `slurm-lustre-scheduler import-history` imports earlier measurements.
 - Held jobs are not durable: they are scheduled again by Snakemake after a crash.
 
@@ -229,5 +239,11 @@ Compared with TSE's own turso profile (`config/turso/config.v8+.yaml`):
 - **`local-cores: 8` → 2**: the turso login node has 4 cores and 31 GB, shared with Snakemake and `plan --serve`.
 - **`latency-wait: 60` → 30** (see above); **`printshellcmds`** off (one line per job in the main process's log; turn it on for debugging).
 - **Per-rule settings:** the input of a tsalign or fpa run is its test sequence pair (`test_sequence_name`, `length`, `seed`); the code version is the hash of the `binary` input (TSE rebuilds the binaries as rule outputs); the version factor of tsalign is split by `alignment_method`, as in the prediction evaluation.
-- **`compare_ts` must change in TSE (Q6):** it is a `run:` rule with about 5,800 jobs per run; as a fallback rule each of them would be its own Slurm job with an inner Snakemake. Make it a local rule (`localrules: compare_ts`; it only reads two small TOML files) or a `shell:` rule. The `compute_statistics_*` rules (`run:`) are few and may stay fallback jobs.
-- **TSE's layout is fine:** every tsalign, fpa and evaluation job writes into its own leaf directory, and the shared `test_sequences/` directory is only read by remote jobs (written by the local rule `generate_named_sequence_pair`, which the DAG orders before its readers). Two things the plugin cannot see: tsalign's `mkdir -p '{params.cache_dir}'` (an undeclared write into the cache directory) and the local rules `tsalign_ari_window`/`tsalign_heli_window`/`tsalign_statistics_files`, which write into the tsalign leaf directories (ordered by the DAG, so harmless).
+- **Changes TSE needs (recommendations for TSE; this repository does not change it):**
+  - **`compare_ts` (Q6):** it is a `run:` rule with about 5,800 jobs per run; as a fallback rule each would be its own Slurm job with an inner Snakemake. Make it a local rule (`localrules: compare_ts`; it only reads two small TOML files). (As a remote rule, `run:` or `shell:`, it is checked like any other job; it would conflict with `tsverify` if both touched the same leaf, which they do not in TSE today.)
+  - **`tsverify`:** it writes `verified.marker` into the tsalign leaf directory X, while `tsshow` (remote, unordered with it) reads `statistics-raw.toml` from the same X, and the `tsverify` jobs of the other three strategy variants read `statistics.toml` from the ground-truth leaf G (anti-diagonal/none/none), into which G's own `tsverify` writes. These are read–write conflicts, so the plugin serializes these jobs: each such pair costs a full worker round trip. Fix: make `tsverify` a local rule (it only compares two small files), or let it write its marker into a directory of its own (e.g. `…/verify/verified.marker`, with the parent created by the plugin).
+  - The `compute_statistics_*` rules (`run:`) are few and may stay fallback jobs.
+- **TSE's layout otherwise:** every tsalign, fpa and evaluation job writes into its own leaf directory. Things the plugin cannot prevent:
+  - the local rule `generate_named_sequence_pair` creates symlinks in the flat `test_sequences/` directory, which unrelated remote tsalign and fpa jobs read at the same time (the DAG orders it only before its own readers); the end-of-run list of possible local conflicts shows these. They are single symlink creations from the login node, so the cost is small;
+  - the local rule `tsalign_statistics_files` writes `statistics.toml` into a tsalign leaf while `tsshow` may read that leaf (also in the end-of-run list); `tsalign_ari_window`/`tsalign_heli_window` are ordered before their readers;
+  - tsalign's `mkdir -p '{params.cache_dir}'` is an undeclared write into the cache directory.

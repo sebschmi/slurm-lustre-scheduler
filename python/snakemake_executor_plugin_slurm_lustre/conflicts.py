@@ -310,6 +310,11 @@ class _Entry:
     #: Explicit blockers (conflicts that involve a ``directory()`` subtree).
     blockers: set[int] = field(default_factory=set)
     blocking: set[int] = field(default_factory=set)
+    #: P7: an adopted orphan of a dead run. It blocks like any job, but its
+    #: conflicts are no layout problem of the user (not warned about, not
+    #: counted). Quiet entries are few: they stay out of the dir queues and
+    #: all their conflicts are explicit edges.
+    quiet: bool = False
 
     def blocked(self) -> bool:
         return self.waits > 0 or bool(self.blockers)
@@ -319,6 +324,10 @@ class _Entry:
 class Conflict:
     dir: str
     kind: Kind
+    #: With a quiet entry (P7: an adopted orphan of a dead run): it blocks,
+    #: but is no layout problem of the user, so it is neither warned about
+    #: nor counted in :attr:`ConflictMap.pairs`.
+    quiet: bool = field(default=False, compare=False)
 
 
 _Hit = Callable[[int, str, Kind], None]
@@ -366,10 +375,19 @@ class _Indexes:
             for j in wd.at(d):
                 hit(j, d, "read-write")
 
+    def all_conflicts(self, dirs: JobDirs, hit: _Hit) -> None:
+        self.plain_conflicts(dirs, hit)
+        self.tree_conflicts(dirs, hit)
+
     def tree_conflicts(self, dirs: JobDirs, hit: _Hit) -> None:  # noqa: PLR0912
         """Conflicts of ``dirs`` that involve a ``directory()`` subtree on
         either side."""
         wd, rd, wt, rt = self.wd, self.rd, self.wt, self.rt
+        if not dirs.all_dirs():
+            # A job without outputs, logs or inputs: only a writer of the
+            # whole tree (an orphan whose jobs are unknown, P7) blocks it.
+            for j in wt.at("/"):
+                hit(j, "/", "write-write")
         if wt or rt:
             for d in dirs.write_dirs:
                 for p, j in wt.at_or_above(d):
@@ -412,6 +430,8 @@ class ConflictMap:
         self._next = 0
         self._dirs: dict[str, _DirQueue] = {}
         self._index = _Indexes()
+        #: The dirs of the quiet entries (not in the dir queues).
+        self._quiet = _Indexes()
         #: (dir, kind) -> number of conflicting pairs seen: per new job, the
         #: older jobs in the map it conflicts with in that dir.
         self.pairs: Counter[Conflict] = Counter()
@@ -422,34 +442,48 @@ class ConflictMap:
     def __len__(self) -> int:
         return len(self._entries)
 
-    def add(self, key: Hashable, dirs: JobDirs) -> list[Conflict]:
+    def add(self, key: Hashable, dirs: JobDirs, quiet: bool = False) -> list[Conflict]:
         """Enters a job (the youngest). Returns the distinct (dir, kind)
         conflicts with older jobs in the map; the job is blocked while any
-        of those jobs is in the map."""
+        of those jobs is in the map. Conflicts with ``quiet`` entries (on
+        either side) are marked quiet and not counted in :attr:`pairs`."""
         if key in self._by_key:
             raise ValueError(f"{key!r} is already in the conflict map")
         order = self._next
         self._next += 1
-        entry = _Entry(key, order, dirs, reads=dirs.read_dirs - dirs.write_dirs)
+        entry = _Entry(
+            key, order, dirs, reads=dirs.read_dirs - dirs.write_dirs, quiet=quiet
+        )
         reasons: Counter[Conflict] = Counter()
-        self._enter_dirs(entry, reasons)
-        # Subtrees: explicit blocker edges, one reason per blocker.
+        # Explicit blocker edges, one reason per blocker.
         found: dict[int, Conflict] = {}
+        quiet_found: dict[int, Conflict] = {}
 
         def hit(job: int, path: str, kind: Kind) -> None:
             if job not in found:
                 found[job] = Conflict(path, kind)
 
-        self._index.tree_conflicts(dirs, hit)
-        entry.blockers = set(found)
-        for other, c in found.items():
-            self._entries[other].blocking.add(order)
+        def quiet_hit(job: int, path: str, kind: Kind) -> None:
+            if job not in quiet_found:
+                quiet_found[job] = Conflict(path, kind, True)
+
+        if quiet:
+            self._index.all_conflicts(dirs, quiet_hit)
+        else:
+            # Plain dirs: wait in each dir where an older job conflicts.
+            self._enter_dirs(entry, reasons)
+            self._index.tree_conflicts(dirs, hit)
+        self._quiet.all_conflicts(dirs, quiet_hit)
+        for c in found.values():
             reasons[c] += 1
+        entry.blockers = set(found) | set(quiet_found)
+        for other in entry.blockers:
+            self._entries[other].blocking.add(order)
         self._entries[order] = entry
         self._by_key[key] = order
-        self._index.add(order, dirs)
+        (self._quiet if quiet else self._index).add(order, dirs)
         self.pairs.update(reasons)
-        return list(reasons)
+        return list(reasons) + list(dict.fromkeys(quiet_found.values()))
 
     def _enter_dirs(self, entry: _Entry, reasons: Counter[Conflict]) -> None:
         """Queues the new job in its plain dirs; it waits in each dir where
@@ -491,8 +525,12 @@ class ConflictMap:
         if order is None:
             return []
         entry = self._entries.pop(order)
-        self._index.remove(order, entry.dirs)
-        touched = self._leave_dirs(entry)
+        if entry.quiet:
+            self._quiet.remove(order, entry.dirs)
+            touched: list[_Entry] = []
+        else:
+            self._index.remove(order, entry.dirs)
+            touched = self._leave_dirs(entry)
         for other in entry.blocking:
             o = self._entries.get(other)
             if o is not None:
@@ -553,28 +591,32 @@ def local_conflicts(
     remote_jobs: Iterable[tuple[Hashable, JobDirs]],
 ) -> Counter[tuple[str, str]]:
     """Possible conflicts between the local jobs that ran and the remote jobs
-    the plugin saw (D6, R20): (dir, local rule) -> count of remote jobs (each
-    counted once, in one of the dirs it conflicts in). Not preventable.
+    the plugin saw (D6, R20): (dir, local rule) -> count of (remote job,
+    local job) pairs, each counted once, in one of the dirs it conflicts in.
+    Not preventable.
 
     Each local job comes with the remote jobs it is ordered with in the DAG
     (its ancestors and descendants): they never ran at the same time, so
-    they are not counted."""
-    index = _Indexes()
-    keys: list[Hashable] = []
-    for order, (key, dirs) in enumerate(remote_jobs):
-        keys.append(key)
-        index.add(order, dirs)
+    they are not counted. Only the local jobs are indexed (dicts, a trie
+    only for subtree queries); every remote job is one lookup, so this is
+    linear in the remote jobs (P7 R2-7, P9)."""
+    local = list(local_jobs)
     result: Counter[tuple[str, str]] = Counter()
-    for rule, dirs, related in local_jobs:
+    if not local:
+        return result
+    index = _Indexes()
+    for order, (_, dirs, _) in enumerate(local):
+        index.add(order, dirs)
+    for key, dirs in remote_jobs:
         found: dict[int, str] = {}
 
         def hit(job: int, path: str, kind: Kind, found: dict[int, str] = found) -> None:
             if job not in found:
                 found[job] = path
 
-        index.plain_conflicts(dirs, hit)
-        index.tree_conflicts(dirs, hit)
+        index.all_conflicts(dirs, hit)
         for order, path in found.items():
-            if keys[order] not in related:
+            rule, _, related = local[order]
+            if key not in related:
                 result[(path, rule)] += 1
     return result
