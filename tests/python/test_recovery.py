@@ -81,7 +81,7 @@ class Slurm(Cluster):
             self.calls.append(argv)
             names = next(a for a in argv if a.startswith("--name=")).split("=")[1]
             rows = [
-                f"{i}|{j['name']}|{'COMPLETED' if j['state'] == 'DONE' else j['state']}"
+                f"{i}|{'COMPLETED' if j['state'] == 'DONE' else j['state']}|{j['name']}"
                 for i, j in self.jobs.items()
                 if j["name"] in names.split(",")
             ]

@@ -99,6 +99,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from . import outcomes
 from .conflicts import JobDirs
+from .coprocess import PlanCrash
 from .formats import (
     ActiveLine,
     Batch,
@@ -985,17 +986,26 @@ class Recovery:
                 if entry.state == "held" and self._matches(entry.rec):
                     released += self._succeed(entry)
         for key in o.keys:
-            released += self.engine.conflicts.remove(key)
+            # As Engine._leave_conflicts: the released jobs' flags are
+            # cleared at once, plan --serve is told by _unblock.
+            for other_key in self.engine.conflicts.remove(key):
+                other = self.engine.entries.get(other_key)
+                if other is not None and other.blocked:
+                    other.blocked = False
+                    other.unblock_pending = True
+                released.append(other_key)
         o.keys = []
         self._release_blocked(released)
 
     def _release_blocked(self, keys: Iterable[Any]) -> None:
+        """Released jobs: those an orphan already ran are done (R4), the
+        others are unblocked."""
         engine = self.engine
         pending = list(keys)
         while pending:
             key = pending.pop()
             entry = engine.entries.get(key)
-            if entry is None or not entry.blocked:
+            if entry is None:
                 continue
             if entry.state == "held" and self._matches(entry.rec):
                 pending += self._succeed(entry)
@@ -1004,9 +1014,12 @@ class Recovery:
 
     def _succeed(self, entry: Any) -> list[Any]:
         """A held job whose result an orphan produced: removed from
-        ``plan`` and reported successful. Returns the released keys."""
+        ``plan`` (best-effort: a restarted co-process never sees it again)
+        and reported successful. Returns the released keys."""
         task_id = entry.task_id
-        self.engine._ack(lambda i: RemoveRequest(id=i, task_ids=[task_id]))
+        if self.engine.plan is not None and self.engine.plan.alive():
+            with contextlib.suppress(PlanCrash):
+                self.engine._ack(lambda i: RemoveRequest(id=i, task_ids=[task_id]))
         return self.engine._finish_success(entry)
 
     def _batch(self, o: Orphan) -> Batch | None:
