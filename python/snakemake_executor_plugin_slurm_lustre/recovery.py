@@ -462,12 +462,12 @@ def _acquire(
     for n in range(1, max(MAX_CLAIMS, top) + 1):
         path = base.with_name(f"{base.name}.{n}")
         if _link(tmp, path):
-            return _verified(base, n, path, claim, alive, listed=listed)
+            return _verified(base, n, path, claim, alive, now=now, listed=listed)
         existing = read_claim(path)
         if existing == "missing":
             # Released between our link and our read: try the same n again.
             if _link(tmp, path):
-                return _verified(base, n, path, claim, alive, listed=listed)
+                return _verified(base, n, path, claim, alive, now=now, listed=listed)
             existing = read_claim(path)
         if existing is None:
             try:
@@ -482,7 +482,7 @@ def _acquire(
         if existing.claimant == claim.claimant and existing.purpose == claim.purpose:
             # Our own claim (left by an earlier attempt of this run):
             # it is ours to use (review P7R3-1).
-            return _verified(base, n, path, claim, alive, listed=listed)
+            return _verified(base, n, path, claim, alive, now=now, listed=listed)
         if alive(existing):
             return None
     # Every claim number is taken by a stale claim: never "busy" (that
@@ -508,14 +508,22 @@ def _verified(
     claim: Claim,
     alive: Callable[[Claim], bool],
     *,
+    now: Callable[[], float] = time.time,
     listed: bool = False,
 ) -> Path | None:
     """After taking ``<base>.<n>``: a live (or unreadable) claim at a higher
     number wins; ours is given up (review P7R5-2). Without ``listed``,
     claims are contiguous (none is ever deleted) and the check stops at the
-    first gap; with ``listed`` it checks every higher number, then deletes
-    the stale claims (review P7R7-2): a claimant that links into a freed
-    number then sees ours above it and yields."""
+    first gap.
+
+    With ``listed`` it checks every other number, lower or higher, and
+    gives ours up on ANY other live (or unreadable and young) claim
+    (review P7R8-1): stale deletion leaves gaps, so a lower number is no
+    longer older. Of two claimants that both hold a link, the later lister
+    sees the earlier one's link, so they can never both keep it (both may
+    yield: busy, tried again at the next start). An unreadable claim older
+    than ``UNREADABLE_CLAIM_GRACE_S`` counts as stale (review P7R8-2).
+    Then the stale claims are deleted (review P7R7-2)."""
     numbers = (
         [m for m in _claim_numbers(base) if m != n]
         if listed
@@ -529,8 +537,16 @@ def _verified(
             if listed:
                 continue
             break
+        if other is None and listed:
+            try:
+                age = now() - other_path.stat().st_mtime
+            except FileNotFoundError:
+                continue
+            if age >= UNREADABLE_CLAIM_GRACE_S:
+                stale.append(other_path)
+                continue
         if other is None or (other.claimant != claim.claimant and alive(other)):
-            if m > n:
+            if m > n or listed:
                 release_claim(path)
                 return None
             continue
