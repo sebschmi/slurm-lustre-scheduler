@@ -265,3 +265,22 @@ def test_requirement_files_name_existing_tests() -> None:
         if n - defined
     }
     assert missing == {}
+
+
+def test_guide_prose_numbers_follow_the_defaults() -> None:
+    """The numbers in the guide's "How it works" follow the defaults."""
+    d = ExecutorSettings()
+    long_run_min = (d.target_worker_time - d.walltime_extra) / d.slack / 60
+    holding = next(
+        line for line in GUIDE.read_text().splitlines() if "**Holding.**" in line
+    )
+    for needle in (
+        f"about {d.target_worker_time // 3600} h of predicted work",
+        f"or {d.max_tasks_per_worker} runs",
+        f"`hold_time` ({d.hold_time} s)",
+        f"about {round(long_run_min, -1):.0f} min",
+        f"+ {d.walltime_extra // 60} min would not fit",
+        f"{d.calibration_runs} random runs go first",
+        f"at most {d.calibration_max_wait // 60} min",
+    ):
+        assert needle in holding, needle

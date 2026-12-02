@@ -58,4 +58,6 @@ def test_main_process_throughput_tiny(tmp_path: Path) -> None:
     assert result["remote_finished"] == 20
     assert result["aggregate_s"] is not None
     assert result["remote_cpu_ms_per_job"] is not None
+    assert result["scheduler"] == "greedy"
+    assert result["timed_out"] is False
     assert result["workers"] >= 1

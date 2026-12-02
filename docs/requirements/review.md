@@ -56,7 +56,7 @@ Also checked in P8: every test named in a requirements file exists (`test_requir
 | 27 | `{resources.tmpdir}` rendered with the worker's tmp dir | P6 T9 | met |
 | 28 | Undeclared writes are invisible to the conflict check (documented) | P8 T11 | met (documented) |
 | 29 | Jobs without a rendered command run through one inner Snakemake, each in its own worker; optional sequential batching (Q6); one info message per rule | P6 F1, F3, F4; P5 F2 | met |
-| 30 | TSE: `compare_ts` should become a local or `shell:` rule (Q6) | P8 Q6d (guide, profile) | met in the docs; the TSE change itself is Sebastian's (open, G6; a local rule is better, since a `shell:` `compare_ts` would conflict with `tsverify`) |
+| 30 | TSE: `compare_ts` should become a local or `shell:` rule (Q6) | P8 Q6d (guide, profile) | met in the docs; the TSE change itself is Sebastian's (open, G6) |
 
 ## Holding ready jobs
 

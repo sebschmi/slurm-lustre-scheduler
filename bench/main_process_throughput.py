@@ -11,6 +11,7 @@ real-cluster test plan) - never run that by accident.
 usage:
   python bench/main_process_throughput.py --workdir DIR --jobs N
       [--slurm fake|real] [--snakemake-jobs J] [--rate R/1s]
+      [--scheduler greedy|ilp] [--scheduler-subsample N] [--timeout S]
       [--binary PATH] [--json FILE] [-- extra snakemake args]
 
 The workflow: N independent remote jobs ``results/{i}/out.txt`` (one
@@ -21,13 +22,19 @@ Measured (from /proc, sampled every 0.5 s, and Snakemake's log time stamps,
 
 - the remote jobs alone: the span from the first to the last finished
   remote job, jobs/s over it (``remote_jobs_per_s``), the Snakemake
-  process's CPU per remote job from its start (``remote_cpu_ms_per_job``,
-  DAG building included) and between the first and the last finished remote
-  job (``remote_steady_cpu_ms_per_job``);
+  process's CPU (with its finished children) per remote job from its start
+  (``remote_cpu_ms_per_job``, DAG building included) and between the first
+  and the last finished remote job (``remote_steady_cpu_ms_per_job``);
 - the aggregate target: the time from the last remote job to the end of
   ``all`` (``aggregate_s``). Snakemake's handling of one job with N inputs
   is quadratic in N (``Job.is_pipe_or_service_input``), so this part is
   reported separately;
+- the selector: ``--scheduler`` (default ``greedy``, as in the TSE profile)
+  and ``--scheduler-subsample`` are passed to Snakemake and recorded. With
+  ``ilp`` the solver writes its model files into TMPDIR (``<workdir>/tmp``)
+  every selection cycle: never use it with a workdir on Lustre;
+- CPU: of the Snakemake process plus its finished children (the ILP solver,
+  Slurm commands); ``plan --serve`` separately;
 - overall: wall time, all finished jobs over the whole span (``jobs_per_s``,
   kept for comparison), total CPU seconds and peak RSS of Snakemake and of
   ``plan --serve``, the number of workers.
@@ -100,13 +107,18 @@ def _cmdline(pid: int) -> list[str]:
         return []
 
 
-def _cpu(pid: int) -> float | None:
+def _cpu(pid: int, children: bool = False) -> float | None:
+    """utime + stime of ``pid``; with ``children`` also the CPU of its
+    waited-for children (cutime + cstime: the ILP solver, Slurm commands)."""
     try:
         with open(f"/proc/{pid}/stat") as f:
             fields = f.read().rsplit(")", 1)[1].split()
     except OSError:
         return None
-    return (int(fields[11]) + int(fields[12])) / CLK_TCK
+    ticks = int(fields[11]) + int(fields[12])
+    if children:
+        ticks += int(fields[13]) + int(fields[14])
+    return ticks / CLK_TCK
 
 
 def _rss(pid: int) -> int:
@@ -209,6 +221,13 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
         "--latency-wait",
         "5",
         "--rerun-incomplete",
+        "--scheduler",
+        args.scheduler,
+        *(
+            ["--scheduler-subsample", str(args.scheduler_subsample)]
+            if args.scheduler_subsample
+            else []
+        ),
         "--slurm-lustre-binary",
         find_binary(args.binary),
         *settings,
@@ -216,6 +235,8 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
     ]
     log_path = workdir / "snakemake.log"
     main = ProcStats()
+    children_cpu = 0.0
+    timed_out = False
     serve = ProcStats()
     serve_cpu: dict[int, float] = {}
     cpu_samples: list[tuple[float, float]] = []
@@ -233,9 +254,11 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
             try:
                 while proc.poll() is None:
                     cpu = _cpu(proc.pid)
-                    if cpu is not None:
+                    with_children = _cpu(proc.pid, children=True)
+                    if cpu is not None and with_children is not None:
                         main.cpu_s = cpu
-                        cpu_samples.append((time.time(), cpu))
+                        children_cpu = with_children - cpu
+                        cpu_samples.append((time.time(), with_children))
                     main.peak_rss = max(main.peak_rss, _rss(proc.pid))
                     for child in _children(proc.pid):
                         cmd = _cmdline(child)
@@ -245,6 +268,7 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
                                 serve_cpu[child] = c
                             serve.peak_rss = max(serve.peak_rss, _rss(child))
                     if time.monotonic() - start > args.timeout:
+                        timed_out = True
                         os.killpg(proc.pid, signal.SIGINT)
                         proc.wait(60)
                         break
@@ -277,6 +301,9 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
         "slurm": args.slurm,
         "snakemake_jobs": args.snakemake_jobs,
         "rate": args.rate,
+        "scheduler": args.scheduler,
+        "scheduler_subsample": args.scheduler_subsample,
+        "timed_out": timed_out,
         "returncode": proc.returncode,
         "wall_s": round(wall, 2),
         "finished_jobs": finished,
@@ -295,6 +322,7 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
         "remote_steady_cpu_ms_per_job": steady,
         "aggregate_s": (aggregate[-1] - remote[-1]) if aggregate and remote else None,
         "snakemake_cpu_s": round(main.cpu_s, 2),
+        "snakemake_children_cpu_s": round(children_cpu, 2),
         "snakemake_peak_rss_mb": round(main.peak_rss / 2**20, 1),
         "plan_serve_cpu_s": round(serve.cpu_s, 2),
         "plan_serve_peak_rss_mb": round(serve.peak_rss / 2**20, 1),
@@ -319,6 +347,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--rate", default="1000/1s", help="Snakemake's --max-jobs-per-timespan"
+    )
+    parser.add_argument(
+        "--scheduler",
+        choices=("greedy", "ilp"),
+        default="greedy",
+        help="Snakemake's job selector (default greedy, as the TSE profile; ilp "
+        "writes solver files into TMPDIR every selection cycle)",
+    )
+    parser.add_argument(
+        "--scheduler-subsample",
+        type=int,
+        help="Snakemake's --scheduler-subsample (ready jobs considered per cycle)",
     )
     parser.add_argument("--binary", help="slurm-lustre-scheduler binary")
     parser.add_argument("--timeout", type=float, default=3600.0)
