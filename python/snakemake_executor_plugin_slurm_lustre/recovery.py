@@ -424,8 +424,9 @@ def read_claim(path: Path) -> Claim | Literal["missing"] | None:
 class ClaimFile(PosixPath):
     """The path of a claim we hold, with the inode we created (or replaced
     it with): `release_claim` unlinks only that inode, never a claim another
-    claimant linked at the same number later (review P7R9-1). Paths derived
-    from it have no inode."""
+    claimant linked at the same number later (review P7R9-1). Defence in
+    depth: a file system may give a new file a freed inode number. Paths
+    derived from it have no inode."""
 
     ino: int | None = None
 

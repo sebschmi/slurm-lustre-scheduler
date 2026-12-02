@@ -381,6 +381,9 @@ def test_review_r9_1_release_only_our_inode(tmp_path: Path) -> None:
     got = acquire_claim(base, c, lambda x: True, listed=True)
     assert isinstance(got, ClaimFile)
     assert got.ino is not None
+    # Keep our inode allocated, so the new file cannot get its number (a
+    # file system may reuse a freed inode number at once).
+    os.link(got, tmp_path / "keep")
     os.unlink(got)
     _write(Path(f"{base}.1"), _claim(11))  # another claimant's link
     release_claim(got)
