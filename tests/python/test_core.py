@@ -847,7 +847,8 @@ def test_unparseable_squeue_line_is_a_failed_poll(rig: Rig) -> None:
     def garbled(argv: Any, stdin: Any, timeout: float) -> CmdResult:
         r = orig(argv, stdin, timeout)
         if argv[0] == "squeue":
-            return CmdResult(r.argv, 0, "100 sls-x PENDING\n", "")
+            name = rig.engine.workers[1].name
+            return CmdResult(r.argv, 0, f"100 {name} PENDING\n", "")
         return r
 
     rig.engine.slurm.runner = garbled
@@ -1150,3 +1151,125 @@ def test_cancel_resolves_idless_workers_with_one_squeue(rig: Rig) -> None:
     rig.cycle()
     assert ("scancel", "100") in rig.cluster.calls
     assert not any(c[:2] == ("scancel", "--me") for c in rig.cluster.calls[-2:])
+
+
+# --- Review round 3 (#17) -------------------------------------------------
+
+
+def test_foreign_het_and_array_jobs_never_fail_the_poll(rig: Rig) -> None:
+    """R3-1: the user's heterogeneous or array job being the only other
+    listed job: the run still submits and collects."""
+    rig.cluster.jobs["555+0"] = {"name": "het", "state": "RUNNING", "reason": "None"}
+    rig.cluster.jobs["555+1"] = {"name": "het", "state": "RUNNING", "reason": "None"}
+    rig.cluster.jobs["123_[1-5]"] = {"name": "arr", "state": "PENDING", "reason": "x"}
+    rig.submit(*jobs(1))
+    for _ in range(3):
+        rig.cycle()
+    (w1,) = rig.worker_dirs()
+    rig.finish(w1, {})
+    for _ in range(3):
+        rig.cycle()
+    assert rig.host.kinds("success") == [1]
+    assert "squeue failed" not in rig.host.messages("warning")
+
+
+def test_unstartable_plan_still_reports_every_job(tmp_path: Path) -> None:
+    """R3-2: plan --serve dies and cannot be started again: the submitted
+    worker is still collected, and new and held jobs are reported once
+    max_cycle_error_time has passed."""
+    r = Rig(tmp_path)
+    r.engine.start()
+    try:
+        r.submit(*jobs(1))
+        r.cycle()
+        r.cycle()
+        (w1,) = r.worker_dirs()
+        r.finish(w1, {})
+        r.engine.binary = tmp_path / "gone"
+        assert r.engine.plan is not None
+        r.engine.plan.kill()
+        r.submit(Job(jobid=7, output=[IOFile("x/7/o.txt")], wildcards={"i": "7"}))
+        for _ in range(40):
+            r.cycle(advance=120)
+        assert r.host.kinds("success") == [1]
+        assert [j for j, _ in r.host.kinds("error")] == [7]
+    finally:
+        if r.engine.plan is not None:
+            r.engine.plan.kill()
+
+
+def test_error_stops_is_read_before_the_report(rig: Rig) -> None:
+    """R3-3: Snakemake may raise job.attempt as soon as the error is
+    queued; error_stops is evaluated before report_error."""
+    order: list[str] = []
+    real_report = rig.host.report_error
+    real_stops = rig.host.error_stops
+
+    def report_error(*args: Any) -> None:
+        order.append("report")
+        real_report(*args)
+
+    def error_stops(job: Any) -> bool:
+        order.append("stops")
+        return real_stops(job)
+
+    rig.host.report_error = report_error  # type: ignore[method-assign,assignment]
+    rig.host.error_stops = error_stops  # type: ignore[method-assign]
+    rig.submit(Job(jobid=1, resources={"gpu": 1}))
+    rig.submit(*jobs(1, prefix="other"))
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    rig.finish(worker, {"1-1": "error"})
+    rig.cycle()
+    assert order == ["stops", "report", "stops", "report"]
+
+
+def test_worker_found_running_is_untombstoned_despite_a_plan_crash(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-4: the existence check finds the job running and the
+    ``submitted`` request crashes plan --serve: the batch is renamed back
+    and the index has the ``submitted`` line all the same."""
+    rig.submit(*jobs(1))
+    orig = rig.cluster.__call__
+
+    def sbatch_fails_but_creates(argv: Any, stdin: Any, timeout: float) -> CmdResult:
+        r = orig(argv, stdin, timeout)
+        if argv[0] == "sbatch":
+            return CmdResult(r.argv, 1, "", "sbatch: error: timeout")
+        return r
+
+    rig.engine.slurm.runner = sbatch_fails_but_creates
+    crash_once_on(rig, monkeypatch, "SubmittedRequest")
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    assert (worker / "batch.json").exists()
+    assert rig.index() == ["Submitting", "Submitted"]
+    assert rig.engine.workers[1].state == "submitted"
+
+
+def test_exists_errors_never_abort_a_collection(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3-5: an EIO from a stat in the collection does not abort it, and a
+    repeated collection writes no second history line."""
+    import errno
+
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    rig.finish(worker, {"1-1": "error"})
+    real = os.stat
+
+    def stat(path: Any, *a: Any, **kw: Any) -> Any:
+        if str(path).endswith("1-1.err"):
+            raise OSError(errno.EIO, "Input/output error", str(path))
+        return real(path, *a, **kw)
+
+    monkeypatch.setattr(os, "stat", stat)
+    rig.cycle()
+    monkeypatch.undo()
+    assert [j for j, _ in rig.host.kinds("error")] == [1]
+    path = rig.engine.state.history_dir("r") / f"{rig.engine.run_id}.jsonl"
+    assert len(path.read_text().splitlines()) == 1

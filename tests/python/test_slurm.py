@@ -64,12 +64,21 @@ def test_unparseable_squeue_lines_fail_the_poll(line: str) -> None:
 
 
 def test_foreign_odd_lines_do_not_fail_the_poll() -> None:
-    """R2-6: another job's name with a newline or non-UTF-8 bytes does not
-    stall the poll; a listing that is all garbage still fails."""
+    """R2-6, R3-1: another job's odd line (a newline in its name) is
+    skipped, also when it is the only line; het and array ids are read."""
     text = "100|RUNNING|None|sls-x-1\n101|PENDING|Priority|two\nlines\n"
     assert [r.job_id for r in parse_squeue(text, with_reason=True)] == ["100", "101"]
+    assert parse_squeue("garbage\n", with_reason=True) == []
+    text = "555+0|RUNNING|None|het\n555+1|RUNNING|None|het\n123_[1-5]|PENDING|x|a\n"
+    assert [r.job_id for r in parse_squeue(text, True)] == [
+        "555+0",
+        "555+1",
+        "123_[1-5]",
+    ]
+    # Fail closed only on lines of the given run's workers.
     with pytest.raises(ParseError):
-        parse_squeue("garbage\n", with_reason=True)
+        parse_squeue("100 sls-run-1 RUNNING\n", True, "sls-run-")
+    assert parse_squeue("100 sls-other-1 RUNNING\n", True, "sls-run-") == []
 
 
 def test_non_utf8_squeue_output_is_read(tmp_path: Path) -> None:
