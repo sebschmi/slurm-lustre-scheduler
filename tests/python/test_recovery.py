@@ -1831,7 +1831,6 @@ def test_review_r4_2_replay_is_chunked(
 ) -> None:
     """The replay after a co-process restart (and every `add`) is sent in
     chunks below the line limit (test hook: 2 kB chunks)."""
-    from snakemake_executor_plugin_slurm_lustre.formats import AddRequest
 
     monkeypatch.setenv("SLS_TEST_PLAN_CHUNK_BYTES", "2000")
     b = rig(tmp_path, hold_time=10_000)
@@ -1840,15 +1839,15 @@ def test_review_r4_2_replay_is_chunked(
     from snakemake_executor_plugin_slurm_lustre import coprocess
 
     sizes: list[int] = []
-    real = coprocess.PlanProcess.request
+    real = coprocess.PlanProcess.request_line
 
     def spy(self: Any, make: Any, expect: Any) -> Any:
-        request = make(0)
-        if isinstance(request, AddRequest):
-            sizes.append(len(to_canonical(request)))
+        line = make(0)
+        if b'"op":"add"' in line:
+            sizes.append(len(line))
         return real(self, make, expect)
 
-    monkeypatch.setattr(coprocess.PlanProcess, "request", spy)
+    monkeypatch.setattr(coprocess.PlanProcess, "request_line", spy)
     b.submit(*jobs(40))
     b.cycle()
     drained = len(sizes)
@@ -1859,7 +1858,7 @@ def test_review_r4_2_replay_is_chunked(
     assert b.engine.plan is not None
     assert b.engine.plan.alive()
     assert len(sizes) - drained >= 2  # the replay, chunked
-    assert max(sizes) < 2000 + 1000  # at most one task over the chunk size
+    assert max(sizes) <= 2000 + 100  # exactly measured chunks
     assert len(b.engine.entries) == 40
     assert all(e.prediction is not None for e in b.engine.entries.values())
 
@@ -2124,12 +2123,22 @@ def test_review_r5_1_unblock_reaches_a_later_chunk(
     r = Rig(tmp_path)
     r.engine.start()
     try:
+        from snakemake_executor_plugin_slurm_lustre.formats import (
+            PlanRequest,
+            parse_line,
+            to_line,
+        )
+
         refuse = str(TaskId.make(1, 1))
-        real = coprocess.PlanProcess.request
+        real = coprocess.PlanProcess.request_line
 
         def spy(self: Any, make: Any, expect: Any) -> Any:
-            request = make(0)
-            if isinstance(request, AddRequest):
+            if b'"op":"add"' not in make(0):
+                return real(self, make, expect)
+
+            def changed(i: int) -> bytes:
+                request = parse_line(PlanRequest, make(i).decode())
+                assert isinstance(request, AddRequest)
                 tasks = [
                     dataclasses.replace(
                         t, features=dataclasses.replace(t.features, threads=100_000)
@@ -2138,14 +2147,11 @@ def test_review_r5_1_unblock_reaches_a_later_chunk(
                     else t
                     for t in request.tasks
                 ]
-                return real(
-                    self,
-                    lambda i: dataclasses.replace(request, id=i, tasks=tasks),
-                    expect,
-                )
-            return real(self, make, expect)
+                return to_line(dataclasses.replace(request, tasks=tasks))
 
-        monkeypatch.setattr(coprocess.PlanProcess, "request", spy)
+            return real(self, changed, expect)
+
+        monkeypatch.setattr(coprocess.PlanProcess, "request_line", spy)
         r.submit(
             Job(jobid=1, output=[IOFile("shared/a.txt")], wildcards={"i": "a"}),
             Job(jobid=2, output=[IOFile("shared/b.txt")], wildcards={"i": "b"}),
@@ -2178,7 +2184,6 @@ def test_review_r5_2_freed_claim_number_does_not_give_two_holders(
                 base,
                 a_claim,
                 lambda c: str(c.claimant) == str(b_claim.claimant),
-                remove_stale=True,
             )
         return str(c.claimant) == str(a_claim.claimant)
 
@@ -2270,3 +2275,248 @@ def test_review_r5_5_compaction_check_skips_runs_compacted_before(
     assert not recovery.needs_compaction(directory, [(old, 1_700_000_100.0)])
     # Ended after it: looked at.
     assert recovery.needs_compaction(directory, [(old, 1_800_000_100.0)])
+
+
+# ---------------------------------------------------------------------------
+# Review round 6 (#18): the reviewers' repros, inverted.
+
+
+def test_review_r6_2_chunks_are_measured_exactly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tasks with large params between small ones: every `add` line stays
+    within the chunk size (one task alone excepted); a task larger than the
+    per-task limit is a job error, the others are planned."""
+    from snakemake_executor_plugin_slurm_lustre import coprocess
+
+    limit = 20_000
+    monkeypatch.setenv("SLS_TEST_PLAN_CHUNK_BYTES", str(limit))
+    monkeypatch.setenv("SLS_TEST_PLAN_TASK_BYTES", "60000")
+    r = Rig(tmp_path, hold_time=10_000)
+    r.engine.start()
+    try:
+        sizes: list[int] = []
+        real = coprocess.PlanProcess.request_line
+
+        def spy(self: Any, make: Any, expect: Any) -> Any:
+            line = make(0)
+            if b'"op":"add"' in line:
+                sizes.append(len(line))
+            return real(self, make, expect)
+
+        monkeypatch.setattr(coprocess.PlanProcess, "request_line", spy)
+        small = [
+            Job(jobid=i + 1, output=[IOFile(f"s/{i}.txt")], wildcards={"i": str(i)})
+            for i in range(400)
+        ]
+        big = [
+            Job(
+                rule="big",
+                jobid=1000 + i,
+                output=[IOFile(f"b/{i}.txt")],
+                wildcards={"i": str(i)},
+                params={"samples": ",".join(f"sample{k:05d}" for k in range(500))},
+            )
+            for i in range(40)
+        ]
+        huge = Job(
+            rule="huge",
+            jobid=5000,
+            output=[IOFile("h/0.txt")],
+            wildcards={"i": "0"},
+            params={"samples": ",".join(f"sample{k:05d}" for k in range(6000))},
+        )
+        r.submit(*small, *big, huge)
+        r.cycle()
+        one_task = max(sizes)  # a single big task may exceed
+        assert all(s <= limit + 100 or s == one_task for s in sizes)
+        assert max(sizes) < 60_000 + 100
+        assert [e[0] for e in r.host.kinds("error")] == [5000]
+        assert "more than plan --serve accepts" in str(r.host.kinds("error"))
+        assert all(e.prediction is not None for e in r.engine.entries.values())
+        assert len(r.engine.entries) == 440
+    finally:
+        if r.engine.plan is not None:
+            r.engine.plan.kill()
+        if r.engine.index is not None and r.engine.index.fd >= 0:
+            r.engine.index.close()
+
+
+def test_review_r6_1_deleted_claims_cannot_give_two_holders(tmp_path: Path) -> None:
+    """Stale claims are skipped, never deleted: with stale claims at 1 and
+    2, the first live claimant takes 3 and the second yields to it."""
+    base = tmp_path / ".compacting"
+    for k in (1, 2):
+        stale = claim_of(str(RunId.from_parts(1_800_000_000, k)), dead_pid())
+        Path(f"{base}.{k}").write_text(to_canonical(stale) + "\n")
+    f = claim_of(str(RunId.from_parts(1_800_000_000, 3)), dead_pid())
+    h = claim_of(str(RunId.from_parts(1_800_000_000, 4)), dead_pid())
+    live = {str(f.claimant), str(h.claimant)}
+
+    def alive(c: Any) -> bool:
+        return str(c.claimant) in live
+
+    assert acquire_claim(base, f, alive) == Path(f"{base}.3")
+    assert acquire_claim(base, h, alive) is None
+    assert Path(f"{base}.1").exists()
+
+
+def test_review_r6_3_import_keeps_unmerged_runs_visible(tmp_path: Path) -> None:
+    """The cutoff is the time of the last merging compaction: a pointer
+    without one (an import only: written_at 0) hides nothing."""
+    d = tmp_path / "rule"
+    d.mkdir()
+    run = RunId.from_parts(1_800_000_000, 1)
+    (d / f"{run}.jsonl").write_text("")
+    pointer = HistoryCompacted(
+        rule="rule",
+        files=["imported-1.jsonl"],
+        obsolete=[],
+        written_at=0.0,
+        written_by=RunId.from_parts(1_800_000_000, 2),
+    )
+    (d / "compacted.json").write_text(to_canonical(pointer) + "\n")
+    assert recovery.needs_compaction(d, [(run, 1_800_000_000.0 + 86_400)])
+
+
+def test_review_r6_5_held_claim_keeps_our_run_open(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert b.engine.recovery is not None
+    assert not b.engine.recovery.pending()
+    fake = next(iter(b.engine.recovery.claims.values()), None)
+    assert fake is None
+    b.engine.recovery.claims[a.engine.run_id] = recovery.Claimed(
+        recovery.RunView(a.engine.run_id, None, [], 0.0), None, "test"
+    )
+    assert b.engine.recovery.pending()
+
+
+# ---------------------------------------------------------------------------
+# Review round 7 (#18): the reviewers' repros, inverted.
+
+
+def test_review_r7_1_sizes_are_utf8_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-ASCII params: chunks and the per-task limit count UTF-8 bytes."""
+    from snakemake_executor_plugin_slurm_lustre import coprocess
+
+    limit = 20_000
+    monkeypatch.setenv("SLS_TEST_PLAN_CHUNK_BYTES", str(limit))
+    monkeypatch.setenv("SLS_TEST_PLAN_TASK_BYTES", "6000")
+    r = Rig(tmp_path, hold_time=10_000)
+    r.engine.start()
+    try:
+        sizes: list[int] = []
+        real = coprocess.PlanProcess.request_line
+
+        def spy(self: Any, make: Any, expect: Any) -> Any:
+            line = make(0)
+            if b'"op":"add"' in line:
+                sizes.append(len(line))
+            return real(self, make, expect)
+
+        monkeypatch.setattr(coprocess.PlanProcess, "request_line", spy)
+        euro = [
+            Job(
+                rule="euro",
+                jobid=i + 1,
+                output=[IOFile(f"e/{i}.txt")],
+                wildcards={"i": str(i)},
+                params={"text": "€" * 1000},  # 1000 chars, 3000 bytes
+            )
+            for i in range(30)
+        ]
+        huge = Job(
+            rule="huge",
+            jobid=500,
+            output=[IOFile("h/0.txt")],
+            wildcards={"i": "0"},
+            params={"text": "€" * 2500},  # 2500 chars < 6000, 7500 bytes
+        )
+        r.submit(*euro, huge)
+        r.cycle()
+        assert max(sizes) <= limit + 100
+        assert [e[0] for e in r.host.kinds("error")] == [500]
+        assert len(r.engine.entries) == 30
+    finally:
+        if r.engine.plan is not None:
+            r.engine.plan.kill()
+        if r.engine.index is not None and r.engine.index.fd >= 0:
+            r.engine.index.close()
+
+
+def stale_compaction_claim(k: int) -> Claim:
+    c = claim_of(str(RunId.from_parts(1_800_000_000, k)), dead_pid())
+    return Claim(**{**c.__dict__, "purpose": "compaction", "target": "r"})
+
+
+def test_review_r7_2_compaction_deletes_stale_claims(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A verified compaction holder deletes the stale claims (also beyond
+    MAX_CLAIMS of them): the rule is compacted, and nothing is left."""
+    monkeypatch.setattr(recovery, "MAX_CLAIMS", 5)
+    b = rig(tmp_path)
+    rigs.append(b)
+    old = ended_history(b.engine.state)
+    directory = b.engine.state.history_dir("r")
+    for k in (1, 2, 4, 5, 7):  # gaps included
+        (directory / f".compacting.{k}").write_text(
+            to_canonical(stale_compaction_claim(k)) + "\n"
+        )
+    b.engine.rule_names = ["r"]
+    b.engine.start()
+    assert b.engine.recovery is not None
+    b.engine.recovery.shutdown()
+    assert "not compacted" not in b.host.messages("warning")
+    assert not (directory / f"{old}.jsonl").exists()
+    assert not list(directory.glob(".compacting.*"))
+
+
+def test_review_r7_2_listed_check_sees_claims_above_a_gap(tmp_path: Path) -> None:
+    """With listing, a live claim above a gap makes a new claimant yield."""
+    base = tmp_path / ".compacting"
+    live = stale_compaction_claim(9)
+    Path(f"{base}.3").write_text(to_canonical(live) + "\n")
+    me = stale_compaction_claim(8)
+
+    def alive(c: Any) -> bool:
+        return str(c.claimant) == str(live.claimant)
+
+    assert acquire_claim(base, me, alive, listed=True) is None
+    assert not Path(f"{base}.1").exists()
+    assert Path(f"{base}.3").exists()
+
+
+def test_review_r7_3_oversized_blocker_releases_a_job_sent_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An oversized job that blocks another one is reported after the add:
+    the job it releases is known to plan --serve, unblocked, and runs."""
+    monkeypatch.setenv("SLS_TEST_PLAN_TASK_BYTES", "3000")
+    r = Rig(tmp_path)
+    r.engine.start()
+    try:
+        big = Job(
+            jobid=1,
+            output=[IOFile("shared/a.txt")],
+            wildcards={"i": "a"},
+            params={"text": "x" * 4000},
+        )
+        small = Job(jobid=2, output=[IOFile("shared/b.txt")], wildcards={"i": "b"})
+        r.submit(big, small)
+        r.cycle()
+        assert [e[0] for e in r.host.kinds("error")] == [1]
+        r.cycle()
+        assert 2 in r.host.kinds("submission")
+    finally:
+        if r.engine.plan is not None:
+            r.engine.plan.kill()
+        if r.engine.index is not None and r.engine.index.fd >= 0:
+            r.engine.index.close()

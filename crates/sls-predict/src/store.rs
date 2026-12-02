@@ -299,6 +299,10 @@ pub fn add_compacted_file(
     if let Some(old) = &old {
         delete_obsolete(rule_dir, old)?;
     }
+    // This merges no run files: the time of the last merging compaction
+    // carries over (0 if there was none), since compaction skips runs that
+    // ended well before it (P7 review P7R6-3).
+    let merged_at = old.as_ref().map_or(0.0, |o| o.written_at);
     let mut files = old.map(|o| o.files).unwrap_or_default();
     announce(rule_dir, rule, &files, &name, writer, now)?;
     write_atomic(rule_dir, &name, &bytes)?;
@@ -311,7 +315,7 @@ pub fn add_compacted_file(
             rule: rule.to_owned(),
             files,
             obsolete: Vec::new(),
-            written_at: now,
+            written_at: merged_at,
             written_by: writer.clone(),
         },
     )?;
