@@ -12,8 +12,8 @@ Plan §7 asks for benchmarks of the hot paths: fit, predict, pack, conflict chec
 | warm refit after +1 % records | (off the critical path) | 0.9 s | fine |
 | predict | (fast) | 1.1 µs per prediction | fine |
 | pack 50,000 held tasks | < 200 ms (plan §6 P5, S20) | 102 ms in the planner; 182 ms over the `plan --serve` pipe incl. JSON | met |
-| conflict check, per job (TSE layout, up to 100k jobs in flight) | (none) | add 29–43 µs, remove 3–9 µs | fine; superlinear at 1M (G9) |
-| conflict check, forbidden layout (all jobs share one dir) | (none) | quadratic: 8000 jobs in flight 42 s to add | gap G3 (docs say: never use such layouts) |
+| conflict check, per job (TSE layout, up to 1M jobs in the map) | (none) | add 8–16 µs, remove 3–4 µs (P9; P8: 29–155 / 3–59 µs) | fine (G9 closed in P9) |
+| conflict check, forbidden layout (all jobs share one dir) | (none) | linear: 8000 jobs in flight 0.06 s to add (P9; P8: 42 s, quadratic) | fine (G3 closed in P9; the jobs still run one after another) |
 | manifest parsing (2000-task worker) | (none) | 127 ms per worker = 63 µs per task | fine |
 | main-process throughput (D14) | measured in the pilot | 238 jobs/s at 20k jobs, 68 jobs/s at 100k (CPU per job grows with the workflow size) | gap G2; pilot S5 |
 
@@ -90,6 +90,43 @@ Command: `python bench/main_process_throughput.py --workdir DIR --jobs N [--snak
 **The main process is CPU-bound on one core, and its CPU time per job grows with the size of the workflow** (4.6 ms at 20k jobs, 11.3 ms at 100k), so the total grows faster than linearly. Snakemake's `--jobs` (10,000 vs 100,000 in flight) hardly matters. `plan --serve` is negligible. Snakemake's RSS grows by ~13–17 KB per job. Extrapolated naively to TSE's ~1M jobs in one DAG this would be ~15+ GB of RSS and well over a day of main-process CPU: **a single 1M-job run from turso's 4-core / 31 GB login node is not feasible as is** (gap G2); run TSE per experiment target, and measure on turso (pilot S5).
 
 Where the time goes (cProfile of the 20,000-job run; cProfile roughly doubles the run time, 199 s profiled): the plugin's `check_active_jobs` 78 s and `run_jobs` 66 s cumulative, both including the Snakemake callbacks they trigger (`report_job_submission`/`report_job_success` → Snakemake's per-job postprocessing, 63 s in `_finish_jobs`); within the plugin, the validating JSON writers (`formats.to_canonical`: `.tasks.json`, `batch.json`, history lines) take 38 s and the conflict check 36 s, of which 24 s is the end-of-run `local_conflicts` for the one local target job with 20,000 inputs; Snakemake's job selection 31 s. One Snakemake hot spot is quadratic in a job's number of inputs: `Job.is_pipe_or_service_input` (jobs.py:949) loops over all dependencies for each input, 46 s for the 20,000-input target job (TSE's aggregate rules have thousands of inputs). Which part grows with the workflow size was not profiled at 100k (ptrace is not permitted on dx3, so no py-spy); the pilot should profile it if S5 confirms the trend.
+
+## P9: the plugin's main-process cost (#30)
+
+P9 made the plugin's own per-job work cheaper: the conflict map keeps per-directory queues instead of one blocker record per conflicting pair (G3), a trie instead of a sorted list (G9), the end-of-run `local_conflicts` uses dict lookups, the JSON writers skip the read-back validation unless `SLS_VALIDATE_WRITES=1` (the tests set it) and use the C JSON encoder, and the dir sets kept per remote job share their strings (G5). Same machine, Python 3.12.3, Snakemake 9.27.1; load 2–5 from other users.
+
+**Hot paths** (`bench/plugin_hot_paths.py` sections, single-threaded):
+
+| section | size | P8 code | P9 |
+|---|---|---|---|
+| `batch`: build + serialize a 2000-task `batch.json` | per task | 190 µs | 25 µs |
+| `history-line` | per record | 194 µs | 19 µs |
+| `conflicts`: add / remove (TSE layout) | 10,000 jobs | 32 / 2.9 µs | 8 / 3.3 µs |
+| | 100,000 jobs | 46 / 8.9 µs | 15 / 3.7 µs |
+| | 1,000,000 jobs | 155 / 59 µs (P8 run) | 16 / 3.7 µs |
+| `conflicts-serialized`: all jobs write into one dir | 2000 jobs, add | 2.5 s | 0.012 s |
+| | 8000 jobs, add | 42.3 s (P8 run) | 0.064 s |
+| `local-conflicts` | 100,000 remote / 50,000 local | 2.8 s | 0.27 s |
+| | 1,000,000 / 500,000 | 136 s (P8 run) | 3.6 s |
+| `seen-dirs-memory` | per job | 2.43 KB | 1.21 KB |
+
+**Main-process throughput, remote jobs and the aggregate job separately (P8-1).** The workflow of `bench/main_process_throughput.py` (N `work` jobs, one local `all` job over all of them), run through a measuring wrapper (`tasks/sls-impl-p9/scripts/throughput.py` on dx3, not in the repository; the bench script itself is P8's): the *remote phase* runs from the start until Snakemake prints `localrule all:` (the aggregate starts after the last remote job finished); its CPU is the Snakemake process's user+system time sampled at that moment (start-up and DAG included), divided by N. *Remote jobs/s* is N over the span from the first to the last `Finished jobid: … (Rule: work)` (1 s timestamps). The aggregate phase is the rest. Both columns ran back to back on the same machine (P8 code = commit 2b6789f).
+
+| jobs | remote jobs/s, P8 → P9 | CPU ms per remote job, P8 → P9 | remote phase wall / CPU, P9 | aggregate job CPU (Snakemake), P8 / P9 | total CPU, P8 → P9 | peak RSS, P8 → P9 | workers |
+|---|---|---|---|---|---|---|---|
+| 20,000 | 318 → 408 | 3.54 → 2.78 | 61 s / 56 s | 22 s / 22 s | 93 → 77 s | 441 → 422 MB | 13–14 |
+| 40,000 | 269 → 315 | 3.76 → 3.13 | 151 s / 125 s | 86 s / 86 s | 237 → 211 s | 749 → 759 MB | 24–26 |
+| 100,000 | 118 → 127 | 4.87 → 4.13 | 863 s / 413 s | 535 s / 547 s | 1021 → 960 s | 1680 → 1599 MB | 57–75 |
+
+The plugin's part of the remote-phase CPU dropped by about 0.6–0.75 ms per job (−16 to −22 %); what is left is mostly Snakemake's. The aggregate job's cost is Snakemake's alone and quadratic in its number of inputs (22 / 86 / ~540 s for 20k / 40k / 100k inputs). At 100k jobs the remote phase is no longer CPU-bound in the Snakemake process (413 s of CPU in 863 s); see below.
+
+**Where the CPU goes now** (cProfile of the 20,000-job run, self time; cProfile roughly doubles the run time; P8 code → P9): total 199 → 159 s; the plugin's own functions 33.2 → 13.7 s (the JSON writers 38 s cumulative → 9.8 s, mostly `_encode`; the conflict map below 1 s). Snakemake's share is unchanged:
+
+- `Job.is_pipe_or_service_input` (jobs.py:949), called once per input of a job when it starts (`Job.register`), loops over all dependencies for each input: 49.6 s for the one 20,000-input aggregate job, 200 million `IOFile.__hash__` calls. Quadratic in a job's inputs; TSE's aggregate rules have thousands of inputs each.
+- Per-job postprocessing (`JobScheduler._finish_jobs` → `Job.postprocess`): 20.8 s for 20,000 jobs (~1 ms per job under cProfile); Snakemake's log emission (`logging.emit`) 16.4 s; `format_wildcards`/`shellcmd` 7.7 s.
+- Job selection: the MILP scheduler (`milp.select_jobs`, pulp) 19.2 s in 21 rounds, plus the `cbc` solver in a child process (its CPU is not in these numbers).
+
+**Not fixed here (Snakemake side):** the two quadratic or per-round costs above. Splitting a large aggregate into several smaller ones (or giving the targets on the command line) avoids the first.
 
 ## Reproducing
 
