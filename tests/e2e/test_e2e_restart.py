@@ -17,7 +17,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from e2e_harness import Workflow
+from e2e_harness import Workflow, marked_processes
 from snakemake_executor_plugin_slurm_lustre.formats import (
     ActiveLine,
     RunIndexHeader,
@@ -53,6 +53,18 @@ def counts(wf: Workflow, n: int = 2) -> list[int]:
 
 def outputs_done(wf: Workflow, n: int = 2) -> bool:
     return all((wf.dir / f"c/{i}/out.txt").exists() for i in range(n))
+
+
+def sbatch_running(wf: Workflow) -> bool:
+    """Whether an sbatch of this test is running (hanging)."""
+    for pid in marked_processes(wf.mark):
+        try:
+            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(a.endswith(b"sbatch") for a in argv):
+            return True
+    return False
 
 
 def kill(wf: Workflow, proc: subprocess.Popen[str]) -> None:
@@ -156,8 +168,7 @@ def test_e2e_sigkill_while_submitting(wf: Workflow) -> None:
     counted(wf)
     wf.fake.add_fault("sbatch", result="hang", create="never", count=1)
     proc = wf.start()
-    wf.wait_for(lambda: index_has(wf, "submitting"), what="submitting")
-    time.sleep(0.5)
+    wf.wait_for(lambda: sbatch_running(wf), what="the hanging sbatch")
     kill(wf, proc)
     result = wf.run(*RESTART)
     assert result.returncode == 0, result
@@ -189,7 +200,7 @@ def test_e2e_late_job_during_recovery(wf: Workflow) -> None:
     counted(wf)
     wf.fake.add_fault("sbatch", result="hang", create="later", create_delay=6, count=1)
     proc = wf.start()
-    wf.wait_for(lambda: index_has(wf, "submitting"), what="submitting")
+    wf.wait_for(lambda: sbatch_running(wf), what="the hanging sbatch")
     kill(wf, proc)
     # The second run keeps polling until the late job has appeared.
     wf.write(
