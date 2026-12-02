@@ -98,7 +98,7 @@ from collections import Counter
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PosixPath
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import outcomes
@@ -421,13 +421,30 @@ def read_claim(path: Path) -> Claim | Literal["missing"] | None:
         return None
 
 
+class ClaimFile(PosixPath):
+    """The path of a claim we hold, with the inode we created (or replaced
+    it with): `release_claim` unlinks only that inode, never a claim another
+    claimant linked at the same number later (review P7R9-1). Paths derived
+    from it have no inode."""
+
+    ino: int | None = None
+
+
+def _held(path: Path, ino: int) -> ClaimFile:
+    held = ClaimFile(path)
+    held.ino = ino
+    return held
+
+
 def acquire_claim(
     base: Path,
     claim: Claim,
     alive: Callable[[Claim], bool],
     now: Callable[[], float] = time.time,
     listed: bool = False,
-) -> Path | None:
+    *,
+    released: Callable[[Claim], bool] | None = None,
+) -> ClaimFile | None:
     """Takes the claim ``<base>.<n>`` at the first free ``n`` after checking
     that every existing lower claim is stale. Returns its path, or None if
     a live claim exists (busy).
@@ -436,12 +453,17 @@ def acquire_claim(
     skipped, never deleted, so claims stay contiguous (review P7R6-1);
     those of a recovered run go with its `end`. With ``listed``
     (compaction: ``history/<rule>/`` is small) the check after taking a
-    number lists ``<base>.*`` and sees every higher number, so a verified
-    holder may delete stale claims (review P7R7-2)."""
+    number lists ``<base>.*`` and checks every other number, lower or
+    higher (review P7R8-1). A verified holder then deletes the stale claims
+    for which ``released`` is true: their run can no longer release them by
+    name (review P7R7-2, P7R9-1); without ``released`` none is deleted. If
+    the check fails with an error, our claim is released (review P7R9-4)."""
     tmp = base.with_name(f".{base.name}.tmp.{claim.claimant}")
     _write_tmp(tmp, to_canonical(claim) + "\n")
     try:
-        return _acquire(base, tmp, claim, alive, now=now, listed=listed)
+        return _acquire(
+            base, tmp, claim, alive, now=now, listed=listed, released=released
+        )
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -455,19 +477,33 @@ def _acquire(
     *,
     now: Callable[[], float],
     listed: bool,
-) -> Path | None:
+    released: Callable[[Claim], bool] | None,
+) -> ClaimFile | None:
+    linked = os.stat(tmp).st_ino
+
+    def verified(n: int, path: Path, ino: int = linked) -> ClaimFile | None:
+        held = _held(path, ino)
+        try:
+            return _verified(
+                base, n, held, claim, alive, now=now, listed=listed, released=released
+            )
+        except BaseException:
+            # Review P7R9-4: never leave a claim behind that we do not hold.
+            release_claim(held)
+            raise
+
     # Listed claims may be deleted by a holder, so their numbers need no
     # bound beyond the ones that exist (P7R7-2).
     top = max(_claim_numbers(base), default=0) + 1 if listed else 0
     for n in range(1, max(MAX_CLAIMS, top) + 1):
         path = base.with_name(f"{base.name}.{n}")
         if _link(tmp, path):
-            return _verified(base, n, path, claim, alive, now=now, listed=listed)
+            return verified(n, path)
         existing = read_claim(path)
         if existing == "missing":
             # Released between our link and our read: try the same n again.
             if _link(tmp, path):
-                return _verified(base, n, path, claim, alive, now=now, listed=listed)
+                return verified(n, path)
             existing = read_claim(path)
         if existing is None:
             try:
@@ -482,7 +518,11 @@ def _acquire(
         if existing.claimant == claim.claimant and existing.purpose == claim.purpose:
             # Our own claim (left by an earlier attempt of this run):
             # it is ours to use (review P7R3-1).
-            return _verified(base, n, path, claim, alive, now=now, listed=listed)
+            try:
+                ino = path.stat().st_ino
+            except FileNotFoundError:
+                continue
+            return verified(n, path, ino)
         if alive(existing):
             return None
     # Every claim number is taken by a stale claim: never "busy" (that
@@ -504,13 +544,14 @@ def _claim_numbers(base: Path) -> list[int]:
 def _verified(
     base: Path,
     n: int,
-    path: Path,
+    path: ClaimFile,
     claim: Claim,
     alive: Callable[[Claim], bool],
     *,
     now: Callable[[], float] = time.time,
     listed: bool = False,
-) -> Path | None:
+    released: Callable[[Claim], bool] | None = None,
+) -> ClaimFile | None:
     """After taking ``<base>.<n>``: a live (or unreadable) claim at a higher
     number wins; ours is given up (review P7R5-2). Without ``listed``,
     claims are contiguous (none is ever deleted) and the check stops at the
@@ -521,17 +562,32 @@ def _verified(
     (review P7R8-1): stale deletion leaves gaps, so a lower number is no
     longer older. Of two claimants that both hold a link, the later lister
     sees the earlier one's link, so they can never both keep it (both may
-    yield: busy, tried again at the next start). An unreadable claim older
-    than ``UNREADABLE_CLAIM_GRACE_S`` counts as stale (review P7R8-2).
-    Then the stale claims are deleted (review P7R7-2)."""
+    yield: busy, tried again at the next start). This relies on no live
+    claim ever being removed by anyone but its owner (review P7R9-1), so
+    a stale claim is deleted (review P7R7-2) only when ``released`` says its
+    run can no longer release it by name (the claim names a process that
+    may be gone while its run still lives: the compaction child). An
+    unreadable claim older than ``UNREADABLE_CLAIM_GRACE_S`` is skipped,
+    never deleted (reviews P7R8-2, P7R9-3: its age is judged with our clock
+    against the writer's mtime)."""
     numbers = (
         [m for m in _claim_numbers(base) if m != n]
         if listed
         else range(n + 1, MAX_CLAIMS + 1)
     )
-    stale = []
+    deleting = listed and released is not None
+    stale: list[ClaimFile] = []
     for m in numbers:
         other_path = base.with_name(f"{base.name}.{m}")
+        ino = None
+        if deleting:
+            # The inode before the read: the claim is deleted only if the
+            # name still has it (the number may have been freed and taken
+            # again since: never unlink a claim we did not judge).
+            try:
+                ino = other_path.stat().st_ino
+            except FileNotFoundError:
+                continue
         other = read_claim(other_path)
         if other == "missing":
             if listed:
@@ -543,26 +599,35 @@ def _verified(
             except FileNotFoundError:
                 continue
             if age >= UNREADABLE_CLAIM_GRACE_S:
-                stale.append(other_path)
                 continue
         if other is None or (other.claimant != claim.claimant and alive(other)):
             if m > n or listed:
                 release_claim(path)
                 return None
             continue
-        if other.claimant != claim.claimant:
-            stale.append(other_path)
-    if listed:
-        for other_path in stale:
-            with contextlib.suppress(OSError):
-                os.unlink(other_path)
+        if (
+            ino is not None
+            and other.claimant != claim.claimant
+            and released is not None
+            and released(other)
+        ):
+            stale.append(_held(other_path, ino))
+    for held in stale:
+        release_claim(held)
     return path
 
 
 def release_claim(path: Path | None) -> None:
-    if path is not None:
-        with contextlib.suppress(OSError):
-            os.unlink(path)
+    """Unlinks our claim (or a stale one we judged); for a `ClaimFile`, only
+    if the file still has that inode (review P7R9-1: the number may have
+    been taken by another claimant since)."""
+    if path is None:
+        return
+    with contextlib.suppress(OSError):
+        ino = getattr(path, "ino", None)
+        if ino is not None and os.stat(path).st_ino != ino:
+            return
+        os.unlink(path)
 
 
 # ---------------------------------------------------------------------------
@@ -740,7 +805,7 @@ class Claimed:
 class Compaction:
     proc: subprocess.Popen[str]
     fds: list[int]
-    claims: list[Path]
+    claims: list[ClaimFile]
     rules: list[str]
     log: Path
 
@@ -1185,6 +1250,37 @@ class Recovery:
             if view.header.liveness == "flock" and self.mode == "flock":
                 return not try_flock(view.fd)
             return self.now() - view.last_at <= foreign_silence()
+        finally:
+            view.close()
+
+    def _run_released(self, claim: Claim, ended: set[RunId]) -> bool:  # noqa: PLR0911
+        """Whether the run of a stale compaction claim can no longer release
+        it by name (review P7R9-1): it has an `end` line, its index is gone,
+        or its index shows the run dead. Its claim names its compaction
+        child, which may be gone while the run still lives. An error keeps
+        the claim (it blocks nobody: it is stale)."""
+        if claim.claimant in ended:
+            return True
+        if claim.claimant == self.run_id:
+            return False
+        try:
+            view = open_index(self.state, claim.claimant, write=True)
+        except OSError:
+            return False
+        if view is None:
+            return True
+        try:
+            header = view.header
+            if header is None:
+                return False
+            state = process_state(Identity.of(header), self.me)
+            if state is not ProcessState.UNKNOWN:
+                return state is ProcessState.DEAD
+            if header.liveness == "flock" and self.mode == "flock":
+                return try_flock(view.fd)
+            return self.now() - view.last_at > foreign_silence()
+        except OSError:
+            return False
         finally:
             view.close()
 
@@ -1934,13 +2030,18 @@ class Recovery:
     def start_compaction(self, rules: Iterable[str]) -> None:  # noqa: PLR0912
         engine = self.engine
         fds: list[int] = []
-        claims: list[Path] = []
+        claims: list[ClaimFile] = []
         locked: list[str] = []
         ended = [
             (line.run_id, line.at)
             for line in read_active(self.state)
             if line.event == "end"
         ]
+        ended_runs = {run for run, _ in ended}
+
+        def released(claim: Claim) -> bool:
+            return self._run_released(claim, ended_runs)
+
         for rule in sorted(set(rules)):
             if self.compaction_stop.is_set():
                 break
@@ -1964,6 +2065,7 @@ class Recovery:
                     self._claim_record("compaction", rule),
                     self._claimant_alive,
                     listed=True,
+                    released=released,
                 )
                 if claim is None:
                     os.close(fd)
@@ -2023,9 +2125,10 @@ class Recovery:
                 self._reassign_claim(claim, proc.pid)
         self.compaction = Compaction(proc, fds, claims, locked, log)
 
-    def _reassign_claim(self, path: Path, pid: int) -> None:
+    def _reassign_claim(self, path: ClaimFile, pid: int) -> None:
         """Rewrites our claim with the identity of the process doing the
-        work (write a temporary file, then rename over our own claim)."""
+        work (write a temporary file, then rename over our own claim; the
+        claim's inode becomes the temporary file's)."""
         claim = parse_document(Claim, path.read_text().strip())
         new = Claim(
             purpose=claim.purpose,
@@ -2039,7 +2142,9 @@ class Recovery:
         )
         tmp = path.with_name(f".{path.name}.tmp.{self.run_id}")
         tmp.write_text(to_canonical(new) + "\n")
+        ino = os.stat(tmp).st_ino
         os.replace(tmp, path)
+        path.ino = ino
 
     def _finish_compaction(self, c: Compaction, timeout: float | None = None) -> None:
         try:
@@ -2111,6 +2216,7 @@ def _test_hold(run_id: RunId) -> None:
 
 __all__ = [
     "Act",
+    "ClaimFile",
     "Identity",
     "Orphan",
     "OrphanSuccess",

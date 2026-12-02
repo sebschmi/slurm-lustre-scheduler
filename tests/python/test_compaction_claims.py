@@ -1,7 +1,7 @@
-"""Compaction claims (listed mode) under interleavings: review P7R8-1,
-P7R8-2 (PR #27). Every link/read/list/unlink of the claim code is a
-scheduling point in the randomized test (SLS_R8_SEEDS=n runs more
-schedules)."""
+"""Compaction claims (listed mode): reviews P7R8-1, P7R8-2, P7R9-1 to
+P7R9-4 (PR #27). In the randomized test every link, read, listing and
+claim unlink of the claim code is a scheduling point (SLS_R8_SEEDS=n runs
+more schedules)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,11 @@ import pytest
 
 from snakemake_executor_plugin_slurm_lustre import recovery
 from snakemake_executor_plugin_slurm_lustre.formats import RunId, to_canonical
-from snakemake_executor_plugin_slurm_lustre.recovery import acquire_claim, release_claim
+from snakemake_executor_plugin_slurm_lustre.recovery import (
+    ClaimFile,
+    acquire_claim,
+    release_claim,
+)
 from test_recovery import claim_of
 
 
@@ -43,6 +47,9 @@ def test_review_r8_1_released_deleter_leaves_gap_one_holder(tmp_path: Path) -> N
     def alive(x: Any) -> bool:
         return str(x.claimant) in live
 
+    def released(x: Any) -> bool:
+        return not alive(x)
+
     got: dict[str, Any] = {}
     real_link = recovery._link
 
@@ -53,18 +60,18 @@ def test_review_r8_1_released_deleter_leaves_gap_one_holder(tmp_path: Path) -> N
             and "c" not in got
         ):
             # B is about to try 2 (it has judged 1 stale): C, then A, run.
-            got["c"] = acquire_claim(base, c, alive, listed=True)
+            got["c"] = acquire_claim(base, c, alive, listed=True, released=released)
             assert got["c"] == Path(f"{base}.3")
             assert not Path(f"{base}.1").exists()
             assert not Path(f"{base}.2").exists()
             release_claim(got["c"])  # C done
-            got["a"] = acquire_claim(base, a, alive, listed=True)
+            got["a"] = acquire_claim(base, a, alive, listed=True, released=released)
         return real_link(tmp, path)
 
     mp = pytest.MonkeyPatch()
     mp.setattr(recovery, "_link", link)
     try:
-        got["b"] = acquire_claim(base, b, alive, listed=True)
+        got["b"] = acquire_claim(base, b, alive, listed=True, released=released)
     finally:
         mp.undo()
     assert got["a"] == Path(f"{base}.1")
@@ -73,8 +80,11 @@ def test_review_r8_1_released_deleter_leaves_gap_one_holder(tmp_path: Path) -> N
 
 
 # ---------------------------------------------------------------------------
-# Randomized interleavings of the real code (every link/read/list/unlink is a
-# scheduling point; the scheduler picks the next thread at random).
+# Randomized interleavings of the real code: every link, read, listing and
+# claim unlink is a scheduling point; the scheduler picks the next thread at
+# random. A claim is live while the process it names lives; its run may
+# outlive it (the compaction child exited, the parent has not released the
+# claim yet) and may still release it by name (review P7R9-1).
 
 
 class Sched:
@@ -135,17 +145,16 @@ def _one_schedule(tmp_path: Path, seed: int) -> list[str]:  # noqa: PLR0915
     d = tmp_path / str(seed)
     d.mkdir()
     base = d / ".compacting"
-    # Stale claims at random numbers, with gaps.
+    # Stale claims of dead runs at random numbers, with gaps.
     for n in range(1, 7):
-        if rng.random() < 0.5:
+        if rng.random() < 0.4:
             _write(Path(f"{base}.{n}"), _claim(100 + n))
-    live: set[str] = set()
+    claims = [_claim(i) for i in range(4)]
+    live = {str(c.claimant) for c in claims}  # the process the claim names
+    runs = set(live)  # runs that may still release their claim by name
     holders: set[int] = set()
     errors: list[str] = []
     sched = Sched(rng)
-    claims = [_claim(i) for i in range(3)]
-    for c in claims:
-        live.add(str(c.claimant))
 
     real_link, real_read, real_numbers = (
         recovery._link,
@@ -169,7 +178,7 @@ def _one_schedule(tmp_path: Path, seed: int) -> list[str]:  # noqa: PLR0915
     def unlink(path: Any, *a: Any, **k: Any) -> None:
         me = getattr(sched.local, "id", None)
         p = Path(path)
-        if me is not None and p.parent == d and not p.name.startswith("."):
+        if me is not None and p.parent == d and ".tmp." not in p.name:
             sched.point("unlink")
             cur = real_read(p)
             if (
@@ -183,10 +192,22 @@ def _one_schedule(tmp_path: Path, seed: int) -> list[str]:  # noqa: PLR0915
                 )
         real_unlink(path, *a, **k)
 
+    def alive(x: Any) -> bool:
+        return str(x.claimant) in live
+
+    def released(x: Any) -> bool:
+        return str(x.claimant) not in runs
+
     def body(i: int) -> Any:
+        me = str(claims[i].claimant)
+
         def run() -> None:
+            for _ in range(rng.randint(0, 6)):
+                sched.point("delay")
             for _attempt in range(rng.randint(1, 3)):
-                got = acquire_claim(base, claims[i], alive, listed=True)
+                got = acquire_claim(
+                    base, claims[i], alive, listed=True, released=released
+                )
                 if got is None:
                     sched.point("retry")
                     continue
@@ -198,16 +219,21 @@ def _one_schedule(tmp_path: Path, seed: int) -> list[str]:  # noqa: PLR0915
                 for _ in range(rng.randint(0, 3)):
                     sched.point("work")
                 holders.discard(i)
-                if rng.random() < 0.2:
-                    live.discard(str(claims[i].claimant))  # crash: stale claim
+                fate = rng.random()
+                if fate < 0.15:
+                    live.discard(me)  # crash: a stale claim of a dead run
+                    runs.discard(me)
                     return
+                if fate < 0.6:
+                    live.discard(me)  # the child exited; the parent stalls
+                    for _ in range(rng.randint(0, 12)):
+                        sched.point("parent stalled")
                 release_claim(got)
-            live.discard(str(claims[i].claimant))
+                live.add(me)  # the next attempt names a live process
+            live.discard(me)
+            runs.discard(me)
 
         return run
-
-    def alive(x: Any) -> bool:
-        return str(x.claimant) in live
 
     mp = pytest.MonkeyPatch()
     mp.setattr(recovery, "_link", link)
@@ -221,12 +247,14 @@ def _one_schedule(tmp_path: Path, seed: int) -> list[str]:  # noqa: PLR0915
     # Liveness: with nobody else live, a newcomer gets the claim.
     late = _claim(50)
     live.add(str(late.claimant))
-    if acquire_claim(base, late, alive, listed=True) is None:
+    if acquire_claim(base, late, alive, listed=True, released=released) is None:
         errors.append("a lone newcomer cannot claim")
     return [f"seed {seed}: {e}" for e in errors]
 
 
-def test_review_r8_1_random_interleavings(tmp_path: Path) -> None:
+def test_review_r8_1_r9_1_random_interleavings(tmp_path: Path) -> None:
+    """No two holders, no live claim deleted (also by a late release), and
+    a lone newcomer can claim."""
     seeds = int(os.environ.get("SLS_R8_SEEDS", "100"))
     errors: list[str] = []
     for seed in range(seeds):
@@ -234,11 +262,14 @@ def test_review_r8_1_random_interleavings(tmp_path: Path) -> None:
     assert not errors, f"{len(errors)} violations, e.g. {errors[:5]}"
 
 
-def test_review_r8_2_old_unreadable_claim_above_a_gap_is_stale(tmp_path: Path) -> None:
+def test_review_r8_2_old_unreadable_claim_above_a_gap_is_skipped(
+    tmp_path: Path,
+) -> None:
     """P7R8-2: a stale claim at 1 and an old unreadable claim at 2. The
-    first compactor skips both, takes 3 and deletes both. A later compactor
-    alone takes 1 (it used to see the unreadable claim above it and yield
-    forever, silently)."""
+    first compactor skips both, takes 3 and deletes the stale 1 (the
+    unreadable 2 stays: review P7R9-3). A later compactor alone takes 1 (it
+    used to see the unreadable claim above it and yield forever,
+    silently)."""
     base = tmp_path / ".compacting"
     _write(Path(f"{base}.1"), _claim(1))
     Path(f"{base}.2").write_text("garbage\n")
@@ -248,32 +279,40 @@ def test_review_r8_2_old_unreadable_claim_above_a_gap_is_stale(tmp_path: Path) -
     def alive(x: Any) -> bool:
         return str(x.claimant) in live
 
+    def released(x: Any) -> bool:
+        return not alive(x)
+
     first = _claim(10)
     live.add(str(first.claimant))
-    assert acquire_claim(base, first, alive, listed=True) == Path(f"{base}.3")
+    got = acquire_claim(base, first, alive, listed=True, released=released)
+    assert got == Path(f"{base}.3")
     assert not Path(f"{base}.1").exists()
-    assert not Path(f"{base}.2").exists()
-    release_claim(Path(f"{base}.3"))
+    assert Path(f"{base}.2").exists()
+    release_claim(got)
     live.clear()
     for i in range(11, 16):
         c = _claim(i)
         live.add(str(c.claimant))
-        got = acquire_claim(base, c, alive, listed=True)
+        got = acquire_claim(base, c, alive, listed=True, released=released)
         assert got == Path(f"{base}.1")
         release_claim(got)
         live.clear()
 
 
-def test_review_r8_2_old_unreadable_claim_below_is_stale(tmp_path: Path) -> None:
-    """An old unreadable claim below ours does not make us yield; a young
-    one does (its writer may still be finishing it)."""
+def test_review_r8_2_unreadable_claim_below(tmp_path: Path) -> None:
+    """An old unreadable claim below ours does not make us yield (and is
+    not deleted); a young one does (its writer may still be finishing it)."""
     base = tmp_path / ".compacting"
     Path(f"{base}.1").write_text("garbage\n")
     os.utime(Path(f"{base}.1"), (0, 0))
     c = _claim(10)
-    got = acquire_claim(base, c, lambda x: x.claimant == c.claimant, listed=True)
+
+    def alive(x: Any) -> bool:
+        return bool(x.claimant == c.claimant)
+
+    got = acquire_claim(base, c, alive, listed=True, released=lambda x: True)
     assert got == Path(f"{base}.2")
-    assert not Path(f"{base}.1").exists()
+    assert Path(f"{base}.1").exists()
     release_claim(got)
     # A young unreadable claim appearing below ours after we linked: yield.
     real_link = recovery._link
@@ -284,12 +323,116 @@ def test_review_r8_2_old_unreadable_claim_below_is_stale(tmp_path: Path) -> None
             Path(f"{base}.1").write_text("garbage\n")
         return ok
 
-    Path(f"{base}.1").write_text(to_canonical(_claim(1)) + "\n")  # stale
+    _write(Path(f"{base}.1"), _claim(1))  # stale
     mp = pytest.MonkeyPatch()
     mp.setattr(recovery, "_link", link)
     try:
-        got = acquire_claim(base, c, lambda x: x.claimant == c.claimant, listed=True)
+        got = acquire_claim(base, c, alive, listed=True, released=lambda x: True)
     finally:
         mp.undo()
     assert got is None
     assert not Path(f"{base}.2").exists()
+
+
+def test_review_r9_1_late_release_keeps_a_reused_number(tmp_path: Path) -> None:
+    """P7R9-1. P holds .1; its child (named by the claim) exits, so the
+    claim is stale while P (stopped, or between ticks) has not released it
+    yet. N1 does not delete it (P's run lives and may release it by name),
+    takes .2, compacts and releases. N2 takes .2 and holds. P's late release
+    removes only its own .1; N3 then yields to N2."""
+    base = tmp_path / ".compacting"
+    p, n1, n2, n3 = (_claim(i) for i in (10, 11, 12, 13))
+    live = {str(x.claimant) for x in (p, n1, n2, n3)}
+    runs = set(live)
+
+    def alive(x: Any) -> bool:
+        return str(x.claimant) in live
+
+    def released(x: Any) -> bool:
+        return str(x.claimant) not in runs
+
+    held_p = acquire_claim(base, p, alive, listed=True, released=released)
+    assert held_p == Path(f"{base}.1")
+    live.discard(str(p.claimant))  # the child named by P's claim exited
+    got1 = acquire_claim(base, n1, alive, listed=True, released=released)
+    assert got1 == Path(f"{base}.2")
+    assert held_p.exists()  # kept: P's run may still release it
+    release_claim(got1)
+    got2 = acquire_claim(base, n2, alive, listed=True, released=released)
+    assert got2 == Path(f"{base}.2")
+    release_claim(held_p)  # P's late release
+    assert not held_p.exists()
+    assert got2.exists()
+    assert acquire_claim(base, n3, alive, listed=True, released=released) is None
+    # Once P's run has ended, its stale claims may go.
+    _write(Path(f"{base}.1"), p)
+    runs.discard(str(p.claimant))
+    release_claim(got2)
+    got3 = acquire_claim(base, n3, alive, listed=True, released=released)
+    assert got3 == Path(f"{base}.2")
+    assert not Path(f"{base}.1").exists()
+
+
+def test_review_r9_1_release_only_our_inode(tmp_path: Path) -> None:
+    """Defence in depth (P7R9-1): a claim number taken by another claimant
+    after ours was deleted is not unlinked by our late release."""
+    base = tmp_path / ".compacting"
+    c = _claim(10)
+    got = acquire_claim(base, c, lambda x: True, listed=True)
+    assert isinstance(got, ClaimFile)
+    assert got.ino is not None
+    os.unlink(got)
+    _write(Path(f"{base}.1"), _claim(11))  # another claimant's link
+    release_claim(got)
+    assert Path(f"{base}.1").exists()
+    release_claim(Path(f"{base}.1"))  # a plain path: by name
+    assert not Path(f"{base}.1").exists()
+
+
+def test_review_r9_3_old_unreadable_claim_is_not_deleted(tmp_path: Path) -> None:
+    """P7R9-3. A claim that is unreadable to us (transient I/O error, or a
+    claim of another plugin version) and looks old only because the
+    writer's clock is behind ours is skipped, never deleted."""
+    base = tmp_path / ".compacting"
+    other = Path(f"{base}.1")
+    other.write_text('{"format":"sls-claim","version":2}\n')  # unreadable to us
+    t = 1_900_000_000.0
+    os.utime(other, (t - 61 - 10, t - 61 - 10))  # writer's clock: 61 s behind
+    c = _claim(10)
+    got = acquire_claim(
+        base,
+        c,
+        lambda x: x.claimant == c.claimant,
+        now=lambda: t,
+        listed=True,
+        released=lambda x: True,
+    )
+    assert got == Path(f"{base}.2")
+    assert other.exists()
+
+
+def test_review_r9_4_error_in_the_check_releases_our_claim(tmp_path: Path) -> None:
+    """P7R9-4. An OSError inside the check (here the listing) after we
+    linked our number releases our claim before it propagates: other runs
+    do not yield to a claim we do not hold."""
+    base = tmp_path / ".compacting"
+    c = _claim(10)
+    real = recovery._claim_numbers
+    calls = {"n": 0}
+
+    def numbers(b: Path) -> list[int]:
+        calls["n"] += 1
+        if calls["n"] == 2:  # the listing inside _verified
+            raise OSError(5, "EIO")
+        return real(b)
+
+    mp = pytest.MonkeyPatch()
+    mp.setattr(recovery, "_claim_numbers", numbers)
+    try:
+        with pytest.raises(OSError, match="EIO"):
+            acquire_claim(base, c, lambda x: True, listed=True)
+    finally:
+        mp.undo()
+    assert not Path(f"{base}.1").exists()
+    other = _claim(11)
+    assert acquire_claim(base, other, lambda x: True, listed=True) == Path(f"{base}.1")
