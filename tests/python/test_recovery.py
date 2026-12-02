@@ -428,14 +428,29 @@ def test_dead_flock_run_adopted(tmp_path: Path, rigs: list[Rig]) -> None:
 
 
 def test_foreign_flock_run(tmp_path: Path, rigs: list[Rig]) -> None:
-    """Another host's flock-mode run is judged by the flock alone; with
-    recover_foreign_runs=never it is left alone."""
+    """Another host's flock-mode run is judged by the flock alone; the
+    coherent flock proves it dead, so even recover_foreign_runs=never
+    recovers it (review P7-8: `never` covers only heartbeat mode)."""
     a, _ = first_run_with_worker(tmp_path, rigs)
     die(a, pid=os.getpid(), host="elsewhere")
     never = second_run(tmp_path, rigs, a, recover_foreign_runs="never")
     never.engine.start()
+    assert len(never.engine.adopted_names) == 1
+
+
+def test_never_skips_foreign_heartbeat_runs(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SLS_TEST_LIVENESS", "heartbeat")
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a, host="elsewhere")
+    monkeypatch.delenv("SLS_TEST_LIVENESS")
+    never = second_run(tmp_path, rigs, a, recover_foreign_runs="never")
+    never.now = a.now + 10_000
+    never.engine.start()
     assert never.engine.adopted_names == set()
     b = second_run(tmp_path, rigs, a)
+    b.now = a.now + 10_000
     b.engine.start()
     assert len(b.engine.adopted_names) == 1
 
@@ -945,7 +960,7 @@ def ended_history(state: statefiles.StateDir) -> RunId:
             ActiveLine(event=event, run_id=old, at=1.0),
         )
     directory = state.history_dir("r")
-    directory.mkdir(parents=True)
+    directory.mkdir(parents=True, exist_ok=True)
     (directory / f"{old}.jsonl").write_bytes(
         b"".join(to_line(history_record(old, i)) for i in range(3))
     )
@@ -1099,3 +1114,220 @@ def test_collection_retry_writes_history_once(
     path = b.engine.state.history_dir("r") / f"{b.engine.run_id}.jsonl"
     records = read_self_describing(HistoryRecord, path.read_bytes()).lines
     assert len(records) == 2
+
+
+# ---------------------------------------------------------------------------
+# Review round 1 (#18): the reviewers' repros, inverted.
+
+
+def test_review_p7_1_fatal_pending_orphan_is_cancelled(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """An adopted orphan pending for a fatal reason is cancelled like an own
+    worker (A1); once it has left the queue the blocked jobs run here."""
+    a, _worker = first_run_with_worker(tmp_path, rigs, state="PENDING")
+    for j in a.cluster.jobs.values():
+        j["reason"] = "PartitionConfig"
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert b.engine.adopted_names
+    before = sbatch_count(b)
+    b.submit(*jobs(2))
+    for _ in range(3):
+        b.cycle(advance=600.0)
+    assert ("scancel", "100") in slurm_of(b).scancels()
+    assert "PartitionConfig" in b.host.messages("error")
+    assert "of the dead run" in b.host.messages("error")
+    slurm_of(b).jobs["100"]["state"] = "DONE"
+    b.cycle(advance=600.0)
+    b.cycle(advance=600.0)
+    assert b.engine.adopted_names == set()
+    assert sbatch_count(b) == before + 1
+    assert any(
+        type(e).__name__ == "RunIndexWorkerCancelled"
+        for e in index_events(b.engine.state, b.engine.run_id)
+    )
+
+
+def test_review_p7_2_unreadable_tasks_json_blocks_everything(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """A live orphan whose .tasks.json cannot be read blocks every new job
+    and is cancelled; the jobs run only after it has left the queue."""
+    a, _worker = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    tj = a.engine.state.tasks_json(a.engine.run_id, 1)
+    tj.write_text(tj.read_text().replace('"version":1', '"version":2'))
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert b.engine.adopted_names
+    assert ("scancel", "100") in slurm_of(b).scancels()
+    assert "cannot be read" in b.host.messages("error")
+    before = sbatch_count(b)
+    b.submit(*jobs(2), *jobs(1, prefix="elsewhere"))
+    b.cycle()
+    b.cycle()
+    assert sbatch_count(b) == before  # nothing runs while it is listed
+    slurm_of(b).jobs["100"]["state"] = "DONE"
+    b.cycle()
+    b.cycle()
+    assert b.engine.adopted_names == set()
+    assert sbatch_count(b) > before
+
+
+def test_review_p7_3_always_respects_live_claims(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    c = rig(tmp_path)  # a live run, its claim pretends another host
+    rigs.append(c)
+    c.engine.start()
+    b = rig(tmp_path, slurm_of(c), recover_foreign_runs="always")
+    rigs.append(b)
+    b.engine.start()
+    assert b.engine.recovery is not None
+    target = "20261201T000000Z-0000000000000000"
+    base = b.engine.state.runs / f"{target}.recovering"
+    live = Claim(
+        purpose="recovery",
+        target=target,
+        claimant=c.engine.run_id,
+        host="otherhost",
+        boot_id=None,
+        pid=1,
+        pid_start_ticks=1,
+        at=time.time(),
+    )
+    Path(f"{base}.1").write_text(to_canonical(live) + "\n")
+    got = acquire_claim(
+        base,
+        b.engine.recovery._claim_record("recovery", target),
+        b.engine.recovery._claimant_alive,
+    )
+    assert got is None
+
+
+def test_review_p7_4_unreadable_manifest_is_retried(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """A finished orphan whose manifest is unreadable at start-up (torn
+    header) is adopted and collected again at the next poll (#17 B8)."""
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    a.finish(worker, {})
+    die(a)
+    make_outputs(a, 2)
+    m = worker / "manifest.jsonl"
+    good = m.read_bytes()
+    m.write_bytes(good[:20])
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert "collecting it again" in b.host.messages("warning")
+    m.write_bytes(good)
+    before = sbatch_count(b)
+    b.submit(*jobs(2))
+    b.cycle()
+    b.cycle()
+    assert sorted(b.host.kinds("success")) == [1, 2]
+    assert sbatch_count(b) == before
+
+
+def test_review_p7_5_compaction_output_never_blocks(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """Many rules with output: the child writes to a log file, not a pipe,
+    and finishes."""
+    b = rig(tmp_path)
+    rigs.append(b)
+    old = ended_history(b.engine.state)
+    rules = [f"rule_{i:05d}" for i in range(2000)]
+    for r in rules:
+        d = b.engine.state.history_dir(r)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f".model.json.{old}.tmp").write_text("x")
+    b.engine.rule_names = rules
+    b.engine.start()
+    rec = b.engine.recovery
+    assert rec is not None
+    assert rec.compaction is not None
+    assert rec.compaction.proc.wait(timeout=120) == 0
+    rec.tick()
+    assert rec.compaction is None
+    left = sum(
+        (b.engine.state.history_dir(r) / f".model.json.{old}.tmp").exists()
+        for r in rules
+    )
+    assert left == 0
+    assert not (b.engine.state.runs / f"{b.engine.run_id}.compact.log").exists()
+
+
+def test_review_p7_6_compaction_claim_names_the_child(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SLS_TEST_LIVENESS", "heartbeat")
+    b = rig(tmp_path)
+    rigs.append(b)
+    ended_history(b.engine.state)
+    b.engine.rule_names = ["r"]
+    b.engine.start()
+    rec = b.engine.recovery
+    assert rec is not None
+    assert rec.compaction is not None
+    (claim,) = rec.compaction.claims
+    held = parse_document(Claim, claim.read_text().strip())
+    assert held.pid == rec.compaction.proc.pid
+    assert held.claimant == b.engine.run_id
+    rec.shutdown()
+    assert not claim.exists()
+
+
+def test_review_p7_7_forget_looks_only_at_matching_jobs(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    import types
+
+    a, _worker = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    rec_r = b.engine.recovery
+    assert rec_r is not None
+    rec = b.evaluator.evaluate(jobs(1, prefix="other")[0])
+    fake = types.SimpleNamespace(state="held", rec=rec)
+    n = 200_000
+    for i in range(n):
+        b.engine.entries[("fake", i)] = fake  # type: ignore[assignment]
+    orphan = next(iter(rec_r.orphans.values()))
+    orphan.match_keys.append(match_key(["/nonexistent"], "0" * 64))
+    rec_r.matches[orphan.match_keys[0]] = OrphanSuccess(
+        a.engine.run_id, orphan.name, "1-1", 0.0
+    )
+    t0 = time.perf_counter()
+    rec_r._forget(orphan)
+    dt = time.perf_counter() - t0
+    for i in range(n):
+        del b.engine.entries[("fake", i)]
+    assert dt < 0.05
+
+
+def test_review_p7_9_claim_errors_do_not_stop_the_start(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    (a.engine.state.history_dir("r") / f"{a.engine.run_id}.jsonl").unlink(
+        missing_ok=True
+    )
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setenv("SLS_TEST_LIVENESS", "heartbeat")
+    monkeypatch.setattr(recovery, "acquire_claim", broken)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.rule_names = ["r"]
+    ended_history(b.engine.state)
+    b.engine.start()
+    assert b.engine.started
+    assert "left alone" in b.host.messages("warning")
+    assert "not compacted" in b.host.messages("warning")
+    assert str(a.engine.run_id) not in ended_runs(b.engine.state)
