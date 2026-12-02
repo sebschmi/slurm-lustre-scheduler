@@ -184,6 +184,7 @@ Where to look:
 - Rules that render `{resources.*}` or `{attempt}` into their command get one warning: their limit hits go to Snakemake's `--retries` instead of the plugin's own escalation.
 - The conflict check sees declared paths only, and not local rules (above). A forbidden layout costs more than waiting: every new job in a shared directory is checked against all older jobs there (quadratic; 8000 such jobs in flight take about 40 s of plugin time, see [benchmarks.md](benchmarks.md)).
 - The main process keeps the directories of every remote job it saw for the end-of-run local-conflict summary (about 2.4 KB per job with TSE's path lengths, about 2.4 GB per million jobs); with a million remote jobs that summary takes about 2 minutes at the end of the run.
+- **Workflow size.** The Snakemake main process is CPU-bound on one core, and its CPU time per job grows with the number of jobs in the workflow (locally: 4.6 ms per job at 20,000 jobs, 11.3 ms at 100,000; [benchmarks.md](benchmarks.md)). Split very large workflows (hundreds of thousands of jobs) into several runs by target until the pilot has measured turso's login node.
 - History is per state directory; `slurm-lustre-scheduler import-history` imports earlier measurements.
 - Held jobs are not durable: they are scheduled again by Snakemake after a crash.
 

@@ -15,7 +15,7 @@ Plan §7 asks for benchmarks of the hot paths: fit, predict, pack, conflict chec
 | conflict check, per job (TSE layout, up to 100k jobs in flight) | (none) | add 29–43 µs, remove 3–9 µs | fine; superlinear at 1M (G9) |
 | conflict check, forbidden layout (all jobs share one dir) | (none) | quadratic: 8000 jobs in flight 42 s to add | gap G3 (docs say: never use such layouts) |
 | manifest parsing (2000-task worker) | (none) | 127 ms per worker = 63 µs per task | fine |
-| main-process throughput (D14) | measured in the pilot | 20k trivial jobs: ~240 jobs/s; 100k: see below | open (pilot S5) |
+| main-process throughput (D14) | measured in the pilot | 238 jobs/s at 20k jobs, 68 jobs/s at 100k (CPU per job grows with the workflow size) | gap G2; pilot S5 |
 
 ## Rust
 
@@ -80,7 +80,16 @@ Per job, the plugin's own main-process work is therefore about 0.5 ms (conflict 
 
 Command: `python bench/main_process_throughput.py --workdir DIR --jobs N [--snakemake-jobs J] [--rate R/1s]` (fake Slurm on dx3; the real-cluster test plan runs the same script with `--slurm real` on turso). N independent trivial jobs (`echo` into `results/{i}/out.txt`), Snakemake `--jobs 50000 --max-jobs-per-timespan 1000/1s --latency-wait 5`; plugin `status-interval 1`, `slurm-poll-interval 2`, `hold-time 2`, `calibration-runs 0`; the fake Slurm starts jobs at once. A worker runs its 2000 trivial tasks in ~2 s (~900 tasks/s), so the workers are never the bottleneck.
 
-THROUGHPUT_TABLE
+| jobs | Snakemake `--jobs` | wall | jobs/s (finished span) | Snakemake CPU | CPU per job | Snakemake peak RSS | `plan --serve` CPU / RSS | workers |
+|---|---|---|---|---|---|---|---|---|
+| 20,000 | 50,000 | 99 s | 238 | 93 s | 4.6 ms | 448 MB | 0.6 s / 54 MB | 14 |
+| 40,000 | 100,000 | 273 s | 164 | 245 s | 6.1 ms | 785 MB | 1.2 s / 101 MB | 25 |
+| 40,000 | 10,000 | 300 s | 148 | 264 s | 6.6 ms | 719 MB | 1.4 s / 100 MB | 25 |
+| 100,000 | 50,000 | 1569 s | 68 | 1130 s | 11.3 ms | 1671 MB | 7.4 s / 211 MB | 62 |
+
+**The main process is CPU-bound on one core, and its CPU time per job grows with the size of the workflow** (4.6 ms at 20k jobs, 11.3 ms at 100k), so the total grows faster than linearly. Snakemake's `--jobs` (10,000 vs 100,000 in flight) hardly matters. `plan --serve` is negligible. Snakemake's RSS grows by ~13–17 KB per job. Extrapolated naively to TSE's ~1M jobs in one DAG this would be ~15+ GB of RSS and well over a day of main-process CPU: **a single 1M-job run from turso's 4-core / 31 GB login node is not feasible as is** (gap G2); run TSE per experiment target, and measure on turso (pilot S5).
+
+Where the time goes (cProfile of the 20,000-job run; cProfile roughly doubles the run time, 199 s profiled): the plugin's `check_active_jobs` 78 s and `run_jobs` 66 s cumulative, both including the Snakemake callbacks they trigger (`report_job_submission`/`report_job_success` → Snakemake's per-job postprocessing, 63 s in `_finish_jobs`); within the plugin, the validating JSON writers (`formats.to_canonical`: `.tasks.json`, `batch.json`, history lines) take 38 s and the conflict check 36 s, of which 24 s is the end-of-run `local_conflicts` for the one local target job with 20,000 inputs; Snakemake's job selection 31 s. One Snakemake hot spot is quadratic in a job's number of inputs: `Job.is_pipe_or_service_input` (jobs.py:949) loops over all dependencies for each input, 46 s for the 20,000-input target job (TSE's aggregate rules have thousands of inputs). Which part grows with the workflow size was not profiled at 100k (ptrace is not permitted on dx3, so no py-spy); the pilot should profile it if S5 confirms the trend.
 
 ## Reproducing
 
