@@ -156,10 +156,28 @@ def run_with_tse_profile(tmp_path: Path, fake_binary: Path, profile_dir: Path) -
     return output
 
 
+CONDA_LINE = 'software-deployment-method: "conda"\n'
+
+
+def tse_profile_copy(tmp_path: Path, *drop: str) -> Path:
+    """A copy of the TSE profile without conda deployment (TSE needs conda,
+    but Snakemake then runs `conda info` at start-up, and CI has no conda;
+    no rule of the test workflow uses an env) and without the lines in
+    ``drop``."""
+    text = PROFILE.read_text()
+    for line in (CONDA_LINE, *drop):
+        assert line in text, line
+        text = text.replace(line, "")
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    (profile / "config.yaml").write_text(text)
+    return profile
+
+
 def test_tse_profile_starts_the_executor(tmp_path: Path, fake_binary: Path) -> None:
     """Snakemake 9.27.1 reads the profile and the plugin validates its
     settings against a workflow with TSE's rule names."""
-    output = run_with_tse_profile(tmp_path, fake_binary, PROFILE.parent)
+    output = run_with_tse_profile(tmp_path, fake_binary, tse_profile_copy(tmp_path))
     assert RERUN_WARNING not in output, output
     assert "not in the workflow" not in output, output
 
@@ -169,11 +187,7 @@ def test_rerun_incomplete_warning_without_the_key(
 ) -> None:
     """I2: the same profile without rerun-incomplete gets the start-up
     warning (so the check above is not vacuous)."""
-    profile = tmp_path / "profile"
-    profile.mkdir()
-    text = PROFILE.read_text()
-    assert "rerun-incomplete: true\n" in text
-    (profile / "config.yaml").write_text(text.replace("rerun-incomplete: true\n", ""))
+    profile = tse_profile_copy(tmp_path, "rerun-incomplete: true\n")
     output = run_with_tse_profile(tmp_path, fake_binary, profile)
     assert output.count(RERUN_WARNING) == 1, output
 
