@@ -6,6 +6,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 from e2e_harness import Workflow
 from snakemake_executor_plugin_slurm_lustre.formats import (
     ActiveLine,
@@ -407,3 +409,51 @@ rule t:
     rendered, env_tmp = (wf.dir / "tbd/out.txt").read_text().split()
     assert rendered == env_tmp
     assert re.search(r"/tmp/[0-9]+-1$", rendered), rendered
+
+
+BAD_THREADS_RULES = """
+rule all:
+    input: "a/ok.txt", "b/bad.txt"
+
+rule ok:
+    output: "a/ok.txt"
+    resources: runtime=1, mem_mb=100
+    shell: "echo ok > {output}"
+
+rule bad:
+    output: "b/bad.txt"
+    threads: THREADS
+    resources: runtime=1, MEM
+    shell: "echo bad > {output}"
+"""
+
+
+@pytest.mark.parametrize("validate", ["0", "1"])
+@pytest.mark.parametrize("threads", [-1, 0])
+def test_e2e_bad_threads_refused(wf: Workflow, threads: int, validate: str) -> None:
+    """P9 review R2-1: Snakemake accepts ``threads: -1`` and ``threads: 0``.
+    The plugin refuses such a job at evaluation (reported as an error); the
+    other job runs and the run ends instead of hanging in the status cycle
+    or in ``plan --serve`` restarts."""
+    wf.write(
+        BAD_THREADS_RULES.replace("THREADS", str(threads)).replace("MEM", "mem_mb=100")
+    )
+    result = wf.run("--keep-going", timeout=150, env={"SLS_VALIDATE_WRITES": validate})
+    assert result.returncode != 0
+    assert "slurm-lustre refuses the job" in result.output, result
+    assert "threads" in result.output
+    assert (wf.dir / "a/ok.txt").read_text() == "ok\n"
+    assert not (wf.dir / "b/bad.txt").exists()
+    assert "plan --serve refused" not in result.output
+
+
+def test_e2e_memory_just_below_the_refusal_runs(wf: Workflow) -> None:
+    """P9 review R2-2: the refusal starts at ``mem_mib`` = 2^44 (Snakemake
+    derives ``mem_mib`` from ``mem_mb``); just below it the job runs (its
+    memory capped to the largest worker)."""
+    wf.write(
+        BAD_THREADS_RULES.replace("THREADS", "1").replace("MEM", "mem_mib=2**44-1")
+    )
+    result = wf.run("--keep-going", timeout=150)
+    assert result.returncode == 0, result
+    assert (wf.dir / "b/bad.txt").read_text() == "bad\n"

@@ -239,7 +239,48 @@ def test_gpu_and_oversized_jobs_refused(tmp_path: Path) -> None:
     rec = ev.evaluate(Job(resources={"runtime": float("inf")}))
     assert rec.refused is not None
     assert "runtime" in rec.refused
+    # Snakemake always passes mem_mib too (derived from mem_mb): the
+    # threshold is mem_mib >= 2^44 (P9R2-2).
+    rec = ev.evaluate(Job(resources={"mem_mb": 2**44, "mem_mib": 2**44 - 1}))
+    assert rec.refused is None
     assert gpu_request({"gres": "gpu:a100:1"}) == "gres=gpu:a100:1"
+
+
+def test_unwritable_jobs_refused(tmp_path: Path) -> None:
+    """P9R2-1: a value the formats cannot carry refuses the job at
+    evaluation, instead of failing every status cycle (or crashing
+    ``plan --serve``) and holding all other jobs with it."""
+    ev, _ = evaluator(tmp_path)
+    for threads in (0, -1):
+        rec = ev.evaluate(Job(threads=threads))
+        assert rec.refused is not None, threads
+        assert "threads" in rec.refused
+    bad: list[dict[str, Any]] = [
+        {"params": {"p": "a\ud800b"}},
+        {"wildcards": {"i": "\ud800"}, "shellcmd": "true > {output}"},
+        {"wildcards": {"": "x"}, "shellcmd": "true > {output}"},
+        {"output": [IOFile("out/\ud800.txt")], "shellcmd": "true"},
+        {"input": {"a": IOFile("in/\ud800")}, "shellcmd": "true"},
+        {"log": [IOFile("logs/a\0b")]},
+        {"shellcmd": "echo \ud800 > {output}"},
+    ]
+    for kw in bad:
+        rec = ev.evaluate(Job(**kw))
+        # Refused, or (a lone surrogate in the command) an evaluation
+        # error of this job alone: both are reported per job.
+        assert rec.refused is not None or rec.error is not None, kw
+        assert rec.features is None
+    # Rendering a lone surrogate into the command fails the evaluation of
+    # that job alone (reported per job).
+    rec = ev.evaluate(Job(wildcards={"i": "\ud800"}))
+    assert rec.error is not None
+    # The fallback path is checked too.
+    rec = ev.evaluate(Job(shellcmd=None, params={"p": "\ud800"}))
+    assert rec.refused is not None
+    # Ordinary values pass.
+    rec = ev.evaluate(Job(params={"p": "ä ü 😀", "n": 3}, threads=1))
+    assert rec.refused is None
+    assert rec.features is not None
     assert gpu_request({"gpu": 0}) is None
 
 

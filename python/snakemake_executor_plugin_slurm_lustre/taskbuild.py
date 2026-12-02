@@ -38,12 +38,21 @@ import os
 import re
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from .conflicts import JobDirs, normalize
-from .formats import U64_MAX, ColdStartResources, Features, Output, TaskFlags
+from .formats import (
+    U32_MAX,
+    U64_MAX,
+    ColdStartResources,
+    Features,
+    FormatError,
+    Output,
+    TaskFlags,
+    to_canonical,
+)
 from .settings import ParsedSettings
 from .statefiles import FileHashCache
 
@@ -188,6 +197,45 @@ def unrepresentable_resources(resources: dict[str, Any]) -> str | None:
     return None
 
 
+def _unwritable_text(name: str, value: str) -> str | None:
+    if "\0" in value:
+        return f"its {name} contains a NUL byte"
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        return f"its {name} is not valid Unicode (a lone surrogate)"
+    return None
+
+
+def unwritable_job(
+    features: Features,
+    texts: Iterable[tuple[str, str]],
+) -> str | None:
+    """Why the job's user-derived values cannot be written to the formats,
+    else None (review P9R2-1). The production writers skip the read-back
+    validation (formats.md), so one bad record would otherwise fail in
+    every status cycle or crash ``plan --serve``, holding every other job
+    with it; such a job is refused at evaluation instead.
+
+    ``features`` (the planner's record: names, wildcards, params, threads,
+    resources) is checked by the fast writer, which applies the semantic
+    rules and refuses NaN/infinity and lone surrogates, plus the integer
+    range of ``threads`` (the fast writer does not range-check). ``texts``
+    are the strings that go into ``.tasks.json``/``batch.json`` (paths,
+    command, environment): no NUL bytes, valid Unicode."""
+    if not 1 <= features.threads <= U32_MAX:
+        return f"it has {features.threads} threads; slurm-lustre needs 1 to {U32_MAX}"
+    try:
+        to_canonical(features, validate=False)
+    except FormatError as e:
+        return f"its rule, wildcards, params or resources cannot be recorded ({e})"
+    for name, value in texts:
+        problem = _unwritable_text(name, value)
+        if problem is not None:
+            return problem
+    return None
+
+
 def gpu_request(resources: dict[str, Any]) -> str | None:
     for name in GPU_RESOURCES:
         value = resources.get(name)
@@ -324,6 +372,8 @@ class Evaluator:
         gpu = gpu_request(resources)
         if gpu is not None:
             refused = f"it requests GPUs ({gpu}); slurm-lustre runs CPU jobs only"
+        elif threads < 1:
+            refused = f"it has {threads} threads; slurm-lustre needs at least 1"
         elif threads > self.settings.raw.max_worker_cores:
             refused = (
                 f"it has {threads} threads, more than the largest worker "
@@ -391,10 +441,32 @@ class Evaluator:
         }
         if reason is None:
             assert command_text is not None
+            shell = self._shell(job, command_text, resources, threads)
+            texts = [
+                ("command", shell.command),
+                ("shell executable", shell.executable),
+                *(("environment", v) for v in shell.env_set.values()),
+                *(("environment", v) for v in shell.env_prepend.values()),
+            ]
+        else:
+            fallback_exec = self.format_fallback(job)
+            texts = [("command", fallback_exec)]
+        unwritable = unwritable_job(
+            features,
+            [
+                *texts,
+                *(("output path", o.path) for o in outputs),
+                *(("log path", p) for p in logs),
+                *(("input path", i.path) for i in inputs),
+            ],
+        )
+        if unwritable is not None:
+            return _replace(base, refused=unwritable)
+        if reason is None:
             return _replace(
                 base,
                 kind="shell",
-                shell=self._shell(job, command_text, resources, threads),
+                shell=shell,
                 tmpdir_sentinel=sentinel,
                 shellcmd_sha256=sha,
                 **record_fields,
@@ -404,7 +476,7 @@ class Evaluator:
             base,
             kind="fallback",
             fallback_reason=reason,
-            fallback_exec=self.format_fallback(job),
+            fallback_exec=fallback_exec,
             **record_fields,
         )
 
