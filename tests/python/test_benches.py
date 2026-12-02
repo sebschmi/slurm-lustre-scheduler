@@ -54,4 +54,8 @@ def test_main_process_throughput_tiny(tmp_path: Path) -> None:
     result = json.loads(out.read_text())
     assert code == 0, result
     assert result["finished_jobs"] == 21
+    # The remote jobs and the aggregate target are reported separately.
+    assert result["remote_finished"] == 20
+    assert result["aggregate_s"] is not None
+    assert result["remote_cpu_ms_per_job"] is not None
     assert result["workers"] >= 1
