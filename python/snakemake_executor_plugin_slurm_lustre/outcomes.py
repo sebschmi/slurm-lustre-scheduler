@@ -11,8 +11,9 @@ wins) and its bookkeeping to a :class:`Decision`. The caller carries it out
 | ``time_limit``/``mem_limit``    | censored observation; re-hold with only   |
 |                                 | that limit x2 (error at a cap or after    |
 |                                 | ``max_limit_retries``)                    |
-| ``oom_killed``                  | re-hold unescalated (censored observation |
-|                                 | only if peak >= own limit); after 2       |
+| ``oom_killed``                  | re-hold unescalated (always a record: the |
+|                                 | reader takes its memory as uninformative  |
+|                                 | below the run's own limit, N2); after 2   |
 |                                 | kernel kills, escalate memory anyway      |
 | ``interrupted``, started only,  | re-hold unchanged; censored time          |
 | missing                         | observation if interrupted; own worker    |
@@ -48,6 +49,13 @@ INTERRUPTIONS_BEFORE_OWN_WORKER = 2
 #: Re-holds of a task that was never started before it is an error [plan
 #: choice: bounds a task that never fits a worker].
 MAX_NOT_STARTED = 10
+
+
+def peak_bytes(line: ManifestFinished | ManifestInterrupted) -> int:
+    """The task's memory peak: the sampled estimate, or ``maxrss_bytes``
+    (the largest ``ru_maxrss``) when it is larger, e.g. for a task shorter
+    than one watchdog tick (#17 A2)."""
+    return max(line.peak_rss_bytes, line.maxrss_bytes or 0)
 
 
 class EscalationError(Exception):
@@ -187,7 +195,7 @@ def decide(  # noqa: PLR0911, PLR0917
             old, peak = (
                 (limits.time_limit_s, line.wall_s)
                 if kind == "time"
-                else (float(limits.mem_limit_bytes), float(line.peak_rss_bytes))
+                else (float(limits.mem_limit_bytes), float(peak_bytes(line)))
             )
             try:
                 escalation.on_limit_hit(kind, old, peak, caps)
@@ -211,19 +219,18 @@ def decide(  # noqa: PLR0911, PLR0917
             )
         if outcome == "oom_killed":
             counters.oom_kills += 1
-            informative = line.peak_rss_bytes >= limits.mem_limit_bytes
             if counters.oom_kills >= OOM_KILLS_BEFORE_ESCALATION:
                 try:
                     escalation.on_limit_hit(
                         "mem",
                         float(limits.mem_limit_bytes),
-                        float(line.peak_rss_bytes),
+                        float(peak_bytes(line)),
                         caps,
                     )
                 except EscalationError as e:
                     return Decision(
                         Action.ERROR,
-                        history="oom_killed" if informative else None,
+                        history="oom_killed",
                         measured=line,
                         message=f"The run was killed by the kernel's OOM killer "
                         f"{counters.oom_kills} times and {e}.",
@@ -231,7 +238,7 @@ def decide(  # noqa: PLR0911, PLR0917
                     )
                 return Decision(
                     Action.REHOLD,
-                    history="oom_killed" if informative else None,
+                    history="oom_killed",
                     measured=line,
                     escalated=escalation.limits,
                     limit_hit="mem",
@@ -240,7 +247,7 @@ def decide(  # noqa: PLR0911, PLR0917
                 )
             return Decision(
                 Action.REHOLD,
-                history="oom_killed" if informative else None,
+                history="oom_killed",
                 measured=line,
                 escalated=escalation.limits if escalation.retries else None,
                 failed_output=True,

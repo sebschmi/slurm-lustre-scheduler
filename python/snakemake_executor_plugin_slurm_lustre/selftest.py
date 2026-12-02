@@ -51,6 +51,8 @@ JOB_ATTRIBUTES: tuple[str, ...] = (
     "wildcards",
     "params",
     "rule",
+    "restart_times",
+    "attempt",
 )
 
 # Attributes of the IO file objects in Job.output / Job.log.
@@ -92,7 +94,11 @@ SHELL_ATTRIBUTES: tuple[str, ...] = (
 )
 
 # Attributes of the workflow object.
-WORKFLOW_ATTRIBUTES: tuple[str, ...] = ("scheduler",)
+WORKFLOW_ATTRIBUTES: tuple[str, ...] = ("scheduler", "conda_base_path", "dag")
+
+# Methods of workflow.dag: the shutdown summary of possible conflicts with
+# local jobs (D6) walks the DAG.
+DAG_ATTRIBUTES: tuple[str, ...] = ("jobs", "finished", "dependencies", "depending")
 
 # Instance attributes of the job scheduler, read defensively to detect that
 # Snakemake stops scheduling after an error without --keep-going, or after a
@@ -208,7 +214,7 @@ def _import_class(module: str, name: str, missing: list[str]) -> type | None:
     return cls
 
 
-def run_selftest(
+def run_selftest(  # noqa: PLR0912
     workflow: Any,
     *,
     job_cls: type | None = None,
@@ -216,6 +222,7 @@ def run_selftest(
     shell_cls: type | None = None,
     env_cls: type | None = None,
     flag_functions: Iterable[tuple[str, Callable[[str], Any], str]] | None = None,
+    check_resource_list: bool = True,
 ) -> None:
     """Check the classes, rules and workflow (first stage).
 
@@ -244,7 +251,13 @@ def run_selftest(
     if env_cls is not None:
         missing.extend(check_conda_env_class(env_cls))
     missing.extend(check_iofile_flags(flag_functions))
+    if check_resource_list:
+        # Copied with a sentinel for <TBD> (plan §3.2).
+        _import_class("snakemake.iocontainers", "ResourceList", missing)
     missing.extend(check_workflow(workflow))
+    dag = getattr(workflow, "dag", None)
+    if dag is not None:
+        missing.extend(missing_attributes(dag, DAG_ATTRIBUTES, "workflow.dag"))
     if inspect.getattr_static(workflow, "rules", _MISSING) is _MISSING:
         missing.append("workflow.rules")
     else:

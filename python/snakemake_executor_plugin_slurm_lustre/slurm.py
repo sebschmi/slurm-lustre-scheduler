@@ -22,12 +22,14 @@ listed state (CONFIGURING, COMPLETING, SUSPENDED, ...) means not ended.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import os
+import re
 import signal
 import subprocess
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import Enum
 
 #: Slurm's terminal job states (squeue %T long names).
@@ -83,8 +85,28 @@ class CmdResult:
 Runner = Callable[[Sequence[str], str | None, float], CmdResult]
 
 
+#: Environment variables of the user's shell that change what the Slurm
+#: commands do (input variables of sbatch/squeue/sacct/salloc/srun, the
+#: cluster selection, the time format). They are removed from the
+#: environment of every Slurm command, so that a poll can never be
+#: filtered or reformatted behind the plugin's back (#17 B3).
+BLOCKED_ENV_PREFIXES = ("SQUEUE_", "SACCT_", "SBATCH_", "SALLOC_", "SRUN_", "SCANCEL_")
+BLOCKED_ENV = frozenset({"SLURM_CLUSTERS", "SLURM_TIME_FORMAT"})
+
+
+def slurm_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment for the Slurm commands: the plugin's own minus the
+    variables that would change their options or output."""
+    env = dict(os.environ if base is None else base)
+    for name in list(env):
+        if name in BLOCKED_ENV or name.startswith(BLOCKED_ENV_PREFIXES):
+            del env[name]
+    return env
+
+
 def run_command(argv: Sequence[str], stdin: str | None, timeout: float) -> CmdResult:
-    """Runs one command in a new session; kills its process group on timeout."""
+    """Runs one command in a new session, with :func:`slurm_env`; kills its
+    process group on timeout."""
     try:
         proc = subprocess.Popen(
             list(argv),
@@ -94,6 +116,7 @@ def run_command(argv: Sequence[str], stdin: str | None, timeout: float) -> CmdRe
             text=True,
             start_new_session=True,
             close_fds=True,
+            env=slurm_env(),
         )
     except OSError as e:
         return CmdResult(tuple(argv), None, "", "", error=f"cannot start: {e}")
@@ -126,21 +149,38 @@ class AcctRow:
     name: str
     state: str
     exit_code: str = ""
+    reason: str = ""
+
+
+class ParseError(ValueError):
+    """Output of a Slurm command that the plugin cannot read."""
+
+
+_STATE = re.compile(r"^[A-Z_]+$")
 
 
 def parse_squeue(text: str, with_reason: bool) -> list[QueueRow]:
-    """Parses ``%i|%j|%T[|%r]`` lines. Job names never contain ``|``
-    (``sls-<run-id>-<seq>``); other users' odd names are skipped."""
+    """Parses ``%i|%j|%T[|%r]`` lines.
+
+    Fails closed (#17 B3): any non-empty line that does not have this shape
+    (a numeric id, a state word) raises :class:`ParseError`, so a garbled
+    listing is a failed poll and never "the job is not listed". A job name
+    may contain ``|`` (another job of the user): the fields around it are
+    taken from both ends."""
     rows = []
-    fields = 4 if with_reason else 3
+    tail = 2 if with_reason else 1
     for line in text.splitlines():
         if not line.strip():
             continue
         parts = line.strip().split("|")
-        if len(parts) != fields:
-            continue
-        reason = parts[3] if with_reason else ""
-        rows.append(QueueRow(parts[0], parts[1], parts[2], reason))
+        if len(parts) < 2 + tail:
+            raise ParseError(f"unexpected squeue line {line!r}")
+        job_id, state = parts[0], parts[-tail]
+        name = "|".join(parts[1:-tail])
+        if not job_id.split("_")[0].isdigit() or not _STATE.match(state):
+            raise ParseError(f"unexpected squeue line {line!r}")
+        reason = parts[-1] if with_reason else ""
+        rows.append(QueueRow(job_id, name, state, reason))
     return rows
 
 
@@ -158,7 +198,8 @@ def parse_sacct(text: str) -> list[AcctRow]:
         if "." in job_id:
             continue
         exit_code = parts[3] if len(parts) > 3 else ""
-        rows.append(AcctRow(job_id, parts[1], parts[2], exit_code))
+        reason = parts[4] if len(parts) > 4 else ""
+        rows.append(AcctRow(job_id, parts[1], parts[2], exit_code, reason))
     return rows
 
 
@@ -189,10 +230,14 @@ class SlurmCli:
         self.calls.append(tuple(argv))
         return self.runner(argv, stdin, self.timeout)
 
-    def sbatch(self, script: str) -> tuple[str | None, CmdResult]:
+    def sbatch(
+        self, script: str, options: Sequence[str] = ()
+    ) -> tuple[str | None, CmdResult]:
         """Submits a job script given on stdin; returns the job id (None if
-        sbatch failed or printed no id)."""
-        result = self._run(["sbatch", "--parsable"], script)
+        sbatch failed or printed no id). ``options`` repeat the script's
+        critical ``#SBATCH`` lines on the command line, which wins over
+        both the script and any environment variable (#17 B3)."""
+        result = self._run(["sbatch", "--parsable", *options], script)
         if not result.ok:
             return None, result
         return parse_sbatch_parsable(result.stdout), result
@@ -202,7 +247,10 @@ class SlurmCli:
         result = self._run(["squeue", "--me", "--noheader", "-o", "%i|%j|%T|%r"])
         if not result.ok:
             return None, result
-        return parse_squeue(result.stdout, with_reason=True), result
+        try:
+            return parse_squeue(result.stdout, with_reason=True), result
+        except ParseError as e:
+            return None, dataclasses.replace(result, error=str(e))
 
     def squeue_all_names(
         self, names: Sequence[str]
@@ -254,7 +302,8 @@ class SlurmCli:
         return [r for r in parse_sacct(result.stdout) if r.name in wanted], result
 
     def sacct_ids(self, ids: Sequence[str]) -> tuple[list[AcctRow] | None, CmdResult]:
-        """Accounting records of these job ids (diagnostics only)."""
+        """Accounting records of these job ids (diagnostics only), with the
+        pending reason."""
         result = self._run(
             [
                 "sacct",
@@ -263,7 +312,7 @@ class SlurmCli:
                 "-n",
                 "-P",
                 "-o",
-                "JobID,JobName,State,ExitCode",
+                "JobID,JobName,State,ExitCode,Reason",
             ]
         )
         if not result.ok:
@@ -334,7 +383,9 @@ class ExistenceQuery:
 
     names: list[str]
     start: float
-    manifest_exists: Mapping[str, bool] = field(default_factory=dict)
+    #: Whether a worker's manifest exists; asked only for names that
+    #: ``squeue -t all`` answered and did not list (go-dark, #17 B5).
+    manifest_exists: Callable[[str], bool] = lambda name: False
 
     def run(self, cli: SlurmCli) -> dict[str, ExistenceVerdict]:
         queue, _ = cli.squeue_all_names(self.names)
@@ -343,7 +394,6 @@ class ExistenceQuery:
         for name in self.names:
             q = None if queue is None else [r for r in queue if r.name == name]
             a = None if acct is None else [r for r in acct if r.name == name]
-            result[name] = existence_verdict(
-                q, a, bool(self.manifest_exists.get(name, False))
-            )
+            manifest = q == [] and self.manifest_exists(name)
+            result[name] = existence_verdict(q, a, manifest)
         return result

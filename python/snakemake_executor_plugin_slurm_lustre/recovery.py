@@ -622,6 +622,14 @@ class Recovery:
                     "later run."
                 )
                 return
+            if self.engine.index_failed:
+                # T6: our `adopted`/`collected` lines may be missing: the
+                # dead runs stay open and are recovered again later.
+                self.engine.host.error(
+                    "slurm-lustre: the run index cannot be written; the dead runs "
+                    "are not marked as recovered."
+                )
+                return
             _test_hold(self.run_id)
             for c in claimed:
                 self._end(c)
@@ -883,7 +891,7 @@ class Recovery:
         """Appends ``adopted`` to this run's index; the tasks enter the
         conflict map (they block overlapping new jobs)."""
         o.status = status
-        self.engine._index(
+        written = self.engine._index(
             RunIndexAdopted(
                 at=self.now(),
                 run_id=o.run_id,
@@ -891,6 +899,9 @@ class Recovery:
                 slurm_job_id=SlurmJobId(o.job_id) if o.job_id else None,
             )
         )
+        if not written:
+            # T6: without our `adopted` line the dead run must stay open.
+            raise IndexWriteError(errno.EIO, "cannot write the `adopted` line")
         for t in o.tasks:
             key = ("orphan", str(o.run_id), o.seq, str(t.task_id))
             dirs = JobDirs.of(
@@ -910,10 +921,11 @@ class Recovery:
                 with contextlib.suppress(FileNotFoundError):
                     tombstone(o.dir)
                 o.tombstoned = True
+        dirs = {str(o.name): o.dir for o in orphans}
         query = ExistenceQuery(
             names=[str(o.name) for o in orphans],
             start=min(o.run_started_at for o in orphans),
-            manifest_exists={str(o.name): (o.dir / MANIFEST).exists() for o in orphans},
+            manifest_exists=lambda name: (dirs[name] / MANIFEST).exists(),
         )
         verdicts = query.run(self.engine.slurm)
         for o in orphans:
@@ -1116,7 +1128,11 @@ class Recovery:
             self.state.tasks_json(run_id, seq),
         ]
         dirs = [wdir / "tasks", wdir / "tmp"]
+        from .core import slurm_output
+
+        files.append(slurm_output(wdir, WorkerName.make(run_id, seq)))
         if job_id is not None:
+            # The name before P6 #17 B11 (runs of an older plugin version).
             files.append(wdir / f"slurm-{job_id}.out")
         if batch is not None:
             for t in batch.tasks:

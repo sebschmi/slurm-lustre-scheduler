@@ -82,6 +82,10 @@ class FakeWorkflow:
             conda_not_block_search_path_envvars=False
         )
         self.dag_settings = SimpleNamespace(force_incomplete=True)
+        self.conda_base_path = None
+        self.dag = SimpleNamespace(
+            jobs=[], finished=None, dependencies={}, depending={}
+        )
 
     @property
     def rules(self) -> list[Any]:
@@ -99,6 +103,7 @@ def fake_selftest(workflow: Any, **overrides: Any) -> None:
         "shell_cls": FakeShell,
         "env_cls": FakeEnv,
         "flag_functions": FAKE_FLAG_FUNCTIONS,
+        "check_resource_list": False,
     }
     kwargs.update(overrides)
     run_selftest(workflow, **kwargs)
@@ -263,3 +268,13 @@ def test_real_snakemake_rule_and_scheduler_attributes() -> None:
     init = inspect.getsource(JobScheduler.__init__)
     for name in SCHEDULER_ATTRIBUTES:
         assert f"self.{name} =" in init, name
+
+
+def test_dag_and_job_retry_attributes_are_checked() -> None:
+    workflow = FakeWorkflow([FakeRule()], FakeScheduler())
+    workflow.dag = SimpleNamespace(jobs=[])
+    with pytest.raises(WorkflowError, match=r"workflow\.dag\.depending"):
+        fake_selftest(workflow)
+    del workflow.conda_base_path
+    with pytest.raises(WorkflowError, match=r"workflow\.conda_base_path"):
+        fake_selftest(workflow)

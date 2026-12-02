@@ -10,9 +10,9 @@ from pathlib import Path
 
 from e2e_harness import Workflow
 from snakemake_executor_plugin_slurm_lustre.formats import (
-    RunIndexCancelled,
     RunIndexHeader,
     RunIndexLine,
+    RunIndexWorkerCancelled,
     read_with_header,
 )
 
@@ -124,11 +124,9 @@ def test_e2e_fatal_pending_reason(wf: Workflow) -> None:
     assert "it was cancelled for the pending reason 'BadConstraints'" in out
     (job,) = wf.jobs()
     assert job.state == "CANCELLED"
-    (cancel,) = [
-        line for line in index_lines(wf) if isinstance(line, RunIndexCancelled)
+    (fatal,) = [
+        line for line in index_lines(wf) if isinstance(line, RunIndexWorkerCancelled)
     ]
-    fatal = cancel.fatal_pending
-    assert fatal is not None
     assert fatal.reason == "BadConstraints"
     assert fatal.slurm_job_id == "1000"
     assert fatal.last_seen_at - fatal.first_seen_at >= 2

@@ -1008,3 +1008,24 @@ def test_compaction_lock_outlives_main_process(tmp_path: Path, rigs: list[Rig]) 
     assert c.proc.args[1] == "compact"  # type: ignore[index]
     b.engine.recovery.shutdown()
     assert c.proc.returncode == 0
+
+
+def test_dead_run_stays_open_when_our_index_fails(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T6: if our `adopted` line cannot be written (Engine._index returns
+    False), the dead run is not marked as recovered."""
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    b = second_run(tmp_path, rigs, a)
+
+    def failing(self: Any, line: Any) -> bool:
+        self.index_failed = True
+        return False
+
+    monkeypatch.setattr(type(b.engine), "_index", failing)
+    b.engine.start()
+    assert str(a.engine.run_id) not in ended_runs(b.engine.state)
+    dead = index_events(a.engine.state, a.engine.run_id)
+    assert not any(isinstance(e, RunIndexEnded) for e in dead)
+    assert "recovered again" in b.host.messages("error")

@@ -62,7 +62,11 @@ TBD = "<TBD>"
 MAX_ARG_LEN = 16 * 4096 - 1
 #: Resources that request GPUs (refused, D20).
 GPU_RESOURCES = ("gpu", "gpus", "nvidia_gpu", "gpu_model", "gpu_manufacturer")
-_RESOURCES_IN_COMMAND = re.compile(r"\{\s*(resources\b|attempt\b)")
+#: ``{resources...}`` or ``{attempt}`` in a command template, except
+#: ``{resources.tmpdir}`` (the worker's tmp dir, not a limit; #17 A3).
+_RESOURCES_IN_COMMAND = re.compile(
+    r"\{\s*(resources(?!\s*\.\s*tmpdir\s*[}!:])\b|attempt\b)"
+)
 
 
 @dataclass(frozen=True)
@@ -174,6 +178,22 @@ def gpu_request(resources: dict[str, Any]) -> str | None:
     if isinstance(gres, str) and "gpu" in gres.lower():
         return f"gres={gres}"
     return None
+
+
+def conda_path(address: str, environ: Any) -> str:
+    """``PATH`` for a precomputed activation of the env at ``address``:
+    its ``bin`` first, then the inherited ``PATH`` without the ``bin`` of
+    the inherited ``$CONDA_PREFIX`` (what conda's activate removes)."""
+    drop = set()
+    inherited = environ.get("CONDA_PREFIX")
+    if inherited:
+        drop.add(os.path.normpath(os.path.join(inherited, "bin")))
+    entries = [
+        entry
+        for entry in environ.get("PATH", "").split(os.pathsep)
+        if entry and os.path.normpath(entry) not in drop
+    ]
+    return os.pathsep.join([os.path.join(address, "bin"), *entries])
 
 
 def shell_prefix(executable: str, process_prefix: str | None) -> str:
@@ -415,7 +435,10 @@ class Evaluator:
             address = str(conda_env.address)
             mode = self._conda_mode(conda_env, address)
             if mode is None:
-                env_prepend["PATH"] = os.path.join(address, "bin")
+                # As 'source activate' would: the env's bin first, and the
+                # bin of a conda env this process runs in (the inherited
+                # $CONDA_PREFIX) taken out (#17 A5).
+                env_set["PATH"] = conda_path(address, os.environ)
                 env_set["CONDA_PREFIX"] = address
                 env_set["CONDA_DEFAULT_ENV"] = address
                 env_set["CONDA_SHLVL"] = "1"

@@ -269,7 +269,9 @@ def test_conda_activation_env(tmp_path: Path) -> None:
     ev, _ = evaluator(tmp_path, Deployment(conda=True, conda_base_path="/base"))
     rec = ev.evaluate(Job(conda_env=Env(str(env_dir))))
     assert rec.shell is not None
-    assert rec.shell.env_prepend == {"PATH": f"{env_dir}/bin"}
+    assert rec.shell.env_prepend == {}
+    path = rec.shell.env_set["PATH"].split(":")
+    assert path[0] == f"{env_dir}/bin"
     assert rec.shell.env_set["CONDA_PREFIX"] == str(env_dir)
     assert rec.shell.env_set["CONDA_SHLVL"] == "1"
     assert set(rec.shell.env_unset) == {"PYTHONPATH", "R_LIBS", "PERLLIB", "PERL5LIB"}
@@ -337,3 +339,27 @@ def test_features_and_version(tmp_path: Path) -> None:
 def test_version_input_missing_is_an_error(tmp_path: Path, missing: str) -> None:
     ev, _ = evaluator(tmp_path, version_inputs=f"r:{missing}")
     assert ev.evaluate(Job()).error is not None
+
+
+def test_conda_path_drops_the_inherited_env() -> None:
+    """A5: as 'source activate', the bin of the conda env Snakemake runs in
+    leaves PATH."""
+    from snakemake_executor_plugin_slurm_lustre.taskbuild import conda_path
+
+    environ = {"CONDA_PREFIX": "/c/envs/sm", "PATH": "/c/envs/sm/bin:/usr/bin:/bin"}
+    assert conda_path("/w/env", environ) == "/w/env/bin:/usr/bin:/bin"
+    assert conda_path("/w/env", {"PATH": "/usr/bin"}) == "/w/env/bin:/usr/bin"
+
+
+def test_tmpdir_alone_does_not_count_as_rendering_resources(tmp_path: Path) -> None:
+    """A3."""
+    ev, _ = evaluator(tmp_path)
+    assert not ev.evaluate(
+        Job(shellcmd="sort -T {resources.tmpdir} x")
+    ).renders_resources
+    assert ev.evaluate(
+        Job(shellcmd="x {resources.mem_mb}", resources={"mem_mb": 1})
+    ).renders_resources
+    assert ev.evaluate(
+        Job(shellcmd="x {resources}", resources={"mem_mb": 1})
+    ).renders_resources
