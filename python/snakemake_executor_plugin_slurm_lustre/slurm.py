@@ -163,35 +163,39 @@ _STATE = re.compile(r"^[A-Z_]+$")
 
 #: Every worker name starts with this (``sls-<run-id>-<seq>``).
 WORKER_PREFIX = "sls-"
+#: A squeue job id: plain, an array task (``123_4``, ``123_[1-5]``) or a
+#: heterogeneous job component (``555+0``) (R3-1).
+_JOB_ID = re.compile(r"^\d+(\+\d+)?(_\S+)?$")
 
 
-def parse_squeue(text: str, with_reason: bool) -> list[QueueRow]:
+def parse_squeue(
+    text: str, with_reason: bool, ours: str = WORKER_PREFIX
+) -> list[QueueRow]:
     """Parses ``%i|%T|%r|%j`` (or ``%i|%T|%j``) lines: the job name last,
     so a name containing ``|`` stays in one field.
 
-    Fails closed (#17 B3, R2-6): a line that does not parse (a numeric id,
-    a state word) raises :class:`ParseError` when it could be one of the
-    plugin's workers (it contains ``sls-``) or when no line of a non-empty
-    listing parses, so a garbled listing is a failed poll and never "the
-    job is not listed". An odd line of another job of the user (e.g. a
-    newline in its name) is skipped."""
+    Fails closed (#17 B3, R2-6, R3-1): a line that does not parse (a job
+    id, a state word) and contains ``ours`` (the run's worker prefix) raises
+    :class:`ParseError`, so a garbled line of a worker is a failed poll and
+    never "the worker is not listed". Other lines that do not parse belong
+    to other jobs of the user and are skipped; they can never stand for one
+    of the run's workers."""
     rows = []
     head = 3 if with_reason else 2
-    lines = [line for line in text.splitlines() if line.strip()]
-    for line in lines:
+    for line in text.splitlines():
+        if not line.strip():
+            continue
         parts = line.strip().split("|", head)
         if (
             len(parts) <= head
-            or not parts[0].split("_")[0].isdigit()
+            or not _JOB_ID.match(parts[0])
             or not _STATE.match(parts[1])
         ):
-            if WORKER_PREFIX in line:
+            if ours in line:
                 raise ParseError(f"unexpected squeue line {line!r}")
             continue
         reason = parts[2] if with_reason else ""
         rows.append(QueueRow(parts[0], parts[head], parts[1], reason))
-    if lines and not rows:
-        raise ParseError(f"no squeue line could be read: {lines[0]!r}")
     return rows
 
 
@@ -236,6 +240,8 @@ class SlurmCli:
         self.runner = runner
         #: Every call made (tests count them).
         self.calls: list[tuple[str, ...]] = []
+        #: The name prefix of the run's workers (fail-closed parsing).
+        self.worker_prefix = WORKER_PREFIX
 
     def _run(self, argv: Sequence[str], stdin: str | None = None) -> CmdResult:
         self.calls.append(tuple(argv))
@@ -259,7 +265,10 @@ class SlurmCli:
         if not result.ok:
             return None, result
         try:
-            return parse_squeue(result.stdout, with_reason=True), result
+            return (
+                parse_squeue(result.stdout, True, self.worker_prefix),
+                result,
+            )
         except ParseError as e:
             return None, dataclasses.replace(result, error=str(e))
 
@@ -283,12 +292,11 @@ class SlurmCli:
         if not result.ok:
             return None, result
         wanted = set(names)
-        rows = [
-            r
-            for r in parse_squeue(result.stdout, with_reason=False)
-            if r.name in wanted
-        ]
-        return rows, result
+        try:
+            parsed = parse_squeue(result.stdout, False, self.worker_prefix)
+        except ParseError as e:
+            return None, dataclasses.replace(result, error=str(e))
+        return [r for r in parsed if r.name in wanted], result
 
     def sacct_names(
         self, names: Sequence[str], start: float
