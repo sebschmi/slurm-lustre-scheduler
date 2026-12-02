@@ -363,7 +363,7 @@ class Evaluator:
 
     # --- the parts -----------------------------------------------------------
 
-    def _evaluate(
+    def _evaluate(  # noqa: PLR0912
         self, job: Any, arrival: float, rule: str, jobid: int, attempt: int
     ) -> JobRecord:
         resources = dict(_items(job.resources))
@@ -420,6 +420,10 @@ class Evaluator:
         features = self._features(job, rule, threads, resources)
         reason = self._fallback_reason(job)
         shellcmd = None if job.is_group() else job.shellcmd
+        if reason is None and not shellcmd:
+            # Snakemake keeps is_shell for `shell: ""` but gives no command
+            # (review P9R3-2).
+            return _replace(base, refused="its shell command is empty")
         sentinel = None
         command_text = shellcmd
         if reason is None and shellcmd is not None and TBD in shellcmd:

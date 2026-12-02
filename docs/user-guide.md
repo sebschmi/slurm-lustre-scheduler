@@ -191,7 +191,7 @@ Where to look:
 ## Limits
 
 - **Snakemake 9.27–9.x only** (internals, checked at start-up), Linux, Python ≥ 3.11, Slurm with `squeue --me`, cgroup v2 nodes for kernel-OOM detection.
-- Jobs with GPU resources or more than 128 threads (`max_worker_cores`) are refused. So are jobs whose values the plugin cannot record: fewer than 1 thread (Snakemake accepts `threads: 0` and negative values), memory of 2^64 bytes or more (`mem_mib` ≥ 2^44), a non-finite runtime, or wildcards, params, paths or commands with NUL bytes or invalid Unicode. Each is reported as an error of that job; the other jobs run.
+- Jobs with GPU resources or more than 128 threads (`max_worker_cores`) are refused. So are jobs whose values the plugin cannot record: fewer than 1 thread (Snakemake accepts `threads: 0` and negative values), memory of 2^64 bytes or more (`mem_mib` ≥ 2^44), a non-finite runtime, NUL bytes in paths, commands or environment values, invalid Unicode (lone surrogates) in wildcards, params, paths, commands or environment values, or a shell rule with an empty command (`shell: ""`). Each is reported as an error of that job; the other jobs run.
 - A worker requests at most 500 GiB (`max_worker_mem_gib`) and 11 h 30 min (`max_walltime`). A run that needs more is reported as an error; it is never moved to other nodes.
 - Fallback jobs (see [How it works](#how-it-works) for the full list, including jobs with `protected()` outputs) cost one Slurm job and one inner Snakemake each; use plain `shell:` or local rules for bulk work.
 - Rules that render `{resources.*}` or `{attempt}` into their command get one warning: their limit hits go to Snakemake's `--retries` instead of the plugin's own escalation.

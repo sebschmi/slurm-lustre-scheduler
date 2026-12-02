@@ -277,6 +277,12 @@ def test_unwritable_jobs_refused(tmp_path: Path) -> None:
     # The fallback path is checked too.
     rec = ev.evaluate(Job(shellcmd=None, params={"p": "\ud800"}))
     assert rec.refused is not None
+    # Snakemake keeps is_shell for `shell: ""` but its shellcmd is None
+    # (review P9R3-2): refused with a clear message, not an assertion.
+    for empty in (None, ""):
+        rec = ev.evaluate(Job(shellcmd=empty, is_shell=True))
+        assert rec.error is None, rec.error
+        assert rec.refused == "its shell command is empty"
     # Ordinary values pass.
     rec = ev.evaluate(Job(params={"p": "ä ü 😀", "n": 3}, threads=1))
     assert rec.refused is None
