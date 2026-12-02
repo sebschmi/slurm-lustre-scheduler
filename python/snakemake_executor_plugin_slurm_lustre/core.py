@@ -457,6 +457,8 @@ class Engine:
         self.adopted_names: set[str] = set()
         #: Recovery of dead runs (P7), created at start-up.
         self.recovery: Recovery | None = None
+        #: A dead run's recovery or `end` is still pending at shutdown.
+        self.recovery_pending = False
         #: The workflow's rule names (history compaction at start-up).
         self.rule_names: list[str] = []
 
@@ -689,8 +691,7 @@ class Engine:
         self.plan_restarts += 1
 
     def _replay(self) -> None:
-        tasks = [self._plan_task(e) for e in self.entries.values() if e.state == "held"]
-        self._add_tasks(tasks)
+        self._add_entries([e for e in self.entries.values() if e.state == "held"])
         groups = self.mirror.calibration_request(0).groups
         if groups:
             from .formats import CalibrationRequest
@@ -881,25 +882,29 @@ class Engine:
     def _add_soft(self, entries: list[Entry]) -> None:
         """``add`` of held jobs; if plan --serve is down, the replay of the
         restarted co-process adds them."""
-        tasks = [self._plan_task(e) for e in entries]
+        self._soft("add", lambda: self._add_entries(entries))
 
-        self._soft("add", lambda: self._add_tasks(tasks))
-
-    def _add_tasks(self, tasks: list[PlanTask]) -> None:
-        """``add`` in chunks of at most :func:`plan_chunk_bytes`, far below
-        plan --serve's 64 MiB line limit (P7 review P7R4-2: a replay or a
-        drain may hold 10^5-10^6 jobs)."""
-        limit = plan_chunk_bytes()
-        chunk: list[PlanTask] = []
-        size = 0
-        for task in [*tasks, None]:
-            n = len(to_canonical(task)) + 1 if task is not None else 0
-            if chunk and (task is None or size + n > limit):
-                self._add_chunk(chunk)
-                chunk, size = [], 0
-            if task is not None:
-                chunk.append(task)
-                size += n
+    def _add_entries(self, entries: list[Entry]) -> None:
+        """``add`` of held jobs in chunks of about :func:`plan_chunk_bytes`,
+        far below plan --serve's 64 MiB line limit (P7 review P7R4-2: a
+        replay or a drain may hold 10^5-10^6 jobs). The size of a task is
+        estimated from a few samples (P7R5-5), and each chunk's tasks are
+        built when it is sent, so a refusal in one chunk that releases a
+        job of a later chunk is seen there (P7R5-1)."""
+        if not entries:
+            return
+        step = max(1, len(entries) // 8)
+        sample = entries[::step][:8]
+        per_task = max(len(to_canonical(self._plan_task(e))) for e in sample)
+        n = max(1, int(plan_chunk_bytes() // (per_task * 1.25 + 1)))
+        for start in range(0, len(entries), n):
+            chunk = [
+                e
+                for e in entries[start : start + n]
+                if self.entries.get(e.rec.job) is e and e.state == "held"
+            ]
+            if chunk:
+                self._add_chunk([self._plan_task(e) for e in chunk])
 
     def _add_chunk(self, tasks: list[PlanTask]) -> None:
         reply = self._call(lambda i: AddRequest(id=i, tasks=tasks), AddReply)
@@ -2059,6 +2064,7 @@ class Engine:
             self.plan.close()
             self.plan = None
         if self.recovery is not None:
+            self.recovery_pending = self.recovery.pending()
             with contextlib.suppress(Exception):
                 self.recovery.shutdown()
         if self.heartbeat is not None:
@@ -2069,7 +2075,14 @@ class Engine:
             return
         with contextlib.suppress(OSError):
             self.index.append(RunIndexEnded(at=self.now()))
-        clean = not self.workers and not self.adopted_names and not self.cancelled
+        clean = (
+            not self.workers
+            and not self.adopted_names
+            and not self.cancelled
+            # P7R5-4: a dead run whose `end` is pending is recovered later
+            # together with this run's index (its adopted/collected lines).
+            and not self.recovery_pending
+        )
         if clean:
             self._end_run()
         self.index.close()

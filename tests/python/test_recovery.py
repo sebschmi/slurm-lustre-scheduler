@@ -1565,18 +1565,18 @@ def test_review_r2_7_orphan_cancel_names_its_run(
     assert "reported as errors" not in b.host.messages("error")
 
 
-def test_review_r2_8_compaction_logs_of_ended_runs_are_deleted(
+def test_review_r2_8_compaction_logs_of_dead_runs_are_deleted(
     tmp_path: Path, rigs: list[Rig]
 ) -> None:
-    b = rig(tmp_path)
-    rigs.append(b)
-    old = ended_history(b.engine.state)
-    log = b.engine.state.runs / f"{old}.compact.log"
+    """A compaction log a dead run left goes when the run is recovered
+    (P7R5-5: no per-ended-run unlinks at every start)."""
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    log = a.engine.state.runs / f"{a.engine.run_id}.compact.log"
     log.write_text("compact: an old error\n")
-    b.engine.rule_names = ["r"]
+    b = second_run(tmp_path, rigs, a)
     b.engine.start()
-    assert b.engine.recovery is not None
-    b.engine.recovery.shutdown()
+    assert str(a.engine.run_id) in ended_runs(b.engine.state)
     assert not log.exists()
 
 
@@ -2038,7 +2038,9 @@ def test_review_r4_6_remedy_names_workers_and_active(
     assert '"event":"end"' in message
 
 
-def test_review_r4_7_stale_claims_are_removed(tmp_path: Path, rigs: list[Rig]) -> None:
+def test_review_r4_7_stale_claims_are_removed(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Stale recovery claims go with the run's `end`; MAX_CLAIMS stale
     claims are an error (fail safe), never "busy"."""
     a, _ = first_run_with_worker(tmp_path, rigs)
@@ -2052,6 +2054,7 @@ def test_review_r4_7_stale_claims_are_removed(tmp_path: Path, rigs: list[Rig]) -
     assert len(b.engine.adopted_names) == 1
     assert not Path(f"{base}.1").exists()
     assert not Path(f"{base}.2").exists()
+    monkeypatch.setattr(recovery, "MAX_CLAIMS", 40)
     other = tmp_path / "x.recovering"
     for n in range(1, recovery.MAX_CLAIMS + 1):
         Path(f"{other}.{n}").write_text(to_canonical(stale) + "\n")
@@ -2101,3 +2104,169 @@ def test_review_r4_9_tombstone_failure_still_collects(
     a.finish(worker, {})
     b.cycle()
     assert b.engine.adopted_names == set()
+
+
+# ---------------------------------------------------------------------------
+# Review round 5 (#18): the reviewers' repros, inverted.
+
+
+def test_review_r5_1_unblock_reaches_a_later_chunk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refusal in one `add` chunk releases a job of a later chunk: that
+    chunk is built when it is sent, so the job is added unblocked and runs."""
+    import dataclasses
+
+    from snakemake_executor_plugin_slurm_lustre import coprocess
+    from snakemake_executor_plugin_slurm_lustre.formats import AddRequest, TaskId
+
+    monkeypatch.setenv("SLS_TEST_PLAN_CHUNK_BYTES", "1")  # one task per add
+    r = Rig(tmp_path)
+    r.engine.start()
+    try:
+        refuse = str(TaskId.make(1, 1))
+        real = coprocess.PlanProcess.request
+
+        def spy(self: Any, make: Any, expect: Any) -> Any:
+            request = make(0)
+            if isinstance(request, AddRequest):
+                tasks = [
+                    dataclasses.replace(
+                        t, features=dataclasses.replace(t.features, threads=100_000)
+                    )
+                    if str(t.task_id) == refuse
+                    else t
+                    for t in request.tasks
+                ]
+                return real(
+                    self,
+                    lambda i: dataclasses.replace(request, id=i, tasks=tasks),
+                    expect,
+                )
+            return real(self, make, expect)
+
+        monkeypatch.setattr(coprocess.PlanProcess, "request", spy)
+        r.submit(
+            Job(jobid=1, output=[IOFile("shared/a.txt")], wildcards={"i": "a"}),
+            Job(jobid=2, output=[IOFile("shared/b.txt")], wildcards={"i": "b"}),
+        )
+        r.cycle()
+        assert [e[0] for e in r.host.kinds("error")] == [1]
+        for _ in range(3):
+            r.cycle(advance=600)
+        assert 2 in r.host.kinds("submission")
+    finally:
+        if r.engine.plan is not None:
+            r.engine.plan.kill()
+        if r.engine.index is not None and r.engine.index.fd >= 0:
+            r.engine.index.close()
+
+
+def test_review_r5_2_freed_claim_number_does_not_give_two_holders(
+    tmp_path: Path,
+) -> None:
+    base = tmp_path / ".compacting"
+    stale = claim_of(str(RunId.from_parts(1_800_000_000, 1)), dead_pid())
+    Path(f"{base}.1").write_text(to_canonical(stale) + "\n")
+    a_claim = claim_of(str(RunId.from_parts(1_800_000_000, 2)), dead_pid())
+    b_claim = claim_of(str(RunId.from_parts(1_800_000_000, 3)), dead_pid())
+    got: dict[str, Any] = {}
+
+    def b_alive(c: Any) -> bool:
+        if "a" not in got:
+            got["a"] = acquire_claim(
+                base,
+                a_claim,
+                lambda c: str(c.claimant) == str(b_claim.claimant),
+                remove_stale=True,
+            )
+        return str(c.claimant) == str(a_claim.claimant)
+
+    got["b"] = acquire_claim(base, b_claim, b_alive)
+    holders = [k for k in ("a", "b") if got[k] is not None]
+    assert len(holders) == 1, got
+
+
+def test_review_r5_3_brief_probe_flock_keeps_the_block(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dead run's index flocked for a moment (a liveness probe) during a
+    retry is no proof of life: the block stays and the next retry adopts
+    the live worker; nothing runs twice."""
+    import errno
+    import fcntl
+
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    real = recovery.open_index
+    calls: list[int] = []
+
+    def failing_once(state: Any, run_id: Any, write: bool) -> Any:
+        if str(run_id) == str(a.engine.run_id) and not calls:
+            calls.append(1)
+            raise OSError(errno.EIO, "Input/output error")
+        return real(state, run_id, write)
+
+    monkeypatch.setattr(recovery, "open_index", failing_once)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    assert b.engine.recovery is not None
+    before = sbatch_count(b)
+    fd = os.open(b.engine.state.run_index(a.engine.run_id), os.O_RDONLY)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    b.cycle()
+    os.close(fd)
+    assert a.engine.run_id in b.engine.recovery.unclaimed
+    b.submit(*jobs(2))
+    b.cycle()
+    b.cycle()
+    assert len(b.engine.adopted_names) == 1
+    assert sbatch_count(b) == before
+    a.finish(worker, {})
+    make_outputs(a, 2)
+    b.cycle()
+    assert sorted(b.host.kinds("success")) == [1, 2]
+
+
+def test_review_r5_4_pending_end_keeps_our_run_open(
+    tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dead run whose `end` cannot be written at shutdown: this run does
+    not end cleanly either (a later run recovers both together)."""
+    a, worker = first_run_with_worker(tmp_path, rigs)
+    a.finish(worker, {})
+    die(a)
+
+    def broken(path: Path, line: Any) -> None:
+        raise OSError(5, "Input/output error")
+
+    monkeypatch.setattr(recovery, "append_and_sync", broken)
+    b = second_run(tmp_path, rigs, a)
+    b.engine.start()
+    b.cycle()
+    b.cycle()
+    assert b.host.messages("warning").count("cannot mark run") == 1
+    b.close()
+    assert str(b.engine.run_id) not in ended_runs(b.engine.state)
+
+
+def test_review_r5_5_compaction_check_skips_runs_compacted_before(
+    tmp_path: Path,
+) -> None:
+    directory = tmp_path / "r"
+    directory.mkdir()
+    old = RunId.from_parts(1_700_000_000, 1)
+    (directory / f"{old}.jsonl").write_text("")
+    assert recovery.needs_compaction(directory, [(old, 1_700_000_100.0)])
+    pointer = HistoryCompacted(
+        rule="r",
+        files=[],
+        obsolete=[],
+        written_at=1_800_000_000.0,
+        written_by=RunId.from_parts(1_800_000_000, 2),
+    )
+    (directory / "compacted.json").write_text(to_canonical(pointer))
+    # Ended a day before the last compaction: not looked at.
+    assert not recovery.needs_compaction(directory, [(old, 1_700_000_100.0)])
+    # Ended after it: looked at.
+    assert recovery.needs_compaction(directory, [(old, 1_800_000_100.0)])
