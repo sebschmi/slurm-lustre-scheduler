@@ -629,11 +629,13 @@ class Engine:
         if self.plan is not None and self.plan.alive():
             return
         replay = self.plan is not None or self.plan_restarts > 0
+        recorded = False
         if self.plan is not None:
             self.plan.kill()
             self.plan = None
             self.crashes.record()
-        no_history = self.crashes.no_history
+            recorded = True
+        no_history = self.crashes.history_off()
         if replay:
             self.host.warning(
                 "slurm-lustre: restarting plan --serve"
@@ -644,18 +646,26 @@ class Engine:
                 )
                 + "; replaying its state."
             )
-        plan = PlanProcess(
-            self.binary, no_history=no_history, log=self._plan_log, env=self.plan_env
-        )
+        plan: PlanProcess | None = None
         try:
+            plan = PlanProcess(
+                self.binary,
+                no_history=no_history,
+                log=self._plan_log,
+                env=self.plan_env,
+            )
             plan.hello(
                 __version__, self.state.root.resolve(), self.run_id, self.plan_settings
             )
         except Exception:
-            plan.kill()
-            self.crashes.record()
+            if plan is not None:
+                plan.kill()
+            if not recorded:
+                # One event per failed start attempt (R4-3).
+                self.crashes.record()
             self.plan_restarts += 1
             raise
+        assert plan is not None
         self.plan = plan
         if replay:
             self._replay()
@@ -1473,6 +1483,11 @@ class Engine:
                     with contextlib.suppress(OSError):
                         untombstone(w.dir)
                         w.tombstoned = False
+                        if v.detail == "PENDING":
+                            # Renamed back before it could start: it runs
+                            # normally, a missing line is an interruption
+                            # again (R4-6).
+                            w.ever_tombstoned = False
                 if w.job_id is not None:
                     self._index(
                         RunIndexSubmitted(
@@ -1640,11 +1655,25 @@ class Engine:
                 for t in packed.tasks
                 if t.task_id in self.by_task
             ]
-            if failed or self.stop.is_set() or self.predicted_stop is not None:
-                # R2-8: also after an error that stops Snakemake.
+            if (
+                failed
+                or self.stop.is_set()
+                or self.predicted_stop is not None
+                or self.stopping is not None
+                or self.index_failed
+            ):
+                # R2-8, R4-4: also after an error that stops Snakemake or a
+                # failed index write.
                 unsubmitted += entries
                 continue
-            worker = self._submit(packed)
+            try:
+                worker = self._submit(packed)
+            except Exception:
+                # R4-5: plan --serve may hold the remaining packed tasks as
+                # "submitting"; restart it so that the replay restores them.
+                if self.plan is not None:
+                    self.plan.kill()
+                raise
             if worker is not None and worker.needs_check:
                 failed.append(worker)
         if failed:

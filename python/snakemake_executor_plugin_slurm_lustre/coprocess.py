@@ -55,13 +55,26 @@ class PlanError(Exception):
     """The co-process refused a request (an ``error`` reply)."""
 
 
+#: After this long without a crash, plan --serve is started with history
+#: again (R4-3).
+HEALTHY_S = 1800.0
+
+
 class CrashCounter:
-    """Crash times; ``no_history`` once 3 crashes fell into 10 min."""
+    """Crash times; ``no_history`` once 3 crashes fell into 10 min, until a
+    crash-free :data:`HEALTHY_S`."""
 
     def __init__(self, now: Callable[[], float] = time.monotonic) -> None:
         self.now = now
         self.times: deque[float] = deque()
         self.no_history = False
+
+    def history_off(self) -> bool:
+        """Whether the next start uses ``--no-history``."""
+        if self.no_history and self.times and self.now() - self.times[-1] >= HEALTHY_S:
+            self.no_history = False
+            self.times.clear()
+        return self.no_history
 
     def record(self) -> None:
         t = self.now()
