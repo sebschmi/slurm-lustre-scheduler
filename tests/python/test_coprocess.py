@@ -6,6 +6,7 @@ import os
 import shutil
 import signal
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -152,3 +153,48 @@ def test_no_history_ends_after_a_healthy_period() -> None:
     assert counter.history_off()
     t[0] = 20.0 + 1800
     assert not counter.history_off()
+
+
+def _fake_plan(tmp_path: Path, body: str) -> Path:
+    """An executable that stands in for the binary: ``body`` is Python run
+    as ``<it> plan --serve``."""
+    script = tmp_path / "fake-plan"
+    script.write_text(f"#!{sys.executable}\nimport sys, time\n{body}\n")
+    script.chmod(0o755)
+    return script
+
+
+def test_large_reply_is_read_linearly_and_progress_restarts_the_timeout(
+    tmp_path: Path,
+) -> None:
+    """P10: a reply of ~10^2 MB (10^5-10^6 predictions) arrives in many
+    chunks; reading it is linear, and the timeout counts from the last
+    chunk, so a slow but progressing reply is no crash."""
+    body = (
+        "out = sys.stdout.buffer\n"
+        "for _ in range(40):\n"
+        "    out.write(b'x' * (1 << 20)); out.flush(); time.sleep(0.05)\n"
+        "out.write(b'\\n'); out.flush(); time.sleep(5)\n"
+    )
+    plan = PlanProcess(
+        _fake_plan(tmp_path, body), no_history=True, log=lambda _: None, timeout=1.0
+    )
+    try:
+        start = time.monotonic()
+        line = plan._read_line()
+        assert len(line) == 40 << 20
+        assert time.monotonic() - start < 30
+    finally:
+        plan.kill()
+
+
+def test_no_progress_is_a_crash(tmp_path: Path) -> None:
+    body = "sys.stdout.buffer.write(b'partial'); sys.stdout.flush(); time.sleep(30)"
+    plan = PlanProcess(
+        _fake_plan(tmp_path, body), no_history=True, log=lambda _: None, timeout=0.5
+    )
+    try:
+        with pytest.raises(PlanCrash, match="no reply"):
+            plan._read_line()
+    finally:
+        plan.kill()

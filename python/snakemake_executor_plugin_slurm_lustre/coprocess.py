@@ -102,7 +102,7 @@ class PlanProcess:
         self.log = log
         self.timeout = timeout
         self._next_id = 1
-        self._out_buf = b""
+        self._out_buf = bytearray()
         self._err_buf = b""
         #: Recent stderr lines (for refusal reasons).
         self.recent: deque[str] = deque(maxlen=1000)
@@ -193,13 +193,20 @@ class PlanProcess:
             raise PlanCrash(f"cannot write to plan --serve: {e}") from e
 
     def _read_line(self) -> str:
+        """One reply line. Linear in its size (a reply with 10^5-10^6
+        predictions is 10^2 MB, P10): the buffer grows in place, and only
+        new bytes are searched for the newline. The timeout is for no
+        progress: each chunk read restarts it, so a large reply that is
+        still arriving is not taken for a hung co-process."""
         deadline = time.monotonic() + self.timeout
+        searched = 0
         while True:
-            nl = self._out_buf.find(b"\n")
+            nl = self._out_buf.find(b"\n", searched)
             if nl >= 0:
-                line = self._out_buf[:nl]
-                self._out_buf = self._out_buf[nl + 1 :]
+                line = bytes(self._out_buf[:nl])
+                del self._out_buf[: nl + 1]
                 return line.decode("utf-8", errors="replace")
+            searched = len(self._out_buf)
             left = deadline - time.monotonic()
             if left <= 0:
                 raise PlanCrash(f"no reply from plan --serve within {self.timeout} s")
@@ -224,6 +231,7 @@ class PlanProcess:
                         + (f" with status {code}" if code is not None else "")
                     )
                 self._out_buf += chunk
+                deadline = time.monotonic() + self.timeout
 
     def drain_stderr(self) -> None:
         """Forwards complete stderr lines to the log (non-blocking)."""
