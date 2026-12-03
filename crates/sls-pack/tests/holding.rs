@@ -1501,50 +1501,71 @@ fn random_mix(seed: u64, n: usize) -> Vec<(u32, f64, u64)> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(8))]
+    #![proptest_config(ProptestConfig::with_cases(10))]
 
-    /// P10R4-1 (no degeneration): draining a held set one slot per pack,
-    /// with no task overdue, hands out about as many workers as packing
-    /// it at once, whatever the mix (thousands of identical blockers
-    /// included); and (no starvation) once the globally oldest task is
-    /// overdue, its worker takes the next slot.
+    /// P10R4-1, P10R5-1: tasks arrive in batches (distinct packable-since
+    /// times), one slot per pack, until all have left. Mixes: random
+    /// (widths 1/4/16, memory, times, runs of up to 3000 identical
+    /// blockers) or adversarial "oldest = smallest" (each batch larger
+    /// than the one before). No starvation: once the globally oldest
+    /// packable time is overdue, a task with that time goes out in that
+    /// pack. No degeneration: the workers handed out are about as many as
+    /// packing all tasks at once (+10 % without overdue tasks, +25 % with,
+    /// where partial workers of overdue tasks go out).
     #[test]
-    fn cap_one_slot_neither_degenerates_nor_starves(seed in 0u64..1_000_000, n in 200usize..2500, dt in prop_oneof![Just(1.0f64), Just(300.0f64)]) {
-        let mix = random_mix(seed, n);
+    fn cap_one_slot_neither_degenerates_nor_starves(
+        seed in 0u64..1_000_000,
+        n in 200usize..2500,
+        dt in prop_oneof![Just(1.0f64), Just(300.0f64)],
+        smallest_first in any::<bool>(),
+    ) {
+        let mix: Vec<(u32, f64, u64)> = if smallest_first {
+            (0..n).map(|k| ([1u32, 1, 4, 16][k % 4], 10.0 + k as f64 * 0.5, GIB)).collect()
+        } else {
+            random_mix(seed, n)
+        };
         let s = settings();
         let starve_after = s.hold_time_s + s.target_worker_time_s;
-        let mk = || {
-            let mut p = Planner::new(&s);
-            for (k, (threads, time, mem)) in mix.iter().enumerate() {
-                p.add(task(k as u64, "mix", *threads), prediction(*time, *mem));
-            }
-            p
-        };
-        let mut u = mk();
+        let mut u = Planner::new(&s);
+        for (k, (threads, time, mem)) in mix.iter().enumerate() {
+            u.add(task(k as u64, "mix", *threads), prediction(*time, *mem));
+        }
         let uncapped = u.pack(T0, &BUSY, false, &NO_CAL).workers.len();
-        let mut p = mk();
+        let mut p = Planner::new(&s);
         let mut now = T0;
-        p.pack_capped(now, &BUSY, false, Some(0), &NO_CAL);
+        let batch = (n / 20).max(1);
+        let mut added = 0usize;
         let mut handed = 0usize;
         let mut packs = 0usize;
-        while !p.ids(HeldState::Held).is_empty() {
+        let mut overdue_packs = 0usize;
+        while added < n || !p.ids(HeldState::Held).is_empty() {
             packs += 1;
-            prop_assert!(packs <= 4 * uncapped + 10, "not drained");
+            prop_assert!(packs <= 4 * uncapped + 40, "not drained");
+            for (k, (threads, time, mem)) in mix.iter().enumerate().skip(added).take(batch) {
+                p.add(task(k as u64, "mix", *threads), prediction(*time, *mem));
+            }
+            added = (added + batch).min(n);
             now += dt;
-            // The globally oldest packable time, if overdue: a task with
-            // that time must go out in this pack.
-            let held = p.ids(HeldState::Held);
-            let since: BTreeMap<TaskId, f64> = held
-                .iter()
-                .filter_map(|t| p.packable_since(t).map(|x| (t.clone(), x)))
+            // Packable-since times as the pack will see them (new tasks
+            // become packable now).
+            let since: BTreeMap<TaskId, f64> = p
+                .ids(HeldState::Held)
+                .into_iter()
+                .map(|t| {
+                    let x = p.packable_since(&t).unwrap_or(now);
+                    (t, x)
+                })
                 .collect();
             let oldest = since.values().copied().fold(f64::INFINITY, f64::min);
             let out = p.pack_capped(now, &BUSY, false, Some(1), &NO_CAL);
             prop_assert!(out.workers.len() <= 1);
             if now - oldest >= starve_after {
+                overdue_packs += 1;
                 let w = out.workers.first();
-                prop_assert!(w.is_some_and(|w| w.tasks.iter().any(|t| since.get(&t.task_id) == Some(&oldest))),
-                    "an overdue oldest task was passed over");
+                prop_assert!(
+                    w.is_some_and(|w| w.tasks.iter().any(|t| since.get(&t.task_id) == Some(&oldest))),
+                    "an overdue oldest task was passed over"
+                );
             }
             for w in &out.workers {
                 handed += 1;
@@ -1552,9 +1573,11 @@ proptest! {
                 p.submitted(&ids);
             }
         }
-        if dt == 1.0 {
-            // Nothing became overdue: only full workers but the last few.
-            prop_assert!(handed <= uncapped + uncapped / 10 + 3, "{handed} workers vs {uncapped} uncapped");
-        }
+        let bound = if overdue_packs == 0 {
+            uncapped + uncapped / 10 + 3
+        } else {
+            uncapped + uncapped / 4 + 5
+        };
+        prop_assert!(handed <= bound, "{handed} workers vs {uncapped} uncapped ({overdue_packs} overdue packs)");
     }
 }

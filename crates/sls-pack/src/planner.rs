@@ -602,16 +602,17 @@ impl Planner {
     }
 
     /// `pack` with at most `max_new` workers (the plugin's worker cap,
-    /// P10; `None`: no limit). The holding rules are unchanged; when more
-    /// workers are due than `max_new`, the calibration workers go first
-    /// (they gate the rest of their group), then the workers whose oldest
-    /// task became packable first (so no task waits behind younger ones
-    /// for ever), ties in packing order. The workers not chosen stay held
-    /// and are packed again, with all held tasks, at the next `pack`. With
-    /// `max_new` 0 nothing is packed and no calibration sample is drawn
-    /// (its `calibration_max_wait` would run while it cannot be
-    /// submitted), and at most `max_new` samples are drawn at once;
-    /// calibrations still complete and packable-since times still advance.
+    /// P10; `None`: no limit). The holding rules are unchanged. With a cap
+    /// only a bounded pool of the oldest packable tasks is packed, as
+    /// without a cap; when more workers are due than `max_new`,
+    /// `rank_capped` chooses among them (calibration, an overdue
+    /// oldest task, full, partial). The workers not chosen stay held and
+    /// are packed again at the next `pack`. With `max_new` 0 nothing is
+    /// packed and no calibration sample is drawn (its
+    /// `calibration_max_wait` would run while it cannot be submitted); a
+    /// sample is drawn only when the workers it needs fit the free slots
+    /// (or it is overdue); calibrations still complete and packable-since
+    /// times still advance.
     pub fn pack_capped(
         &mut self,
         now: f64,

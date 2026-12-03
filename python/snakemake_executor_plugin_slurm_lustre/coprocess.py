@@ -14,6 +14,7 @@ A dead process, a broken pipe, an unreadable reply or a reply timeout is a
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import os
 import select
 import signal
@@ -45,6 +46,8 @@ REPLY_TIMEOUT_S = 120.0
 #: counts as hung (half a pipe buffer, so that a reader that was starved
 #: while the co-process filled the pipe is never mistaken for that).
 REPLY_MIN_BYTES = 32 << 10
+#: fcntl's F_GETPIPE_SZ (Linux).
+F_GETPIPE_SZ = 1032
 CRASH_WINDOW_S = 600.0
 CRASHES_BEFORE_NO_HISTORY = 3
 
@@ -134,6 +137,12 @@ class PlanProcess:
         self._err = self.proc.stderr.fileno()
         os.set_blocking(self._out, False)
         os.set_blocking(self._err, False)
+        #: The hang threshold, at most half the stdout pipe's capacity (a
+        #: starved reader finds a full pipe; review P10R5-5).
+        self._min_bytes = REPLY_MIN_BYTES
+        with contextlib.suppress(OSError, AttributeError):
+            size = fcntl.fcntl(self._out, F_GETPIPE_SZ)
+            self._min_bytes = max(1, min(REPLY_MIN_BYTES, size // 2))
 
     @property
     def pid(self) -> int:
@@ -232,12 +241,12 @@ class PlanProcess:
                 window_bytes += self._read_chunk()
                 continue
             if time.monotonic() - window >= self.timeout:
-                if window_bytes < REPLY_MIN_BYTES:
+                if window_bytes < self._min_bytes:
                     raise PlanCrash(
                         f"no reply from plan --serve within {self.timeout} s"
                         if not window_bytes and not self._out_buf
                         else "plan --serve sent less than "
-                        f"{REPLY_MIN_BYTES >> 10} KiB of its reply in "
+                        f"{self._min_bytes} bytes of its reply in "
                         f"{self.timeout} s"
                     )
                 window = time.monotonic()

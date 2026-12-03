@@ -159,11 +159,11 @@ def _result(tmp_path: Path, jobs: int) -> dict[str, Any]:
 
 
 def test_main_process_throughput_timeout_stops_snakemake(tmp_path: Path) -> None:
-    """P8R4-7, P8R6-4: at the timeout, during the hand-over, Snakemake gets
-    SIGINT although the bench was started with SIGINT ignored; it
-    terminates on user request (cancelling its workers), and the result is
-    written. The jobs sleep, so the timeout always comes first (with
-    `jobs` very high a fast runner finished all 3000 trivial jobs in 15 s)."""
+    """P8R4-7, P8R6-4: at the timeout Snakemake gets SIGINT although the
+    bench was started with SIGINT ignored; it terminates on user request
+    (cancelling its workers, whose jobs sleep 60 s, so the timeout always
+    comes while jobs are held, queued or running: a fast runner finished
+    3000 trivial jobs within the 15 s), and the result is written."""
     if not wheel_installed():
         pytest.skip("needs the installed wheel's binary")
     proc = _bench(tmp_path, 3000, "--timeout", "15", "--job-sleep", "60")

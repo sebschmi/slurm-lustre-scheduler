@@ -196,7 +196,7 @@ def test_no_progress_is_a_crash(tmp_path: Path) -> None:
         _fake_plan(tmp_path, body), no_history=True, log=lambda _: None, timeout=0.5
     )
     try:
-        with pytest.raises(PlanCrash, match=r"no reply|KiB of its reply"):
+        with pytest.raises(PlanCrash, match=r"no reply|bytes of its reply"):
             plan._read_line()
     finally:
         plan.kill()
@@ -217,7 +217,7 @@ def test_a_trickling_reply_has_an_overall_bound(tmp_path: Path) -> None:
     try:
         start = time.monotonic()
         cpu = time.process_time()
-        with pytest.raises(PlanCrash, match="KiB of its reply"):
+        with pytest.raises(PlanCrash, match="bytes of its reply"):
             plan._read_line()
         elapsed = time.monotonic() - start
         assert elapsed < 2
@@ -227,19 +227,35 @@ def test_a_trickling_reply_has_an_overall_bound(tmp_path: Path) -> None:
         plan.kill()
 
 
-def test_a_starved_reader_is_not_taken_for_a_hung_coprocess(tmp_path: Path) -> None:
-    """Review P10R4-4: the reader does not run for longer than the reply
-    timeout (GIL, a long scheduler pass) while the co-process writes its
-    reply; the reply is read, not taken for a hang."""
+def test_a_starved_reader_is_not_taken_for_a_hung_coprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review P10R4-4, P10R5-4: inside ``_read_line`` the reader is starved
+    (the clock jumps by many reply timeouts between two of its steps, as
+    when the GIL or a long scheduler pass keeps it off the CPU) while the
+    co-process has written its reply: the reply is read, not taken for a
+    hang. (A reader that checks its deadline before reading fails here.)"""
+    from types import SimpleNamespace
+
+    from snakemake_executor_plugin_slurm_lustre import coprocess
+
     body = (
         "out = sys.stdout.buffer\n"
         "out.write(b'y' * (1 << 22) + b'\\n'); out.flush(); time.sleep(5)\n"
     )
     plan = PlanProcess(
-        _fake_plan(tmp_path, body), no_history=True, log=lambda _: None, timeout=0.3
+        _fake_plan(tmp_path, body), no_history=True, log=lambda _: None, timeout=1.0
     )
     try:
-        time.sleep(1.0)  # the reader is "starved" for 3 reply timeouts
+        time.sleep(0.5)  # the reply (or its first 64 KiB) is in the pipe
+        calls = {"n": 0}
+
+        def monotonic() -> float:
+            calls["n"] += 1
+            # Starved after the first look at the clock.
+            return time.monotonic() + (0.0 if calls["n"] == 1 else 100.0)
+
+        monkeypatch.setattr(coprocess, "time", SimpleNamespace(monotonic=monotonic))
         assert len(plan._read_line()) == 1 << 22
     finally:
         plan.kill()
