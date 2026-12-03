@@ -1910,6 +1910,12 @@ class Recovery:
         )
         return hit
 
+    def active_workers(self) -> int:
+        """Adopted workers that may still be queued or running (P10: they
+        count against ``max_workers``): all orphans except those that left
+        the queue and whose collection is retried."""
+        return sum(1 for o in self.orphans.values() if not o.retry_collect)
+
     def on_poll(self, rows: Sequence[QueueRow]) -> None:  # noqa: PLR0912
         """After every successful ``squeue --me`` of the engine: adopted
         orphans that left the queue are collected (W1); late jobs of

@@ -19,6 +19,7 @@ from snakemake_executor_plugin_slurm_lustre.settings import (
 # Settings the plan names (docs/plan.md, v4), with their defaults.
 PLAN_DEFAULTS = {
     "keep_worker_dirs": "failed",
+    "max_workers": 100,
     "per_task_tmpdir": False,
     "recover_foreign_runs": "auto",
     "status_interval": 5,

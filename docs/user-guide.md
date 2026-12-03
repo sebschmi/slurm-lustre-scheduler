@@ -96,6 +96,7 @@ Every setting is a command-line option `--slurm-lustre-<name>` and a profile key
 
 | setting | default | meaning |
 |---|---|---|
+| `slurm-lustre-max-workers` | `100` | Maximum number of this run's Slurm jobs queued or running at once: workers, fallback jobs, long runs, calibration samples, and workers adopted from a dead run. At the cap the plugin holds the jobs; as workers end it submits the best packing of the oldest held jobs. This cap, not Snakemake's `jobs:`, limits what runs on the cluster (see `jobs:` in [Running a workflow](#running-a-workflow)). |
 | `slurm-lustre-hold-time` | `30` | Seconds the oldest packable held job may wait before its worker is submitted. |
 | `slurm-lustre-target-worker-time` | `3600` | Walltime of a full worker: workers are filled while makespan × slack + walltime_extra fits. A run that does not fit an empty worker gets its own. |
 | `slurm-lustre-calibration-runs` | `20` | Observations a (rule, version-factor group) needs before its runs are packed normally; below that a sample of this many runs goes first. `0` disables it. |

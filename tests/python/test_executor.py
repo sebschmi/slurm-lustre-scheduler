@@ -95,7 +95,43 @@ def test_reported_job_not_yielded() -> None:
         cycle=lambda: None,
     )
     executor._last_cycle = 1e18  # no cycle this time
+    executor._unfiltered = True  # the tick after a cycle
     assert asyncio.run(collect(executor, [in_flight, finished, held])) == [in_flight]
+
+
+def test_ticks_between_cycles_do_not_walk_the_registry() -> None:
+    """P10: only a cycle changes the registry; it is filtered at the cycle
+    and at the tick after it (which sees the infos reported during the
+    cycle), not at every tick (10^6 entries with a high jobs:)."""
+    from types import SimpleNamespace
+
+    executor = Executor.__new__(Executor)
+    executor._ready = threading.Event()
+    executor._ready.set()
+    executor.status_interval = 1000
+    executor._unfiltered = True
+    in_flight, reported = object(), object()
+    cycles: list[int] = []
+    entries = {"a": SimpleNamespace(info=in_flight, state="submitted")}
+    executor.engine = SimpleNamespace(  # type: ignore[assignment]
+        started=True,
+        stop=threading.Event(),
+        entries=entries,
+        cycle=lambda: cycles.append(1),
+    )
+    executor._last_cycle = 0.0
+    # A cycle: filtered.
+    assert asyncio.run(collect(executor, [in_flight, reported])) == [in_flight]
+    assert cycles == [1]
+    # The tick after it: filtered again.
+    assert asyncio.run(collect(executor, [in_flight, reported])) == [in_flight]
+    # Later ticks: every active job is yielded, the registry is not read.
+    executor.engine.entries = None  # type: ignore[assignment]
+    assert asyncio.run(collect(executor, [in_flight, reported])) == [
+        in_flight,
+        reported,
+    ]
+    assert cycles == [1]
 
 
 def test_no_lock_in_callbacks() -> None:

@@ -229,6 +229,17 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
     )
 
     # --- Holding -------------------------------------------------------------
+    max_workers: int = _setting(
+        100,
+        "Maximum number of this run's Slurm jobs queued or running at once: "
+        "workers, including fallback jobs, long runs and calibration samples "
+        "(each is a Slurm job), and workers adopted from a dead run. At the "
+        "cap the plugin keeps holding jobs and submits nothing; as workers end "
+        "it submits the best packing of the oldest held jobs. This cap, not "
+        "Snakemake's jobs, limits what runs on the cluster: set jobs very "
+        "high (P10).",
+        minimum=1,
+    )
     hold_time: int = _setting(
         30,
         "Seconds the oldest packable held job may wait before its worker is submitted.",

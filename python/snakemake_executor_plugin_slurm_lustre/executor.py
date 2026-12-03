@@ -141,6 +141,7 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
         self._ready = threading.Event()
         self._cores_override: int | None = None
         self._last_cycle = 0.0
+        self._unfiltered = True
         super().__init__(workflow, logger)
 
     def __post_init__(self) -> None:
@@ -242,6 +243,19 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
         if engine.stop.is_set() or now - self._last_cycle >= self.status_interval:
             self._last_cycle = now
             engine.cycle()
+            # Filtered now and at the next tick, which also sees the infos
+            # reported during this cycle.
+            self._unfiltered = True
+        elif self._unfiltered:
+            self._unfiltered = False
+        else:
+            # Only a cycle changes the registry, and what it reported was
+            # filtered out at the two ticks after it: until the next cycle
+            # every active job is still in flight (no pass over up to 10^6
+            # registry entries every second, P10).
+            for job_info in active_jobs:
+                yield job_info
+            return
         in_flight = {
             id(e.info)
             for e in engine.entries.values()
@@ -360,10 +374,20 @@ class _Host:
         self.x.report_job_success(info)
 
     def report_error(
-        self, job: Any, info: Any | None, message: str, aux_logs: list[str]
+        self,
+        job: Any,
+        info: Any | None,
+        message: str,
+        aux_logs: list[str],
+        quiet: bool = False,
     ) -> None:
         if info is None:
             info = SubmittedJobInfo(job=job)
+        if quiet:
+            # report_job_error without print_job_error (P10: held jobs at a
+            # stop beyond the first few; the engine logs one summary).
+            self.x.workflow.scheduler.error_callback(info.job)
+            return
         self.x.report_job_error(info, msg=message + "\n", aux_logs=aux_logs)
 
     def stopping_reason(self) -> str | None:

@@ -47,6 +47,7 @@ class Host:
         self.stop_reason: str | None = None
         self.stops_on_error = False
         self.aux: list[list[str]] = []
+        self.quiet_errors = 0
 
     def report_submission(self, job: Any, external_jobid: str) -> Any:
         info = {"job": job, "name": external_jobid}
@@ -57,10 +58,17 @@ class Host:
         self.events.append(("success", info["job"].jobid))
 
     def report_error(
-        self, job: Any, info: Any | None, message: str, aux_logs: list[str]
+        self,
+        job: Any,
+        info: Any | None,
+        message: str,
+        aux_logs: list[str],
+        quiet: bool = False,
     ) -> None:
         self.events.append(("error", (job.jobid, message)))
         self.aux.append(aux_logs)
+        if quiet:
+            self.quiet_errors += 1
 
     def stopping_reason(self) -> str | None:
         return self.stop_reason
@@ -1351,3 +1359,228 @@ def test_index_failure_stops_the_rest_of_the_pack(rig: Rig) -> None:
     assert sorted(j for j, _ in rig.host.kinds("error")) == [1, 2, 3]
     assert "packed unknown tasks" not in rig.host.messages("warning")
     rig.engine.index.fd = -1
+
+
+# --- The worker cap (P10) ----------------------------------------------------
+
+
+def live_workers(rig: Rig) -> int:
+    return sum(1 for j in rig.cluster.jobs.values() if j["state"] != "DONE")
+
+
+def worker_name(worker: Path) -> str:
+    import json
+
+    return str(json.loads((worker / "batch.json").read_text())["worker"]["name"])
+
+
+def drain(rig: Rig, cap: int, rounds: int = 200) -> int:
+    """Cycles, finishing the oldest live worker after each cycle, until every
+    job was reported; checks the cap after every cycle. Returns the peak
+    number of workers in the queue."""
+    peak = 0
+    for _ in range(rounds):
+        rig.cycle()
+        live = live_workers(rig)
+        assert live <= cap, f"{live} workers in the queue, max_workers {cap}"
+        peak = max(peak, live)
+        if not rig.engine.entries:
+            return peak
+        for worker in rig.worker_dirs():
+            if not (worker / "batch.json").exists():
+                continue
+            if (
+                rig.cluster.jobs[rig.cluster.by_name(worker_name(worker))]["state"]
+                != "DONE"
+            ):
+                rig.finish(worker, {})
+                break
+    raise AssertionError(f"not drained: {len(rig.engine.entries)} jobs left")
+
+
+def test_worker_cap_is_honoured_and_held_jobs_drain(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, max_workers=2, max_tasks_per_worker=3)
+    rig.engine.start()
+    try:
+        rig.submit(*jobs(20))
+        rig.cycle()
+        # Two full workers; the rest is held, not reported as submitted.
+        assert live_workers(rig) == 2
+        assert len(rig.host.kinds("submission")) == 6
+        assert rig.engine.active_workers() == 2
+        assert drain(rig, cap=2) == 2
+        assert sorted(rig.host.kinds("success")) == list(range(1, 21))
+        assert rig.host.kinds("error") == []
+    finally:
+        rig.close()
+
+
+def test_worker_cap_logs_rate_limited(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, max_workers=1, max_tasks_per_worker=2)
+    rig.engine.start()
+    try:
+        rig.submit(*jobs(10))
+        for _ in range(5):
+            rig.cycle(advance=61.0)
+        capped = [m for lvl, m in rig.host.logs if "until a worker ends" in m]
+        assert len(capped) == 1, capped
+        assert "1 workers are queued or running (max_workers 1)" in capped[0]
+        assert "holding 8 jobs" in capped[0]
+        for _ in range(10):
+            rig.cycle(advance=61.0)
+        capped = [m for lvl, m in rig.host.logs if "until a worker ends" in m]
+        assert len(capped) == 2
+    finally:
+        rig.close()
+
+
+def test_worker_cap_stuck_warning(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, max_workers=1, max_tasks_per_worker=2)
+    rig.engine.start()
+    try:
+        rig.submit(*jobs(4))
+        for _ in range(5):
+            rig.cycle(advance=1200.0)
+        warnings = [m for lvl, m in rig.host.logs if lvl == "warning"]
+        stuck = [m for m in warnings if "no worker has ended" in m]
+        assert len(stuck) == 1, warnings
+        assert "PENDING (Priority) x1" in stuck[0]
+        # A worker ends: the clock restarts.
+        (worker,) = rig.worker_dirs()
+        rig.finish(worker, {})
+        for _ in range(2):
+            rig.cycle(advance=1200.0)
+        stuck = [m for lvl, m in rig.host.logs if "no worker has ended" in m]
+        assert len(stuck) == 1
+    finally:
+        rig.close()
+
+
+def test_worker_cap_counts_adopted_workers(tmp_path: Path) -> None:
+    """Workers adopted from a dead run take slots (they run on the
+    cluster); held jobs go out once they are gone."""
+    rig = Rig(tmp_path, max_workers=2, max_tasks_per_worker=5)
+    rig.engine.start()
+    try:
+        assert rig.engine.recovery is not None
+        adopted = {"n": 2}
+        rig.engine.recovery.active_workers = lambda: adopted["n"]  # type: ignore[method-assign]
+        rig.submit(*jobs(10))
+        rig.cycle()
+        rig.cycle()
+        assert rig.cluster.scripts == []
+        adopted["n"] = 1
+        rig.cycle()
+        assert live_workers(rig) == 1
+        adopted["n"] = 0
+        rig.cycle()
+        assert live_workers(rig) == 2
+    finally:
+        rig.close()
+
+
+def test_worker_cap_counts_fallback_jobs(tmp_path: Path) -> None:
+    """A fallback job is a Slurm job of its own: it takes a slot."""
+    rig = Rig(tmp_path, max_workers=2)
+    rig.engine.start()
+    try:
+        rig.submit(
+            *[
+                Job(
+                    jobid=i + 1,
+                    shellcmd=None,
+                    output=[IOFile(f"fb/{i}/out.txt")],
+                    wildcards={"i": str(i)},
+                )
+                for i in range(5)
+            ]
+        )
+        rig.cycle()
+        assert live_workers(rig) == 2
+        assert drain(rig, cap=2) == 2
+        assert sorted(rig.host.kinds("success")) == [1, 2, 3, 4, 5]
+    finally:
+        rig.close()
+
+
+def test_worker_cap_with_conflicts_never_deadlocks(tmp_path: Path) -> None:
+    """Held jobs that block each other (one directory) still all run with
+    one slot: the blocked ones wait for the older held ones, which are not
+    blocked and take the slot first."""
+    rig = Rig(tmp_path, max_workers=1, max_tasks_per_worker=4)
+    rig.engine.start()
+    try:
+        rig.submit(
+            *[
+                Job(
+                    jobid=i + 1,
+                    output=[IOFile(f"same/{i}.txt")],
+                    wildcards={"i": str(i)},
+                )
+                for i in range(6)
+            ],
+            *jobs(6, prefix="free"),
+        )
+        drain(rig, cap=1)
+        assert len(rig.host.kinds("success")) == 12
+    finally:
+        rig.close()
+
+
+def test_worker_cap_with_calibration_never_deadlocks(tmp_path: Path) -> None:
+    rig = Rig(tmp_path, max_workers=1, max_tasks_per_worker=4, calibration_runs=3)
+    rig.engine.start()
+    try:
+        rig.submit(*jobs(12))
+        drain(rig, cap=1)
+        assert len(rig.host.kinds("success")) == 12
+    finally:
+        rig.close()
+
+
+def test_stop_reports_many_held_jobs_quietly(tmp_path: Path) -> None:
+    """P10: up to 10^6 jobs may be held at a stop; the first few are
+    reported with Snakemake's error block, the rest quietly, with one
+    summary line."""
+    rig = Rig(tmp_path, max_workers=1, max_tasks_per_worker=2)
+    rig.engine.start()
+    try:
+        rig.submit(*jobs(30))
+        rig.cycle()
+        assert live_workers(rig) == 1
+        rig.host.stop_reason = "a job failed and --keep-going is not set"
+        rig.cycle()
+        errors = rig.host.kinds("error")
+        assert len(errors) == 28
+        assert all("Not run:" in m for _, m in errors)
+        assert rig.host.quiet_errors == 28 - core.NOT_RUN_REPORTED
+        assert f"{28 - core.NOT_RUN_REPORTED} more held jobs were not run" in (
+            rig.host.messages("warning")
+        )
+        # The submitted worker runs to completion and is collected.
+        (worker,) = rig.worker_dirs()
+        rig.finish(worker, {})
+        rig.cycle()
+        assert len(rig.host.kinds("success")) == 2
+        assert len(rig.cluster.scripts) == 1
+    finally:
+        rig.close()
+
+
+def test_worker_cap_keep_going_continues(tmp_path: Path) -> None:
+    """With --keep-going a failed job does not stop the plugin: the held
+    jobs still go out as slots free."""
+    rig = Rig(tmp_path, max_workers=1, max_tasks_per_worker=2)
+    rig.engine.start()
+    try:
+        rig.submit(*jobs(6))
+        rig.cycle()
+        (worker,) = rig.worker_dirs()
+        batch = (worker / "batch.json").read_text()
+        failed = next(t for t in rig.engine.by_task if f'"{t}"' in batch)
+        rig.finish(worker, {str(failed): "error"})
+        drain(rig, cap=1)
+        assert len(rig.host.kinds("success")) == 5
+        assert len(rig.host.kinds("error")) == 1
+    finally:
+        rig.close()

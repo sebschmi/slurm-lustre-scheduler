@@ -131,6 +131,16 @@ DEFAULT_MEM_BYTES = 1000 << 20
 PLAN_CHUNK_BYTES = 8 << 20
 #: Task ids per ``unblock`` line (about 20 bytes each).
 UNBLOCK_CHUNK = 100_000
+#: While the worker cap holds jobs back, its info line is repeated this
+#: often (P10).
+CAP_LOG_INTERVAL_S = 600.0
+#: At the cap with no worker ending for this long, a warning lists what the
+#: workers wait for (P10: a worker that never leaves the queue).
+CAP_STUCK_S = 3600.0
+#: Held jobs failed at a stop that are reported one by one with Snakemake's
+#: error block; the rest are reported quietly, with one summary line (P10:
+#: with a high `jobs:` up to 10^6 jobs may be held).
+NOT_RUN_REPORTED = 20
 
 
 def plan_chunk_bytes() -> int:
@@ -160,7 +170,12 @@ class Host(Protocol):
     def report_success(self, info: Any) -> None: ...
 
     def report_error(
-        self, job: Any, info: Any | None, message: str, aux_logs: list[str]
+        self,
+        job: Any,
+        info: Any | None,
+        message: str,
+        aux_logs: list[str],
+        quiet: bool = False,
     ) -> None: ...
 
     def stopping_reason(self) -> str | None: ...
@@ -487,6 +502,15 @@ class Engine:
         self.predicted_stop: str | None = None
         self.index_failed = False
         self.hold_episode = False
+        #: The worker cap (P10): since when it holds jobs back, when that
+        #: was last logged, and progress (workers collected or adopted
+        #: workers gone) for the stuck warning.
+        self.capped_since: float | None = None
+        self.cap_logged_at = -CAP_LOG_INTERVAL_S
+        self.cap_progress: tuple[int, int] = (0, 0)
+        self.cap_progress_at = 0.0
+        self.cap_stuck_warned_at = 0.0
+        self.collected_workers = 0
         self.kept_dirs = 0
         self.history_errors = 0
         self.calibrations_done: set[tuple[str, str, str | None]] = set()
@@ -620,14 +644,17 @@ class Engine:
         if self.recovery is not None:
             self.recovery.tick()
         self._check_stopping()
+        held = self._held_count()
         if (
             plan_error is None
             and self.stopping is None
             and not self.index_failed
             and not self.cancelled
+            and held
         ):
             self._pack_and_submit(inbox_quiet=drained == 0)
-        self._update_hold_episode()
+            held = self._held_count()
+        self._update_hold_episode(held)
         if self.plan is not None:
             self.plan.drain_stderr()
         if plan_error is not None:
@@ -814,8 +841,16 @@ class Engine:
         if not held:
             return
         ids = [e.task_id for e in held]
-        for e in held:
-            self._finish_error(e, f"Not run: {reason}.", [])
+        for k, e in enumerate(held):
+            self._finish_error(
+                e, f"Not run: {reason}.", [], quiet=k >= NOT_RUN_REPORTED
+            )
+        if len(held) > NOT_RUN_REPORTED:
+            self.host.warning(
+                f"slurm-lustre: {len(held) - NOT_RUN_REPORTED} more held jobs "
+                f"were not run ({reason}); reported without their error "
+                "messages."
+            )
         with contextlib.suppress(Exception):
             if self.plan is not None and self.plan.alive():
                 self._ack(lambda i: RemoveRequest(id=i, task_ids=ids))
@@ -1287,6 +1322,7 @@ class Engine:
         # make the worker be collected (and reported) twice; a restarted
         # co-process gets the new state by replay.
         del self.workers[w.seq]
+        self.collected_workers += 1
         collected_written = self._index(RunIndexCollected(at=self.now(), seq=w.seq))
         request = self.mirror.collected(collected_ids)
         new_tasks = []
@@ -1442,14 +1478,21 @@ class Engine:
                 other.unblock_pending = True
         return released
 
-    def _finish_error(self, entry: Entry, message: str, aux: list[str]) -> list[Any]:
+    def _finish_error(
+        self, entry: Entry, message: str, aux: list[str], quiet: bool = False
+    ) -> list[Any]:
+        """Reports a job as an error; ``quiet``: without Snakemake's error
+        block (held jobs at a stop beyond the first few, P10)."""
         if self.entries.get(entry.rec.job) is not entry:
             return []  # already reported
         self._forget(entry)
         # R3-3: before the report; Snakemake's scheduler thread may raise
         # job.attempt for a restart as soon as the error is queued.
         stops = self.host.error_stops(entry.rec.job)
-        self.host.report_error(entry.rec.job, entry.info, message, aux)
+        if quiet:
+            self.host.report_error(entry.rec.job, entry.info, message, aux, quiet=True)
+        else:
+            self.host.report_error(entry.rec.job, entry.info, message, aux)
         self._note_error(stops)
         return self._leave_conflicts(entry)
 
@@ -1702,14 +1745,33 @@ class Engine:
                 running += 1
         return RunningSummary(pending=pending, running=running)
 
+    def _held_count(self) -> int:
+        return sum(1 for e in self.entries.values() if e.state == "held")
+
+    def active_workers(self) -> int:
+        """This run's Slurm jobs that may be queued or running (P10, the
+        worker cap): its own workers until they have left the queue (also
+        while sbatch failed and their existence is checked, and while a
+        fatal-pending worker is still listed after its cancel), and the
+        adopted workers of dead runs. A worker whose collection is retried
+        has left the queue and does not count."""
+        own = sum(1 for w in self.workers.values() if w.state != "ended")
+        adopted = self.recovery.active_workers() if self.recovery is not None else 0
+        return own + adopted
+
     def _pack_and_submit(self, inbox_quiet: bool) -> None:  # noqa: PLR0912
-        if not any(e.state == "held" for e in self.entries.values()):
-            return
         now = self.now()
         running = self._running_summary()
+        active = self.active_workers()
+        slots = max(0, self.raw.max_workers - active)
+        self._note_cap(active, slots, now)
         reply = self._call(
             lambda i: PackRequest(
-                id=i, now=now, running=running, inbox_quiet=inbox_quiet
+                id=i,
+                now=now,
+                running=running,
+                inbox_quiet=inbox_quiet,
+                max_new_workers=slots,
             ),
             PackReply,
         )
@@ -1736,14 +1798,17 @@ class Engine:
                 entry.prediction = p.prediction
         failed: list[Worker] = []
         unsubmitted: list[Entry] = []
-        for packed in reply.workers:
+        for k, packed in enumerate(reply.workers):
             entries = [
                 self.by_task[t.task_id]
                 for t in packed.tasks
                 if t.task_id in self.by_task
             ]
             if (
-                failed
+                # The cap is the plugin's: never more than the free slots,
+                # whatever plan --serve returned.
+                k >= slots
+                or failed
                 or self.stop.is_set()
                 or self.predicted_stop is not None
                 or self.stopping is not None
@@ -2048,12 +2113,66 @@ class Engine:
             threads=rec.threads,
         )
 
-    def _update_hold_episode(self) -> None:
-        held = [e for e in self.entries.values() if e.state == "held"]
+    def _note_cap(self, active: int, slots: int, now: float) -> None:
+        """Logs when the worker cap holds jobs back (P10): at the start of
+        such a period and every CAP_LOG_INTERVAL_S while it lasts; and a
+        warning when no worker has ended for CAP_STUCK_S at the cap."""
+        progress = (
+            self.collected_workers,
+            -len(self.adopted_names),
+        )
+        if progress != self.cap_progress:
+            self.cap_progress = progress
+            self.cap_progress_at = now
+        if slots > 0:
+            if self.capped_since is not None:
+                self.host.debug(
+                    f"slurm-lustre: below the worker cap again after "
+                    f"{now - self.capped_since:.0f} s."
+                )
+            self.capped_since = None
+            return
+        if self.capped_since is None:
+            # The info line is rate-limited across periods: on a busy
+            # cluster the cap is reached again after every worker end.
+            self.capped_since = now
+            self.cap_progress_at = now
+        if now - self.cap_logged_at >= CAP_LOG_INTERVAL_S:
+            self.cap_logged_at = now
+            self.host.info(
+                f"slurm-lustre: {active} workers are queued or running "
+                f"(max_workers {self.raw.max_workers}): holding "
+                f"{self._held_count()} jobs until a worker ends."
+            )
+        if (
+            now - self.cap_progress_at >= CAP_STUCK_S
+            and now - self.cap_stuck_warned_at >= CAP_STUCK_S
+        ):
+            self.cap_stuck_warned_at = now
+            states: Counter[str] = Counter()
+            for w in self.workers.values():
+                if w.state == "ended":
+                    continue
+                state = w.slurm_state or w.state
+                if w.pending_reason:
+                    state += f" ({w.pending_reason})"
+                states[state] += 1
+            if self.adopted_names:
+                states["adopted from a dead run"] += len(self.adopted_names)
+            self.host.warning(
+                f"slurm-lustre: at the worker cap (max_workers "
+                f"{self.raw.max_workers}) and no worker has ended for "
+                f"{(now - self.cap_progress_at) / 3600:.1f} h; held jobs wait "
+                f"for these workers: {_counts(states)}. Cancelling a stuck "
+                "worker (scancel) frees its slot; its unfinished jobs count as "
+                "interrupted and are held again."
+            )
+
+    def _update_hold_episode(self, held: int) -> None:
         if held and not self.hold_episode:
             self.hold_episode = True
             self.host.info(
-                f"slurm-lustre: holding {len(held)} jobs to pack them into workers "
+                f"slurm-lustre: holding {held} jobs to pack them into workers "
                 f"(up to {self.raw.hold_time} s)."
             )
         elif not held:

@@ -1622,6 +1622,8 @@ class PackRequest(_Request):
     now: float
     running: RunningSummary
     inbox_quiet: bool
+    #: At most this many workers (the worker cap, P10); None: no limit.
+    max_new_workers: U32 | None = None
 
     def validate(self) -> None:
         _seconds("now", self.now)
