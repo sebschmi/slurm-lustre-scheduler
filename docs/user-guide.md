@@ -25,7 +25,18 @@ slurm-lustre-scheduler --version
 snakemake --executor slurm-lustre --help     # lists every --slurm-lustre-* option
 ```
 
-In a conda/micromamba environment file, put the same line under `pip:` (TSE's `environment.yml` uses the same commit). At start-up the plugin logs which Snakemake it runs on ("slurm-lustre: running on Snakemake 9.27.2+sls1 (the fork)"), with a warning for stock Snakemake.
+In a conda/micromamba environment file, put the same line under `pip:` and **do not list conda's `snakemake`** (conda's package would be stock Snakemake, and pip would then replace it or the two would conflict). Pin two of Snakemake's dependencies there too, as TSE's `environment.yml` does (TSE#13; it uses the same commit): `packaging<26` and `snakemake-interface-common<1.23.1`:
+
+```yaml
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - "packaging<26"
+      - "snakemake-interface-common<1.23.1"
+      - "snakemake @ git+https://github.com/sebschmi/snakemake.git@db0caf2af8602fef2d8c2c842c6e931dd8925c47"
+```
+ At start-up the plugin logs which Snakemake it runs on ("slurm-lustre: running on Snakemake 9.27.2+sls1 (the fork)"), with a warning for stock Snakemake.
 
 **Binary resolution.** The plugin uses, in this order: the setting `binary`; the binary listed in the installed distribution's file list (wherever pip put it, also with `pip install --user`); the environment's scripts directory, then the user scheme's; `PATH`. Its `--version` must equal the plugin's version, otherwise the plugin stops with an error. The absolute path goes into every worker's job script, so the environment must be on a file system the compute nodes see (on turso: under `/home` or `/wrk-vakka`, not a node-local directory).
 

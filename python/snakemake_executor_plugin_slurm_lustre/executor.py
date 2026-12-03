@@ -169,6 +169,12 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
         check_refusals(
             self.workflow.remote_execution_settings, self.workflow.storage_settings
         )
+        # Logged before the self-test, so that a self-test failure on an
+        # unexpected Snakemake names the version (review P11R1-5).
+        from snakemake import __version__ as snakemake_version
+
+        is_warning, message = snakemake_version_message(str(snakemake_version))
+        (self.logger.warning if is_warning else self.logger.info)(message)
         run_selftest(self.workflow)
         self.binary = locate_binary(settings.binary)
         self.status_interval = effective_status_interval(
@@ -194,10 +200,6 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
             info=self.logger.info,
             warning=self.logger.warning,
         )
-        from snakemake import __version__ as snakemake_version
-
-        is_warning, message = snakemake_version_message(str(snakemake_version))
-        (self.logger.warning if is_warning else self.logger.info)(message)
         self.engine = Engine(
             settings=self.settings,
             host=_Host(self),

@@ -2,6 +2,7 @@
 (P8: X1, A14, I2, D14 docs rows)."""
 
 import re
+import subprocess
 from dataclasses import MISSING, fields
 from pathlib import Path
 from typing import Any
@@ -432,15 +433,41 @@ FORK_PIN_FILES = (
     "docs/user-guide.md",
     "README.md",
 )
+#: Every reference to the fork's repository, with what follows it.
+FORK_REF = re.compile(r"github\.com/sebschmi/snakemake(\S*)")
+#: A short commit hash next to "commit" (the TSE profile's comment).
+SHORT_COMMIT = re.compile(r"commit ([0-9a-f]{7,40})\b")
 
 
 def test_snakemake_fork_pinned_to_one_commit() -> None:
     """P11: CI, the dev requirements and the docs install the same commit
-    of the fork (a full commit hash, not a branch)."""
+    of the fork (a full commit hash, not a branch); every reference to the
+    fork's repository anywhere in the repository carries that full pin,
+    and a short hash (the TSE profile's comment) is its prefix (review
+    P11R1-3)."""
     commits: dict[str, set[str]] = {}
     for name in FORK_PIN_FILES:
         commits[name] = set(FORK_PIN.findall((ROOT / name).read_text()))
     assert all(commits.values()), commits
     pins = set().union(*commits.values())
     assert len(pins) == 1, commits
-    assert all(len(pin) == 40 for pin in pins), pins
+    (pin,) = pins
+    assert len(pin) == 40, pin
+    tracked = subprocess.run(
+        ["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=False
+    )
+    names = tracked.stdout.split() if tracked.returncode == 0 else list(FORK_PIN_FILES)
+    for name in names:
+        path = ROOT / name
+        if not path.is_file() or path.suffix in {".png", ".gz", ".whl"}:
+            continue
+        try:
+            text = path.read_text()
+        except (UnicodeDecodeError, OSError):
+            continue
+        for rest in FORK_REF.findall(text):
+            assert rest.startswith(f".git@{pin}"), (name, rest)
+    profile = PROFILE.read_text()
+    shorts = SHORT_COMMIT.findall(profile)
+    assert shorts, "the TSE profile names the fork's commit"
+    assert all(pin.startswith(short) for short in shorts), shorts

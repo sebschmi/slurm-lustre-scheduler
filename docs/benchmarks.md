@@ -236,4 +236,4 @@ Packing quality under the cap (reviews P10R2-1 to P10R4-1, the reviewers' probes
 
 ## Reproducing
 
-All three Rust benches and both Python scripts run from a checkout with the wheel installed in the active environment (`maturin build --release && pip install dist/*.whl`); set `TMPDIR` to a scratch directory on a local disk. The Python sections are independent (`run()` in `bench/plugin_hot_paths.py` lists them); `--max-jobs 100000` skips the 1M-job sections (about 1 min instead of 9).
+All three Rust benches and both Python scripts run from a checkout with Sebastian's Snakemake fork and then the wheel installed in the active environment (first `pip install -r requirements-dev.txt`, which pins the fork, see the user guide, "Installation"; then `maturin build --release && pip install dist/*.whl`); the D14/D16 rows on stock Snakemake 9.27.1 used a stock install instead; set `TMPDIR` to a scratch directory on a local disk. The Python sections are independent (`run()` in `bench/plugin_hot_paths.py` lists them); `--max-jobs 100000` skips the 1M-job sections (about 1 min instead of 9).
