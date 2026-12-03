@@ -108,6 +108,8 @@ SCHEDULER_ATTRIBUTES: tuple[str, ...] = (
     "keepgoing",
     "_user_kill",
     "_executor_error",
+    # Quiet error reports of held jobs at a stop (P10).
+    "error_callback",
 )
 
 # Attributes of workflow.dag_settings read in the first status cycle (I2:

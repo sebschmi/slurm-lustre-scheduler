@@ -116,3 +116,28 @@ rule a:
     done = [i for i in range(8) if (wf.dir / f"res/{i}/a.txt").exists()]
     assert done == [0, 1, 2, 4, 5, 6, 7]
     assert peak_in_queue(wf.jobs()) <= 1
+
+
+def test_e2e_cap_stop_many_held_quietly(wf: Workflow) -> None:
+    """A stop with more than NOT_RUN_REPORTED (20) held jobs goes through
+    the quiet report path of the real executor host (review P10R1-4)."""
+    wf.write(
+        """
+rule all:
+    input: expand("res/{i}/a.txt", i=range(60))
+
+rule a:
+    output: "res/{i}/a.txt"
+    resources: runtime=1, mem_mb=100
+    shell: "sleep 2; test $(({wildcards.i} % 2)) = 1 && echo > {output}"
+"""
+    )
+    result = wf.run(
+        "--jobs",
+        "100000",
+        settings={"max-workers": 1, "max-tasks-per-worker": 2, "hold-time": 1},
+        timeout=300,
+    )
+    assert result.returncode != 0
+    assert "Not run: a job failed and --keep-going is not set" in result.output
+    assert "more held jobs were not run" in result.output

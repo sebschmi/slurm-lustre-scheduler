@@ -318,6 +318,25 @@ impl PackConfig {
                 .total_cmp(&items[a].order_key)
                 .then(a.cmp(&b))
         });
+        self.pack_order(items, &order, cores, max_tasks)
+    }
+
+    /// [`PackConfig::pack`] with the items taken in the caller's order
+    /// (P10: under the worker cap, oldest first, so that the first workers
+    /// hold the oldest tasks). The admission order within a worker is that
+    /// order too; every worker is simulated as it is handed out.
+    pub fn pack_in_order(&self, items: &[Item], cores: Cores, max_tasks: usize) -> Vec<Planned> {
+        let order: Vec<usize> = (0..items.len()).collect();
+        self.pack_order(items, &order, cores, max_tasks)
+    }
+
+    fn pack_order(
+        &self,
+        items: &[Item],
+        order: &[usize],
+        cores: Cores,
+        max_tasks: usize,
+    ) -> Vec<Planned> {
         let max_tasks = max_tasks.max(1);
         let target = self.makespan_target();
         let mut workers = Vec::new();

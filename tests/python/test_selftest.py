@@ -68,6 +68,9 @@ class FakeScheduler:
         self._user_kill = None
         self._executor_error = None
 
+    def error_callback(self, job: Any) -> None:
+        pass
+
 
 class FakeWorkflow:
     def __init__(
@@ -205,6 +208,7 @@ def test_scheduler_attributes() -> None:
         "keepgoing",
         "_user_kill",
         "_executor_error",
+        "error_callback",
     }
     with pytest.raises(WorkflowError, match=r"workflow\.scheduler\._errors"):
         fake_selftest(FakeWorkflow([], scheduler=object()))
@@ -267,7 +271,10 @@ def test_real_snakemake_rule_and_scheduler_attributes() -> None:
     assert "self.shellcmd" in inspect.getsource(Rule.__init__)
     init = inspect.getsource(JobScheduler.__init__)
     for name in SCHEDULER_ATTRIBUTES:
-        assert f"self.{name} =" in init, name
+        # A method (error_callback) or an attribute set in __init__.
+        assert callable(getattr(JobScheduler, name, None)) or (
+            f"self.{name} =" in init
+        ), name
 
 
 def test_dag_and_job_retry_attributes_are_checked() -> None:

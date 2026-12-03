@@ -1316,7 +1316,10 @@ proptest! {
         let mut rounds = 0;
         while !p.is_empty() {
             rounds += 1;
-            prop_assert!(rounds <= 4 * tasks.len() + 10, "not drained: {:?}", p.ids(HeldState::Held));
+            // A calibration sample that needs more workers than the cap
+            // waits up to hold_time + calibration_max_wait (P10R1-2).
+            let wait = ((s.hold_time_s + s.calibration_max_wait_s) / 40.0).ceil() as usize;
+            prop_assert!(rounds <= 4 * tasks.len() + 10 + wait, "not drained: {:?}", p.ids(HeldState::Held));
             now += 40.0;
             let out = p.pack_capped(now, &BUSY, false, Some(1), &R0);
             prop_assert!(out.workers.len() <= 1);
@@ -1326,5 +1329,48 @@ proptest! {
                 p.collected(&ids);
             }
         }
+    }
+}
+
+#[test]
+fn cap_old_small_tasks_go_first_in_a_full_worker() {
+    // P10R1-1: under the cap the pool is packed oldest first, so the old
+    // small tasks are in the first worker, and that worker is full (filled
+    // with younger big tasks), not a partial worker of the small ones.
+    let mut p = planner();
+    for n in 0..3 {
+        p.add(task(n, "small", 1), prediction(10.0, 100 * MIB));
+    }
+    let mut now = T0;
+    p.pack_capped(now, &BUSY, false, Some(0), &NO_CAL);
+    let mut next = 1000;
+    for round in 0..5 {
+        for _ in 0..40 {
+            p.add(task(next, "big", 1), prediction(1000.0, 100 * MIB));
+            next += 1;
+        }
+        now += 60.0;
+        let out = p.pack_capped(now, &BUSY, false, Some(1), &NO_CAL);
+        assert_eq!(out.workers.len(), 1);
+        let ids: Vec<TaskId> = out.workers[0]
+            .tasks
+            .iter()
+            .map(|t| t.task_id.clone())
+            .collect();
+        assert!(ids.len() >= 30, "round {round}: {} tasks", ids.len());
+        if round == 0 {
+            assert!((0..3).all(|n| ids.contains(&id(n))), "{ids:?}");
+        }
+        // Oldest first: no held task is older than a packed one.
+        let newest_packed = ids
+            .iter()
+            .map(|t| p.packable_since(t).unwrap_or(now))
+            .fold(f64::MIN, f64::max);
+        for held in p.ids(HeldState::Held) {
+            if let Some(since) = p.packable_since(&held) {
+                assert!(since >= newest_packed - 1e-9);
+            }
+        }
+        p.submitted(&ids);
     }
 }

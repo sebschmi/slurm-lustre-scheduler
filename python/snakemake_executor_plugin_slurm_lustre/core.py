@@ -42,6 +42,7 @@ from .conflicts import FORBIDDEN_LAYOUT_HINT, ConflictMap, JobDirs, local_confli
 from .coprocess import CrashCounter, PlanCrash, PlanError, PlanProcess
 from .formats import (
     MIB,
+    U32_MAX,
     AddReply,
     AddRequest,
     Batch,
@@ -652,7 +653,7 @@ class Engine:
             and not self.cancelled
             and held
         ):
-            self._pack_and_submit(inbox_quiet=drained == 0)
+            self._pack_and_submit(inbox_quiet=drained == 0, held=held)
             held = self._held_count()
         self._update_hold_episode(held)
         if self.plan is not None:
@@ -1759,12 +1760,14 @@ class Engine:
         adopted = self.recovery.active_workers() if self.recovery is not None else 0
         return own + adopted
 
-    def _pack_and_submit(self, inbox_quiet: bool) -> None:  # noqa: PLR0912
+    def _pack_and_submit(self, inbox_quiet: bool, held: int = 0) -> None:  # noqa: PLR0912
         now = self.now()
         running = self._running_summary()
         active = self.active_workers()
-        slots = max(0, self.raw.max_workers - active)
-        self._note_cap(active, slots, now)
+        # The setting is bounded (100000); clamped anyway, as the protocol
+        # field is a u32 (P10R1-3).
+        slots = min(max(0, self.raw.max_workers - active), U32_MAX)
+        self._note_cap(active, slots, now, held)
         reply = self._call(
             lambda i: PackRequest(
                 id=i,
@@ -2113,7 +2116,7 @@ class Engine:
             threads=rec.threads,
         )
 
-    def _note_cap(self, active: int, slots: int, now: float) -> None:
+    def _note_cap(self, active: int, slots: int, now: float, held: int) -> None:
         """Logs when the worker cap holds jobs back (P10): at the start of
         such a period and every CAP_LOG_INTERVAL_S while it lasts; and a
         warning when no worker has ended for CAP_STUCK_S at the cap."""
@@ -2142,7 +2145,7 @@ class Engine:
             self.host.info(
                 f"slurm-lustre: {active} workers are queued or running "
                 f"(max_workers {self.raw.max_workers}): holding "
-                f"{self._held_count()} jobs until a worker ends."
+                f"{held} jobs until a worker ends."
             )
         if (
             now - self.cap_progress_at >= CAP_STUCK_S

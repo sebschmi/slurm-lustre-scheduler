@@ -237,8 +237,9 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "cap the plugin keeps holding jobs and submits nothing; as workers end "
         "it submits the best packing of the oldest held jobs. This cap, not "
         "Snakemake's jobs, limits what runs on the cluster: set jobs very "
-        "high (P10).",
+        "high (P10). At most 100000.",
         minimum=1,
+        maximum=100_000,
     )
     hold_time: int = _setting(
         30,

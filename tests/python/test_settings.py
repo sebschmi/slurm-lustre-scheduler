@@ -380,3 +380,14 @@ def test_rule_names_are_checked_against_the_workflow() -> None:
     message = str(excinfo.value)
     assert "version_inputs: build" in message
     assert "input_wildcards" not in message
+
+
+@pytest.mark.parametrize("value", [0, -1, 100_001, 2**32])
+def test_max_workers_bounds(value: int) -> None:
+    """P10: the cap is never 0 (a deadlock), and never beyond what the
+    protocol's u32 carries (review P10R1-3)."""
+    with pytest.raises(WorkflowError, match="max_workers"):
+        parse_settings(ExecutorSettings(max_workers=value))
+    assert parse_settings(ExecutorSettings(max_workers=100_000)).raw.max_workers == (
+        100_000
+    )

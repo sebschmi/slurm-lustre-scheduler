@@ -2646,3 +2646,29 @@ def test_review_r7_3_oversized_blocker_releases_a_job_sent_blocked(
             r.engine.plan.kill()
         if r.engine.index is not None and r.engine.index.fd >= 0:
             r.engine.index.close()
+
+
+def test_adopted_worker_takes_a_slot_until_it_leaves(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
+    """P10 (review P10R1-4): a worker adopted by the real recovery path
+    counts against max_workers until it has left the queue."""
+    from test_core import jobs
+
+    a, _ = first_run_with_worker(tmp_path, rigs)
+    die(a)
+    b = second_run(tmp_path, rigs, a, max_workers=1)
+    b.engine.start()
+    assert len(b.engine.adopted_names) == 1
+    assert b.engine.active_workers() == 1
+    b.submit(*jobs(4, prefix="new"))
+    before = len([c for c in b.cluster.calls if c[0] == "sbatch"])
+    b.cycle(advance=100.0)
+    b.cycle(advance=100.0)
+    assert len([c for c in b.cluster.calls if c[0] == "sbatch"]) == before
+    for job in b.cluster.jobs.values():
+        job["state"] = "DONE"
+    b.cycle(advance=100.0)
+    b.cycle(advance=100.0)
+    assert b.engine.active_workers() <= 1
+    assert len([c for c in b.cluster.calls if c[0] == "sbatch"]) == before + 1

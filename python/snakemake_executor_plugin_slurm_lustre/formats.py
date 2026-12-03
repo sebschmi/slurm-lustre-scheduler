@@ -1627,6 +1627,10 @@ class PackRequest(_Request):
 
     def validate(self) -> None:
         _seconds("now", self.now)
+        if self.max_new_workers is not None and not (
+            0 <= self.max_new_workers <= U32_MAX
+        ):
+            raise ValueError(f"max_new_workers {self.max_new_workers} out of range")
 
 
 @dataclass(frozen=True, kw_only=True)

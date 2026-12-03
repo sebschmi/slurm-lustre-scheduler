@@ -15,7 +15,7 @@ Plan §7 asks for benchmarks of the hot paths: fit, predict, pack, conflict chec
 | conflict check, per job (TSE layout, up to 1M jobs in the map) | (none) | add 9–17 µs, remove 3–4 µs (P9; P8: 29–155 / 2.5–59 µs) | fine (G9 closed in P9) |
 | conflict check, forbidden layout (all jobs share one dir) | (none) | linear: 8000 jobs in flight 0.07 s to add (P9; P8: 42 s, quadratic) | fine (G3 closed in P9; the jobs still run one after another) |
 | manifest parsing (2000-task worker) | (none) | 127 ms per worker = 63 µs per task | fine |
-| worker cap (P10, D16): `pack` with 1M held tasks | (none) | at the cap 0.2 s, with one free slot 0.4 s (before P10's change: classification alone 0.7 s, full pack 3.2 s) | fine |
+| worker cap (P10, D16): `pack` with 1M held tasks | (none) | at the cap 0.2 s, with one free slot 0.6 s (before P10's change: classification alone 0.7 s, full pack 3.2 s) | fine |
 | memory per held job (P10, D16) | (none) | the plugin ~9.8 KB per TSE-shaped held job (100k and 1M), `plan --serve` ~1.6–2.1 KB per held task | flagged: ~12 KB per held job on top of Snakemake's ~20 KB |
 | main-process throughput (D14) | measured in the pilot | with the TSE profile's greedy selector: remote jobs 99 / 51 / ~12 jobs/s at 20k / 40k / 100k jobs (Snakemake's hand-over cost per cycle grows with the ready jobs); with `--scheduler-subsample 4000`: 171 / 155 / 39 jobs/s; ILP for comparison: 308 / 265 / 118 jobs/s; P9 saves 0.65–1.05 ms of Snakemake CPU per remote job (ILP −15 to −22 %, greedy −3 to −8 %); one aggregate job with N inputs: 22 / 97 / 535 s (quadratic in N, Snakemake) | gap G2; pilot S5 |
 
@@ -196,10 +196,10 @@ P10 moves the job limit into the plugin: Snakemake's `jobs:` is set so high that
 | held tasks | add | pack, no cap (rule 1, everything) | pack at the cap (`max_new_workers` 0) | pack with one free slot |
 |---|---|---|---|---|
 | 50,000 | 43 ms | 94 ms | 9 ms (final) | 31 ms (final) |
-| 100,000 | 81–96 ms | 210–232 ms | 57 → 20 ms | 238 → 40 ms |
-| 1,000,000 | 0.80–0.85 s | 2.9–3.2 s | 684 → 202 ms | 3507 → 398 ms |
+| 100,000 | 81–96 ms | 210–232 ms | 57 → 22 ms | 238 → 55 ms |
+| 1,000,000 | 0.80–0.85 s | 2.9–3.2 s | 684 → 215 ms | 3507 → 606 ms |
 
-(Arrows: the first capped version, which packed every held task and classified with a map of cloned ids, then the final one: classification without per-task allocations, and with a cap only the oldest `slots × max_tasks_per_worker` tasks packed.) At the cap a `pack` runs every status cycle (5 s): 0.2 s at 10⁶ held tasks is ~4 % of `plan --serve`'s time, and the status thread waits for it on a pipe (the GIL is free). A `pack` with a free slot runs at most once per Slurm poll (a slot frees when a poll sees a worker gone).
+(Arrows: the first capped version, which packed every held task and classified with a map of cloned ids, then the final one: classification without per-task allocations, with a cap only the oldest `slots × max_tasks_per_worker` tasks packed, and that pool packed again oldest first when it gives more workers than slots, review P10R1-1.) At the cap a `pack` runs every status cycle (5 s): 0.2 s at 10⁶ held tasks is ~4 % of `plan --serve`'s time, and the status thread waits for it on a pipe (the GIL is free). A `pack` with a free slot runs at most once per Slurm poll (a slot frees when a poll sees a worker gone).
 
 **Memory per held job.** The plugin's structures per held job, TSE-shaped (its ~560-character leaf paths and command; `bench/plugin_hot_paths.py`, section `held-jobs-memory`, tracemalloc): **9.85 KB at 100,000 and 9.74 KB at 1,000,000 held jobs** (9.7 GB per million), of which ~6.9 KB is the job record (command, outputs, inputs, features; mostly TSE's long paths) and ~3 KB the registry entry, the conflict map and the end-of-run dir sets; entering a job costs ~260 µs. `plan --serve` (TSE-shaped features, `add` only): RSS 206 MB at 100,000 held tasks (2.1 KB per task), 1.5 GB at 1,000,000 (1.6 KB per task). Snakemake's own memory is ~18–20 KB per job of the DAG (D14), handed over or not. So a run with 10⁶ jobs all held at once needs ~20 + 10 + 2 GB on the login node (31 GB on turso): run such workflows per target.
 
