@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sls-schema",
+    "crates/sls-admission",
+    "crates/sls-worker",
+    "crates/sls-predict",
+    "crates/sls-pack",
+    "crates/slurm-lustre-scheduler",
+]
+
+[workspace.package]
+# The single source of the version: maturin takes the Python package version
+# from the binary crate, which inherits it from here.
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/sebschmi/slurm-lustre-scheduler"
+license = "BSD-2-Clause"
+
+[workspace.dependencies]
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
+schemars = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+# Float formatting must stay as the Python mirror reproduces it; the
+# fixture schemas/fixtures/floats.txt checks it on every update (Cargo.lock
+# pins the exact version).
+serde_json = "1.0.154"
+tempfile = "3"
+sls-schema = { path = "crates/sls-schema" }
+sls-admission = { path = "crates/sls-admission" }
+sls-worker = { path = "crates/sls-worker" }
+sls-predict = { path = "crates/sls-predict" }
+sls-pack = { path = "crates/sls-pack" }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

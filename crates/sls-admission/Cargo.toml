@@ -1,0 +1,15 @@
+[package]
+name = "sls-admission"
+description = "The task admission rule shared by the worker and the packing simulation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+sls-schema.workspace = true
+
+[lints]
+workspace = true

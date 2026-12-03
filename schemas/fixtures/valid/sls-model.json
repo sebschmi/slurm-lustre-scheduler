@@ -1,0 +1,1 @@
+{"format":"sls-model","version":1,"rule":"align","fitted_at":1764599412.25,"n_records":1234,"model_token":"align:1234:7","model":{"blocks":{"k":[0.125,-0.25]},"mu":[5.5,21.0],"sigma2":[0.0625,0.03125],"sweeps":50}}

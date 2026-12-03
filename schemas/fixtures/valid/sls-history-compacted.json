@@ -1,0 +1,1 @@
+{"format":"sls-history-compacted","version":1,"rule":"align","files":["compacted-20261201T143005Z-0123456789abcdef.jsonl"],"obsolete":["compacted-20261130T080000Z-fedcba9876543210.jsonl"],"written_at":1764599410.25,"written_by":"20261201T143005Z-0123456789abcdef"}

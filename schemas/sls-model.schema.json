@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "`history/<rule>/model.json`: the last fitted model of a rule, written\nafter each completed fit. The `model` object belongs to `sls-predict`\n(P4) and is not checked here beyond being an object (its keys are\nwritten sorted).",
+  "properties": {
+    "fitted_at": {
+      "format": "double",
+      "type": "number"
+    },
+    "format": {
+      "const": "sls-model",
+      "type": "string"
+    },
+    "model": {
+      "additionalProperties": true,
+      "type": "object"
+    },
+    "model_token": {
+      "description": "Opaque; compared only for inequality.",
+      "type": "string"
+    },
+    "n_records": {
+      "description": "The number of records the fit used.",
+      "format": "uint64",
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "rule": {
+      "type": "string"
+    },
+    "version": {
+      "const": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "format",
+    "version",
+    "rule",
+    "fitted_at",
+    "n_records",
+    "model_token",
+    "model"
+  ],
+  "title": "sls-model: history/<rule>/model.json",
+  "type": "object"
+}

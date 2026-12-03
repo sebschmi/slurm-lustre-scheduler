@@ -1,0 +1,9 @@
+# Development and CI tools (the plugin's own dependencies are in pyproject.toml).
+snakemake==9.27.1
+maturin==1.16.0
+ruff==0.17.6
+mypy==2.4.1
+pytest==9.2.0
+# Tests only: validates the golden fixtures against the generated JSON Schemas
+# (also a dependency of Snakemake).
+jsonschema==4.26.0

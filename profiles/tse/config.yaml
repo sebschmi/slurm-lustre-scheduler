@@ -1,0 +1,143 @@
+# Example profile: the TSE pipeline (template-switch-experiments) on turso
+# with the slurm-lustre executor. Explained in docs/user-guide.md
+# ("Example: the TSE profile"). Use it instead of TSE's config/turso profile:
+#   snakemake --profile /path/to/slurm-lustre-scheduler/profiles/tse
+# (or copy it next to the Snakefile). Adjust `config:` to your data dir.
+#
+# Not used any more, because the plugin ignores them (with one warning):
+# slurm_extra, slurm-requeue, constraint, clusters, slurm_partition. Workers
+# always get --constraint="ukko&c" (setting slurm-lustre-constraint),
+# --no-requeue and their own --signal.
+#
+# TSE change still needed (Q6): rule compare_ts is a `run:` rule, so each of
+# its ~5,800 jobs runs an inner Snakemake in its own Slurm job. Make it a
+# local rule (`localrules: compare_ts`, then also `compare_ts:local_slots=1`
+# under set-resources below) or turn it into a `shell:` rule; Sebastian's call.
+
+executor: slurm-lustre
+software-deployment-method: "conda"
+
+# Required: a restart after a crash or kill of this Snakemake process must
+# recover the workers it left behind (docs/recovery.md). After a SIGKILL or a
+# lost session: first make sure the old Snakemake process is gone
+# (`pgrep -u $USER -af snakemake` on its login node), then run
+# `snakemake --unlock` (same profile) and restart; never use --nolock for this
+# (docs/user-guide.md, "Restarts and recovery").
+rerun-incomplete: true
+
+# Snakemake counts every job it handed to the plugin (held, queued or
+# running) against `jobs`, and at that limit its scheduler loop spins and
+# starves the plugin's status thread: the run can stall for many minutes
+# (D14). So `jobs` is set so high that it is never reached: Snakemake hands
+# over every ready job, and the plugin holds them and caps its Slurm jobs
+# with slurm-lustre-max-workers below (P10). Held jobs cost memory on the
+# login node: Snakemake ~20 KB per job of the DAG anyway, the plugin ~10 KB
+# per held TSE job, `plan --serve` ~2 KB (docs/benchmarks.md, D16).
+jobs: 10000000
+# Snakemake hands over at most 100 jobs per second by default; raise it so
+# the plugin sees enough ready jobs to fill workers (D12). The pilot measures
+# how fast the main process really is (D14).
+max-jobs-per-timespan: "2000/1s"
+# With a remote executor Snakemake does not limit remote jobs by cores; `cores`
+# only sizes the local executor's thread pool (cores + 5 threads; without
+# `cores`, 5), so it must not cap the local jobs below the caps that follow.
+cores: 100000
+# Local rules run on the login node (4 cores, 31 GB, shared with Snakemake
+# and plan --serve); `jobs` above (very high) does not cap them. Two caps,
+# so that the profile is right with both Snakemake versions:
+# - `local-cores: 2` is the cap of Sebastian's Snakemake fork (9.27.2+sls1,
+#   docs/user-guide.md, "Installation"), which applies it to local jobs in
+#   remote mode. Stock Snakemake 9.27 parses it but never reads it.
+# - `local_slots` is the cap that works with stock Snakemake 9.27: a resource
+#   of its own, at most 2 local jobs at a time (every TSE local rule takes one
+#   `local_slots`; remote jobs take none). With the fork it is redundant
+#   (also 2) and harmless.
+# The stock cap has a cost: while more local jobs are ready than slots, stock
+# Snakemake's scheduler loop spins at 100 % CPU and local jobs pass at only
+# ~10/s, which also slows the remote jobs (status thread starved); the
+# fork's scheduler returns early when no ready job fits, which avoids it. TSE's tsalign_statistics_files (~48,000 per build) makes
+# such a backlog. Sebastian's decision (2026-12-03): keep the local_slots cap
+# and TSE's rules as they are (docs/user-guide.md, "Cap the local jobs").
+# A rule made local later (e.g. compare_ts, tsverify) must be added here too.
+local-cores: 2
+resources:
+  - local_slots=2
+set-resources:
+  - report_all:local_slots=1
+  - report_ari_email:local_slots=1
+  - report_heli_email:local_slots=1
+  - report_preliminary_bench:local_slots=1
+  - report_bench:local_slots=1
+  - report_test:local_slots=1
+  - test_tschainalign:local_slots=1
+  - copy_show_svg:local_slots=1
+  - copy_show_png:local_slots=1
+  - tsalign_ari_window:local_slots=1
+  - tsalign_heli_window:local_slots=1
+  - tsalign_statistics_files:local_slots=1
+  - fpa_filter:local_slots=1
+  - fpa_extract_ts:local_slots=1
+  - fpa_combine_statistics:local_slots=1
+  - generate_named_sequence_pair:local_slots=1
+  - create_human_ngram_model:local_slots=1
+  - download_reference_genome:local_slots=1
+  - download_tsalign:local_slots=1
+  - download_tsgen:local_slots=1
+  - download_tsstat:local_slots=1
+  - download_tsverify:local_slots=1
+  - download_fpa:local_slots=1
+# Lustre is coherent across nodes, and outputs are checked only after the
+# worker left squeue: a short wait suffices (a missing output fails after it).
+latency-wait: 30
+# If the pilot shows that the per-job metadata writes of the main process are
+# the bottleneck (D14), drop them (rerun triggers on params/code changes are
+# then lost; TSE's binary is an input, so code changes still rerun):
+# drop-metadata: true
+
+# Cold-start resources for rules that declare none (the plugin learns the
+# real ones; the declared values are the first kill limits).
+default-resources:
+  - runtime=60
+  - mem_mb=100
+
+printshellcmds: false
+keep-going: false
+# Greedy: the ILP selector writes solver files into TMPDIR every selection
+# cycle (TSE: "ILP creates files in bad locations"). Greedy's cost per
+# selection cycle grows with the number of ready jobs (locally 51 jobs/s with
+# 40,000 ready); the subsample bounds it (155 jobs/s; it ignores rule
+# priorities, which TSE does not use). See the guide, "Running a workflow" and
+# "Workflow size".
+scheduler: "greedy"
+scheduler-subsample: 4000
+config: "datadir=/home/sebschmi/git/tsalign/data"
+shadow-prefix: "/home/sebschmi/git/tsalign/shadow"
+
+# --- slurm-lustre settings (see docs/user-guide.md for all of them) --------
+# Per-rule settings are ONE quoted string 'rule:a,b;rule2:c' (never a YAML
+# mapping, which Snakemake drops), an empty value is `none`.
+#
+# The input of a run: the test sequence pair it aligns.
+slurm-lustre-input-wildcards: "tsalign:test_sequence_name,length,seed;fpa_scan:test_sequence_name,length,seed;tsverify:test_sequence_name,length,seed;tsshow:test_sequence_name,length,seed"
+# The code version of a run: the hash of the binary it runs (TSE rebuilds the
+# binaries as rule outputs; the shell templates rarely change).
+slurm-lustre-version-inputs: "tsalign:binary;tsalign_preprocess:binary;fpa_scan:binary;tsverify:binary;tsshow:binary;generate_sequence_pair:binary"
+# A new tsalign version changes runtimes differently per alignment method
+# (as in the evaluation).
+slurm-lustre-version-factor-by: "tsalign:alignment_method"
+# At most 150 of this run's Slurm jobs (workers, fallback jobs, long runs,
+# calibration samples) queued or running at once. turso's ukko nodes (16 x
+# 128 cores, `ukko&c`) hold 128 default workers of 16 cores; 150 keeps ~20 %
+# more queued, so a freed node is filled at once, and it stays below the 200
+# Slurm jobs that TSE's own profile (`jobs: 200`, one Slurm job per job)
+# allowed. At the cap the plugin holds the jobs; as workers end it submits
+# full workers packed from the oldest held jobs.
+slurm-lustre-max-workers: 150
+# The defaults fit turso; listed here as the knobs most likely to be tuned
+# after the pilot.
+slurm-lustre-hold-time: 30
+slurm-lustre-target-worker-time: 3600
+slurm-lustre-worker-cores: 16
+slurm-lustre-worker-mem-gib: 64
+slurm-lustre-calibration-runs: 20
+slurm-lustre-keep-worker-dirs: "failed"

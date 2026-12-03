@@ -1,0 +1,24 @@
+[package]
+name = "sls-pack"
+description = "Holding decision, packing of tasks into workers, walltime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+sls-admission.workspace = true
+sls-schema.workspace = true
+
+[dev-dependencies]
+sls-predict.workspace = true
+proptest = { version = "1.5", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "pack"
+harness = false

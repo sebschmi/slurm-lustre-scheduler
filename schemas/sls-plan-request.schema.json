@@ -1,0 +1,912 @@
+{
+  "$defs": {
+    "CalibrationGroup": {
+      "additionalProperties": false,
+      "description": "Rule 5: the calibration state of one (rule, version, factor group).",
+      "properties": {
+        "factor_group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outstanding": {
+          "description": "The sampled tasks not collected yet (see the `collected` request).",
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "sample": {
+          "description": "The sampled tasks.",
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        },
+        "started_at": {
+          "description": "When the sample was drawn (Unix seconds).",
+          "format": "double",
+          "type": "number"
+        },
+        "state": {
+          "$ref": "#/$defs/CalibrationState"
+        },
+        "version_hash": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "rule",
+        "version_hash",
+        "state",
+        "sample",
+        "outstanding",
+        "started_at"
+      ],
+      "type": "object"
+    },
+    "CalibrationState": {
+      "oneOf": [
+        {
+          "const": "sampling",
+          "description": "The sample runs; the rest of the group waits.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "The sample was collected or `calibration_max_wait` passed.",
+          "type": "string"
+        }
+      ]
+    },
+    "ColdStartResources": {
+      "additionalProperties": false,
+      "description": "The job's own resources (`runtime`, `mem_mb`), if it declares them.",
+      "properties": {
+        "mem_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "runtime_s": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "Features": {
+      "additionalProperties": false,
+      "description": "What the model predicts from (plan §5.1, §5.2).",
+      "properties": {
+        "factor_group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "params": {
+          "description": "The params as (name, value) strings.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "resources": {
+          "$ref": "#/$defs/ColdStartResources",
+          "description": "Snakemake's resources of the job, used for cold-start predictions."
+        },
+        "rule": {
+          "type": "string"
+        },
+        "threads": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version_first_seen": {
+          "description": "When the version was first seen (Unix seconds).",
+          "format": "double",
+          "type": "number"
+        },
+        "version_hash": {
+          "type": "string"
+        },
+        "wildcards": {
+          "description": "The non-input wildcards, in rule order, as (name, value).",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "rule",
+        "version_hash",
+        "version_first_seen",
+        "wildcards",
+        "params",
+        "threads",
+        "resources"
+      ],
+      "type": "object"
+    },
+    "HeldState": {
+      "description": "Where a task is in the co-process.",
+      "oneOf": [
+        {
+          "enum": [
+            "held"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "submitting",
+          "description": "Returned by `pack`, not yet confirmed by `submitted` (T11).",
+          "type": "string"
+        }
+      ]
+    },
+    "HistoryOutcome": {
+      "description": "The outcome of a run as the history records it.",
+      "enum": [
+        "ok",
+        "time_limit",
+        "mem_limit",
+        "oom_killed",
+        "interrupted",
+        "error"
+      ],
+      "type": "string"
+    },
+    "HistoryRecord": {
+      "additionalProperties": false,
+      "description": "One observation: a line of `history/<rule>/<run-id>.jsonl` or of a\ncompacted file. Every record carries `format` and `version`, so files\ncan be merged by concatenation. Readers deduplicate on\n(`run_id`, `worker`, `task_id`).",
+      "properties": {
+        "at": {
+          "description": "When the record was written (Unix seconds).",
+          "format": "double",
+          "type": "number"
+        },
+        "attempt": {
+          "description": "Snakemake's attempt (≥ 1).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "factor_group": {
+          "description": "`version_factor_by`; absent: one group per version.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "const": "sls-history",
+          "type": "string"
+        },
+        "host": {
+          "description": "The node the worker ran on.",
+          "type": "string"
+        },
+        "input_key": {
+          "description": "The input key (`input_wildcards`); absent if the rule has none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mem_limit_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "outcome": {
+          "$ref": "#/$defs/HistoryOutcome"
+        },
+        "overhead_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "params": {
+          "description": "The params, as (name, value) strings.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "peak_rss_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rule": {
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "description": "The run the worker belongs to (equal to the worker name's run)."
+        },
+        "slurm_job_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SlurmJobId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "threads": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "time_limit_s": {
+          "description": "The limits the run had.",
+          "format": "double",
+          "type": "number"
+        },
+        "version": {
+          "const": 1,
+          "type": "integer"
+        },
+        "version_first_seen": {
+          "description": "When this version was first seen (Unix seconds); orders versions.",
+          "format": "double",
+          "type": "number"
+        },
+        "version_hash": {
+          "description": "The rule's code version (`version_inputs`, plan §5.2).",
+          "type": "string"
+        },
+        "wall_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "wildcards": {
+          "description": "The non-input wildcards, in rule order, as (name, value).",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "worker": {
+          "$ref": "#/$defs/WorkerName"
+        }
+      },
+      "required": [
+        "format",
+        "version",
+        "at",
+        "run_id",
+        "worker",
+        "task_id",
+        "rule",
+        "version_hash",
+        "version_first_seen",
+        "wildcards",
+        "params",
+        "threads",
+        "attempt",
+        "outcome",
+        "wall_s",
+        "overhead_s",
+        "peak_rss_bytes",
+        "time_limit_s",
+        "mem_limit_bytes",
+        "host"
+      ],
+      "title": "sls-history: one history record",
+      "type": "object"
+    },
+    "Limits": {
+      "additionalProperties": false,
+      "description": "Escalated kill limits (plan §5.4); each is absent if not escalated.",
+      "properties": {
+        "mem_exceeded_bytes": {
+          "description": "Likewise for memory: max(the limit it hit, its peak).",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mem_limit_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "time_exceeded_s": {
+          "description": "The bound the run is known to exceed after its last time-limit hit:\nmax(the limit it hit, its wall time). Raises the planned time.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "time_limit_s": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PlanTask": {
+      "additionalProperties": false,
+      "description": "A task as `add` hands it to the co-process.",
+      "properties": {
+        "escalated": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Limits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "features": {
+          "$ref": "#/$defs/Features"
+        },
+        "flags": {
+          "$ref": "#/$defs/TaskFlags"
+        },
+        "not_before": {
+          "description": "Not packable before this time (Unix seconds).",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "packable_since": {
+          "description": "When the task became packable (Unix seconds), if it is.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/HeldState",
+          "description": "`submitting` only when replaying after a co-process restart."
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "task_id",
+        "state",
+        "features",
+        "flags"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
+      "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
+      "type": "string"
+    },
+    "RunningSummary": {
+      "additionalProperties": false,
+      "description": "The plugin's workers that may still produce results (rule 3).",
+      "properties": {
+        "pending": {
+          "description": "Submitted and pending in Slurm.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "running": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pending",
+        "running"
+      ],
+      "type": "object"
+    },
+    "SlurmJobId": {
+      "description": "Slurm job id (decimal)",
+      "pattern": "^(0|[1-9][0-9]*)$",
+      "type": "string"
+    },
+    "TaskFlags": {
+      "additionalProperties": false,
+      "description": "Flags of a held task, kept by the plugin.",
+      "properties": {
+        "blocked": {
+          "description": "Blocked by a conflict (plan §4.3): not packable.",
+          "type": "boolean"
+        },
+        "fallback": {
+          "description": "A fallback task: one per worker (Q6).",
+          "type": "boolean"
+        },
+        "own_worker": {
+          "description": "Interrupted twice: its own worker, sized to its kill limit.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "blocked",
+        "fallback",
+        "own_worker"
+      ],
+      "type": "object"
+    },
+    "TaskId": {
+      "description": "task id (<snakemake jobid>-<try>, try >= 1)",
+      "pattern": "^(0|[1-9][0-9]*)-[1-9][0-9]*$",
+      "type": "string"
+    },
+    "WorkerName": {
+      "description": "worker name (sls-<run-id>-<seq>)",
+      "pattern": "^sls-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}-(0|[1-9][0-9]*)$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "A request line after `hello` (plugin → `plan --serve`).",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "description": "New held tasks (or the replay of held and submitting tasks).",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "add",
+          "type": "string"
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/PlanTask"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "tasks"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Replaces the flags, `not_before` and escalated limits of a task.",
+      "properties": {
+        "escalated": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Limits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "flags": {
+          "$ref": "#/$defs/TaskFlags"
+        },
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "not_before": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "op": {
+          "const": "update",
+          "type": "string"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "task_id",
+        "flags"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Forget tasks.",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "remove",
+          "type": "string"
+        },
+        "task_ids": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "task_ids"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Clears the `blocked` flag of many held tasks at once (a released\nconflict); unknown ids are ignored. One line instead of one\n`update` per task (P7 review P7R4-2).",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "unblock",
+          "type": "string"
+        },
+        "task_ids": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "task_ids"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "New observations; the refit runs asynchronously.",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "observe",
+          "type": "string"
+        },
+        "records": {
+          "items": {
+            "$ref": "#/$defs/HistoryRecord"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "records"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Replays the calibration state after a co-process restart.",
+      "properties": {
+        "groups": {
+          "items": {
+            "$ref": "#/$defs/CalibrationGroup"
+          },
+          "type": "array"
+        },
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "calibration",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "groups"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The holding decision and packing.",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "inbox_quiet": {
+          "description": "No new jobs arrived from Snakemake (rule 3).",
+          "type": "boolean"
+        },
+        "max_new_workers": {
+          "description": "At most this many workers may be returned (the plugin's\n`max_workers` minus its workers queued or running, P10). Absent:\nno limit. With 0 no worker is packed and no calibration sample\nis drawn; ages and calibrations still advance.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "now": {
+          "format": "double",
+          "type": "number"
+        },
+        "op": {
+          "const": "pack",
+          "type": "string"
+        },
+        "running": {
+          "$ref": "#/$defs/RunningSummary"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "now",
+        "running",
+        "inbox_quiet"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "These tasks' workers were submitted: they are done.",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "submitted",
+          "type": "string"
+        },
+        "task_ids": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "task_ids"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "These tasks were collected (whatever their outcome); rule 5 counts\ncollected sample tasks. Sent for every collected task of this run\nonly: orphans of dead runs are reported through `observe`, because\ntask ids are not unique across runs.",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "collected",
+          "type": "string"
+        },
+        "task_ids": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "task_ids"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "Back to held (the worker was abandoned).",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "not_before": {
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "op": {
+          "const": "release",
+          "type": "string"
+        },
+        "task_ids": {
+          "items": {
+            "$ref": "#/$defs/TaskId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "task_ids"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "A prediction outside the held set.",
+      "properties": {
+        "escalated": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Limits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "features": {
+          "$ref": "#/$defs/Features"
+        },
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "predict",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "features"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "shutdown",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "id"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "sls-plan-request: a request line after hello"
+}

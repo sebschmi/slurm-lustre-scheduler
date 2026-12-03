@@ -1,0 +1,422 @@
+{
+  "$defs": {
+    "NotStartedReason": {
+      "description": "Why a task was not started.",
+      "oneOf": [
+        {
+          "const": "does_not_fit",
+          "description": "It can never fit the worker's cores or memory.",
+          "type": "string"
+        },
+        {
+          "const": "walltime",
+          "description": "Not enough walltime left for its planned time.",
+          "type": "string"
+        },
+        {
+          "const": "stopping",
+          "description": "The worker stopped admitting (USR1, term lead or SIGTERM).",
+          "type": "string"
+        }
+      ]
+    },
+    "Outcome": {
+      "description": "How a task ended (plan §3.3 step 7).",
+      "oneOf": [
+        {
+          "const": "ok",
+          "description": "Exit status 0.",
+          "type": "string"
+        },
+        {
+          "const": "time_limit",
+          "description": "The worker killed the task at its time limit.",
+          "type": "string"
+        },
+        {
+          "const": "mem_limit",
+          "description": "The worker killed the task at its memory limit.",
+          "type": "string"
+        },
+        {
+          "const": "oom_killed",
+          "description": "The kernel's OOM killer killed it (memory.events oom_kill rose).",
+          "type": "string"
+        },
+        {
+          "const": "interrupted",
+          "description": "The worker was terminating, or a non-zero exit was followed by a\nSIGTERM to the worker within 2 s.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Any other failure.",
+          "type": "string"
+        },
+        {
+          "const": "error_sigkill",
+          "description": "Killed by a SIGKILL the worker did not send, without an OOM kill.",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskId": {
+      "description": "task id (<snakemake jobid>-<try>, try >= 1)",
+      "pattern": "^(0|[1-9][0-9]*)-[1-9][0-9]*$",
+      "type": "string"
+    },
+    "WorkerDoneReason": {
+      "description": "Why the worker stopped.",
+      "oneOf": [
+        {
+          "const": "completed",
+          "description": "Every task finished or was not started.",
+          "type": "string"
+        },
+        {
+          "const": "term_lead",
+          "description": "It reached walltime − term_lead and interrupted its tasks.",
+          "type": "string"
+        },
+        {
+          "const": "sigterm",
+          "description": "It received SIGTERM.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "An event line after the header.",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "description": "The task was spawned.",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "started",
+          "type": "string"
+        },
+        "pid": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "event",
+        "task_id",
+        "at",
+        "pid"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The task ended. `exit_code` for a normal exit, `signal` for a death\nby signal, neither if it never ran (e.g. its preparation failed).",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "cpu_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "finished",
+          "type": "string"
+        },
+        "exit_code": {
+          "format": "int32",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "maxrss_bytes": {
+          "description": "The largest `ru_maxrss` of the task's processes the worker reaped\n(its main process includes its waited-for descendants): resident\nmemory including file pages, of one process. Not sampled, so\nalso known for short tasks.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "outcome": {
+          "$ref": "#/$defs/Outcome"
+        },
+        "output_complete": {
+          "description": "The extents cover all of the task's output. `false` only if the\nline had to be written before its output was flushed (a hard\ndeadline, a SIGTERM, a pipe held open by an escaped process);\nthe listed extents are exact either way.",
+          "type": "boolean"
+        },
+        "overhead_s": {
+          "description": "Preparation time (deleting old outputs, creating dirs), not part\nof `wall_s`.",
+          "format": "double",
+          "type": "number"
+        },
+        "peak_rss_bytes": {
+          "description": "The sampled peak of an estimate of the memory the worker enforces\nthe limit on: the proportional `Pss_Anon + Pss_Shmem + SwapPss`\nsum of the last read plus the growth of the status sum\n`RssAnon + RssShmem + VmSwap` since then (never above the status\nsum; the status sum before any read). 0 if the task ended before\nthe first sample.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signal": {
+          "format": "int32",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "started_at": {
+          "description": "When the task was spawned (Unix seconds), derived as\n`at − wall_s` (`wall_s` from a monotonic clock).",
+          "format": "double",
+          "type": "number"
+        },
+        "stderr_extents": {
+          "description": "Likewise in `output.err`.",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "stdout_extents": {
+          "description": "Where the task's stdout is in the worker's `output.out`:\n`[offset, length]` pairs, ascending, adjacent ones merged\n(Q8 (ii)).",
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "wall_s": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "event",
+        "task_id",
+        "at",
+        "started_at",
+        "outcome",
+        "wall_s",
+        "cpu_s",
+        "peak_rss_bytes",
+        "overhead_s",
+        "stdout_extents",
+        "stderr_extents",
+        "output_complete"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The task was never started.",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "not_started",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/NotStartedReason"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "event",
+        "task_id",
+        "at",
+        "reason"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The task was running when the worker began to terminate; the\nmeasurements so far.",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "cpu_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "interrupted",
+          "type": "string"
+        },
+        "maxrss_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "output_complete": {
+          "description": "Always `false` for a running task's measurements so far, unless\nits output ended already.",
+          "type": "boolean"
+        },
+        "overhead_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "peak_rss_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_at": {
+          "format": "double",
+          "type": "number"
+        },
+        "stderr_extents": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "stdout_extents": {
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "format": "uint64",
+                "maximum": 18446744073709551615,
+                "minimum": 0,
+                "type": "integer"
+              }
+            ],
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "wall_s": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "event",
+        "task_id",
+        "at",
+        "started_at",
+        "wall_s",
+        "cpu_s",
+        "peak_rss_bytes",
+        "overhead_s",
+        "stdout_extents",
+        "stderr_extents",
+        "output_complete"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The worker is done (the last line of a complete manifest).",
+      "properties": {
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "event": {
+          "const": "worker_done",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/WorkerDoneReason"
+        }
+      },
+      "required": [
+        "event",
+        "at",
+        "reason"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "sls-manifest: event line of manifest.jsonl"
+}

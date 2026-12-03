@@ -1,0 +1,94 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "snakemake-executor-plugin-slurm-lustre"
+description = "Snakemake executor plugin that runs many small jobs in few Slurm jobs, gentle on Lustre and slurmdbd"
+readme = "README.md"
+requires-python = ">=3.11"
+# The version comes from the Rust workspace (Cargo.toml), so the plugin and
+# the binary in the same wheel always have the same version.
+dynamic = ["version"]
+license = "BSD-2-Clause"
+license-files = ["LICENSE"]
+keywords = ["snakemake", "plugin", "executor", "slurm", "lustre", "cluster"]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "snakemake-interface-executor-plugins>=9.4,<10",
+    "snakemake-interface-common>=1.20,<2",
+    # Unlike most executor plugins, this one relies on internals of Snakemake's
+    # Job, Rule and scheduler objects (checked by a start-up self-test), so it
+    # pins the Snakemake versions it was tested with.
+    "snakemake>=9.27,<10",
+    "packaging>=24",
+]
+
+[project.urls]
+Repository = "https://github.com/sebschmi/slurm-lustre-scheduler"
+
+[tool.maturin]
+# One wheel: the Python package plus the Rust binary as a script
+# (installed into the environment's scripts directory).
+bindings = "bin"
+manifest-path = "crates/slurm-lustre-scheduler/Cargo.toml"
+python-source = "python"
+module-name = "snakemake_executor_plugin_slurm_lustre"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
+src = ["python", "tests/python", "tests/e2e"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF", "PT", "PL"]
+ignore = [
+    "PLR2004", # magic values in comparisons are fine in tests and limits
+    "PLR0913", # many arguments
+    "PLC0415", # imports inside functions (lazy imports of Snakemake internals)
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Snakefiles embedded as strings keep their natural line lengths.
+"tests/e2e/*" = ["E501"]
+# Snakemake's settings parser only understands `Optional[X]`, not `X | None`
+# (typing.get_origin(X | None) is not typing.Union before Python 3.14).
+# The settings fields call _setting(), which returns dataclasses.field().
+"python/snakemake_executor_plugin_slurm_lustre/settings.py" = ["UP007", "UP045", "RUF009"]
+
+[tool.mypy]
+strict = true
+python_version = "3.11"
+# The tests are checked too (they import conftest and each other).
+files = ["python/snakemake_executor_plugin_slurm_lustre", "tests/python", "tests/e2e"]
+mypy_path = "python:tests/python:tests/e2e:tests/fake-slurm"
+# Two conftest.py modules cannot both be checked; the e2e one only
+# re-exports the fixture from e2e_harness.py.
+exclude = ["tests/e2e/conftest\\.py"]
+
+[[tool.mypy.overrides]]
+# These packages ship no type information.
+module = [
+    "snakemake",
+    "snakemake.*",
+    "snakemake_interface_executor_plugins",
+    "snakemake_interface_executor_plugins.*",
+    "yte",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+addopts = "-ra"
