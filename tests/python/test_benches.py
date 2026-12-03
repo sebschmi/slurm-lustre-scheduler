@@ -162,10 +162,11 @@ def test_main_process_throughput_timeout_stops_snakemake(tmp_path: Path) -> None
     """P8R4-7, P8R6-4: at the timeout, during the hand-over, Snakemake gets
     SIGINT although the bench was started with SIGINT ignored; it
     terminates on user request (cancelling its workers), and the result is
-    written."""
+    written. The jobs sleep, so the timeout always comes first (with
+    `jobs` very high a fast runner finished all 3000 trivial jobs in 15 s)."""
     if not wheel_installed():
         pytest.skip("needs the installed wheel's binary")
-    proc = _bench(tmp_path, 3000, "--timeout", "15")
+    proc = _bench(tmp_path, 3000, "--timeout", "15", "--job-sleep", "60")
     assert proc.wait(180) == 1
     result = _result(tmp_path, 3000)
     assert result["timed_out"] is True
@@ -185,7 +186,7 @@ def test_main_process_throughput_ctrl_c_stops_snakemake(tmp_path: Path) -> None:
     its own session) is passed on, and the result is written."""
     if not wheel_installed():
         pytest.skip("needs the installed wheel's binary")
-    proc = _bench(tmp_path, 20000, "--timeout", "600")
+    proc = _bench(tmp_path, 20000, "--timeout", "600", "--job-sleep", "60")
     _wait_for(proc, tmp_path, "Execute")
     proc.send_signal(signal.SIGINT)
     assert proc.wait(120) == 1
