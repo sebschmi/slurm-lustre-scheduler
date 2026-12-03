@@ -105,6 +105,7 @@ def test_user_guide_covers_the_required_topics() -> None:
         "--unlock",
         "--max-jobs-per-timespan",
         "jobs:",
+        "max_workers",
         "--drop-metadata",
         "latency-wait",
         "logs/{rule}/{sample}.log",
@@ -129,7 +130,9 @@ def test_tse_profile_core_keys() -> None:
     profile = load_profile()
     assert profile["executor"] == "slurm-lustre"
     assert profile["rerun-incomplete"] is True
-    assert profile["jobs"] >= 10000
+    # P10: jobs very high (never reached), the plugin caps its Slurm jobs.
+    assert profile["jobs"] >= 1_000_000
+    assert 1 <= profile["slurm-lustre-max-workers"] <= 1000
     rate = profile["max-jobs-per-timespan"]
     count, _, span = rate.partition("/")
     assert int(count) > 100
@@ -224,7 +227,8 @@ def test_tse_profile_caps_every_local_rule() -> None:
     """P8R3-1: every TSE local rule takes one of the login node's
     ``local_slots``, and no remote rule does (it would be throttled)."""
     profile = load_profile()
-    assert "local-cores" not in profile
+    # local-cores: the fork's cap (stock 9.27 ignores it); local_slots: stock's.
+    assert profile["local-cores"] == 2
     assert profile["resources"] == ["local_slots=2"]
     capped = {}
     for entry in profile["set-resources"]:
@@ -272,27 +276,50 @@ def max_concurrent_local_jobs(tmp_path: Path, fake_binary: Path, profile: Path) 
     return peak
 
 
+def snakemake_is_fork() -> bool:
+    """Sebastian's Snakemake fork (9.27.2+sls1), which applies --local-cores
+    to local jobs in remote mode; stock 9.27.x ignores it."""
+    from snakemake import __version__
+
+    return "+sls" in str(__version__)
+
+
+def profile_variant(tmp_path: Path, name: str, local_cores: bool) -> Path:
+    """The TSE profile without the local_slots cap, with or without
+    local-cores."""
+    text = PROFILE.read_text()
+    start = text.index("resources:\n  - local_slots=2")
+    end = text.index("# Lustre is coherent")
+    text = text[:start] + text[end:]
+    if not local_cores:
+        text = text.replace("local-cores: 2\n", "")
+    profile = tmp_path / name / "profile"
+    profile.mkdir(parents=True)
+    (profile / "config.yaml").write_text(text.replace(CONDA_LINE, ""))
+    return profile
+
+
 @pytest.mark.usefixtures("require_wheel")
 def test_tse_profile_caps_local_jobs(tmp_path: Path, fake_binary: Path) -> None:
-    """P8R3-1: with the profile, Snakemake 9.27.1 runs at most 2 local jobs
-    at a time; without the local_slots resource (local-cores alone does
-    nothing) all 6 run at once, so the cap is what limits them. Needs the
-    wheel: the executor starts plan --serve even for local jobs."""
+    """P8R3-1: with the profile, Snakemake runs at most 2 local jobs at a
+    time, with stock 9.27.x (the local_slots resource) and with the fork
+    (also local-cores); without both caps all 6 run at once (the profile's
+    cores: 100000 sizes the local thread pool). local-cores alone caps them
+    only with the fork. Needs the wheel: the executor starts plan --serve
+    even for local jobs."""
     (tmp_path / "capped").mkdir()
     capped = max_concurrent_local_jobs(
         tmp_path / "capped", fake_binary, tse_profile_copy(tmp_path / "capped")
     )
     assert 1 <= capped <= 2
-    text = PROFILE.read_text()
-    uncapped_text = text[: text.index("resources:\n  - local_slots=2")] + (
-        "local-cores: 2\n" + text[text.index("# Lustre is coherent") :]
-    )
-    uncapped = tmp_path / "uncapped"
-    (uncapped / "profile").mkdir(parents=True)
-    (uncapped / "profile" / "config.yaml").write_text(
-        uncapped_text.replace(CONDA_LINE, "")
-    )
-    assert max_concurrent_local_jobs(uncapped, fake_binary, uncapped / "profile") > 2
+    none = profile_variant(tmp_path, "uncapped", local_cores=False)
+    assert max_concurrent_local_jobs(none.parent, fake_binary, none) > 2
+    only_cores = profile_variant(tmp_path, "local-cores", local_cores=True)
+    peak = max_concurrent_local_jobs(only_cores.parent, fake_binary, only_cores)
+    if snakemake_is_fork():
+        assert 1 <= peak <= 2
+    else:
+        assert peak > 2
 
 
 def _settings_lines(text: str) -> list[str]:

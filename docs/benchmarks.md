@@ -15,6 +15,8 @@ Plan §7 asks for benchmarks of the hot paths: fit, predict, pack, conflict chec
 | conflict check, per job (TSE layout, up to 1M jobs in the map) | (none) | add 9–17 µs, remove 3–4 µs (P9; P8: 29–155 / 2.5–59 µs) | fine (G9 closed in P9) |
 | conflict check, forbidden layout (all jobs share one dir) | (none) | linear: 8000 jobs in flight 0.07 s to add (P9; P8: 42 s, quadratic) | fine (G3 closed in P9; the jobs still run one after another) |
 | manifest parsing (2000-task worker) | (none) | 127 ms per worker = 63 µs per task | fine |
+| worker cap (P10, D16): `pack` with 1M held tasks | (none) | at the cap 0.2 s, with one free slot 0.4 s (before P10's change: classification alone 0.7 s, full pack 3.2 s) | fine |
+| memory per held job (P10, D16) | (none) | the plugin ~9.8 KB per TSE-shaped held job (100k and 1M), `plan --serve` ~1.6–2.1 KB per held task | flagged: ~12 KB per held job on top of Snakemake's ~20 KB |
 | main-process throughput (D14) | measured in the pilot | with the TSE profile's greedy selector: remote jobs 99 / 51 / ~12 jobs/s at 20k / 40k / 100k jobs (Snakemake's hand-over cost per cycle grows with the ready jobs); with `--scheduler-subsample 4000`: 171 / 155 / 39 jobs/s; ILP for comparison: 308 / 265 / 118 jobs/s; P9 saves 0.65–1.05 ms of Snakemake CPU per remote job (ILP −15 to −22 %, greedy −3 to −8 %); one aggregate job with N inputs: 22 / 97 / 535 s (quadratic in N, Snakemake) | gap G2; pilot S5 |
 
 ## Rust
@@ -108,11 +110,11 @@ What this shows:
 
   **With `jobs` above the number of jobs (`--snakemake-jobs 150000`) there was no long stall:** all 100,000 jobs were handed over within ~8 min, then the loop had no ready jobs left; 139 jobs/s overall at 7.3 ms of Snakemake CPU per job. This is a single run on the fake Slurm, where a worker ends ~2 s after its submission.
 - **The same spin under a local-job cap** (review P8R4-1, `tasks/sls-impl-p8-review4/results/` on dx3): any resource that keeps ready jobs from being selected makes the loop spin, not only `jobs`. With the TSE profile's `local_slots=2` and a backlog of ready local jobs, every pass runs the selector over the blocked jobs, finds nothing and wakes itself again. Plain Snakemake, 1500 local jobs of 50 ms, 2 slots (ideal 37.5 s): 53.7 s at 100 % CPU with 50,000 pending jobs in the DAG (3038 passes that selected nothing), 44.4 s with a small DAG, 3.5 s without the cap. With the plugin and the fake Slurm, 10,000 remote jobs each followed by a small TSE-like local job: with the cap the local jobs passed at ~9 jobs/s with Snakemake at 100 % CPU (~19 min for all), without it all 20,001 jobs took 136 s. TSE's ~48,000 local `tsalign_statistics_files` jobs per build would keep the main process spinning for over an hour; the options are open decisions (docs/requirements/P8.md).
-- **Not measured here: Snakemake's per-pass input stat.** Every pass that reaches the selector calls `update_input_sizes`, which stats (`exists()` and `size()`) every input of every subsampled ready job, with the IO cache off during execution. The bench's jobs have no inputs; TSE's tsalign jobs have 3–4 each (on Lustre), so up to ~16,000 stats per pass. Its cost on turso is unknown (test plan S6 watches it).
+- **Snakemake's per-pass input stat.** Every pass that reaches the selector calls `update_input_sizes`, which stats (`exists()` and `size()`) every input of every subsampled ready job, with the IO cache off during execution. The rows above have no inputs; TSE's tsalign jobs have 3–4 each (on Lustre), so up to ~16,000 stats per pass. P10 added `--input-files` to the bench: the local-disk baseline is in D16, the Lustre case is test plan S5.
 - **One job with very many inputs is expensive in Snakemake** (with any selector): 22 s at 20,000 inputs, 89–97 s at 40,000, 535–551 s at 100,000 (×4 per doubling). TSE's aggregate rules (`compute_statistics_*`) have about 10⁴–10⁵ inputs each, so each costs seconds to minutes of main-process time; a single target over 10⁶ files would cost hours. This is Snakemake's cost, independent of the executor.
 - **Memory:** Snakemake's RSS grows by ~18 KB per job (1.8 GB at 100,000; 2.0 GB with all of them in flight); extrapolated, a 1M-job DAG needs ~18 GB, more than half of turso's login node. `plan --serve` stays small (≤ 240 MB and ≤ 5 s CPU at 100,000).
-- **For TSE:** after `build_tsalign` about 48,000 tsalign jobs become ready at once. With greedy alone that is the 40,000-job case: ~50 jobs/s, i.e. ~16 min only to hand them over, and ~5 min with `scheduler-subsample: 4000`. The TSE profile therefore sets `scheduler-subsample: 4000` and `jobs: 100000`. On turso a handed-over job stays in flight for its queue wait and its worker's runtime (up to hours) while its successors become ready, so the in-flight count can reach the total number of jobs of a target: a target with more jobs than `jobs` (`snakemake -n --quiet rules <target> | grep -m1 '^total'` prints the total) may stall. Split such targets, or raise `jobs` (~20 KB of Snakemake memory per job); run TSE per experiment target rather than as one DAG of ~10⁶ jobs. The pilot (S5–S7) measures this on turso.
-- **Not fixable in the plugin alone.** The spinning loop and `remaining_jobs` under the lock are Snakemake's (upstream issues to report: wake-ups conserved by the rate-limiter timer; `remaining_jobs` over the whole unfinished DAG in every pass at the limit). Plugin-side mitigations of the starvation exist and are an open design question (docs/requirements/P8.md, "Open decisions"): for example calling `report_job_submission` from the hand-over (main thread) instead of the status thread, or batching it; they change when Snakemake writes its incomplete markers, so they belong to P6/P7's design, not to these docs.
+- **For TSE:** after `build_tsalign` about 48,000 tsalign jobs become ready at once. With greedy alone that is the 40,000-job case: ~50 jobs/s, i.e. ~16 min only to hand them over, and ~5 min with `scheduler-subsample: 4000`. The TSE profile therefore sets `scheduler-subsample: 4000`. On turso a handed-over job stays in flight for its queue wait and its worker's runtime (up to hours) while its successors become ready, so the in-flight count can reach the total number of jobs of a target; P8 therefore asked for `jobs` above a target's total. **P10 replaces that rule** (D16): `jobs: 10000000`, never reached, and the plugin caps its Slurm jobs with `max_workers` (150 in the TSE profile). Memory then bounds a run (~20 KB per job for Snakemake, ~12 KB per held job for the plugin and `plan --serve`): run TSE per experiment target rather than as one DAG of ~10⁶ jobs. The pilot (S5–S7) measures this on turso.
+- **Not fixable in the plugin alone.** The spinning loop and `remaining_jobs` under the lock are Snakemake's (upstream issues to report: wake-ups conserved by the rate-limiter timer; `remaining_jobs` over the whole unfinished DAG in every pass at the limit). P10 avoids the limit instead (Sebastian's decision, P8.md "Decisions"): `jobs:` very high and the plugin's `max_workers` (D16). Sebastian's Snakemake fork (9.27.2+sls1, user guide "Installation") fixes the spin itself.
 
 ### Comparison: ILP selector (Snakemake's default; not used on turso)
 
@@ -184,6 +186,37 @@ The conflict map's own (self) time is below 1 s in all four; cumulative (`Confli
 - Job selection: with ILP the MILP scheduler (pulp) plus the `cbc` solver in a child process (its CPU is not in these numbers); with greedy, Snakemake's pure-Python `greedy.select_jobs` (O(selected × ready) per round) plus the per-pass reset of every ready job (see "Greedy selector" above).
 
 **Not fixed here (Snakemake side):** the two quadratic or per-round costs above. Splitting a large aggregate into several smaller ones (or giving the targets on the command line) avoids the first.
+
+## P10: the worker cap, `jobs:` very high (D16, #32)
+
+P10 moves the job limit into the plugin: Snakemake's `jobs:` is set so high that it is never reached (the bench's default `--snakemake-jobs` is now 10⁷), and the plugin caps its Slurm jobs with `max_workers` (P10.md). Measured on dx3 (load 15–37 from other users during these runs; several benches ran at the same time).
+
+**`pack` at scale** (`cargo bench -p sls-pack --bench pack -- N`, TSE-like tasks, all held; single-threaded):
+
+| held tasks | add | pack, no cap (rule 1, everything) | pack at the cap (`max_new_workers` 0) | pack with one free slot |
+|---|---|---|---|---|
+| 50,000 | 43 ms | 94 ms | 9 ms (final) | 31 ms (final) |
+| 100,000 | 81–96 ms | 210–232 ms | 57 → 20 ms | 238 → 40 ms |
+| 1,000,000 | 0.80–0.85 s | 2.9–3.2 s | 684 → 202 ms | 3507 → 398 ms |
+
+(Arrows: the first capped version, which packed every held task and classified with a map of cloned ids, then the final one: classification without per-task allocations, and with a cap only the oldest `slots × max_tasks_per_worker` tasks packed.) At the cap a `pack` runs every status cycle (5 s): 0.2 s at 10⁶ held tasks is ~4 % of `plan --serve`'s time, and the status thread waits for it on a pipe (the GIL is free). A `pack` with a free slot runs at most once per Slurm poll (a slot frees when a poll sees a worker gone).
+
+**Memory per held job.** The plugin's structures per held job, TSE-shaped (its ~560-character leaf paths and command; `bench/plugin_hot_paths.py`, section `held-jobs-memory`, tracemalloc): **9.85 KB at 100,000 and 9.74 KB at 1,000,000 held jobs** (9.7 GB per million), of which ~6.9 KB is the job record (command, outputs, inputs, features; mostly TSE's long paths) and ~3 KB the registry entry, the conflict map and the end-of-run dir sets; entering a job costs ~260 µs. `plan --serve` (TSE-shaped features, `add` only): RSS 206 MB at 100,000 held tasks (2.1 KB per task), 1.5 GB at 1,000,000 (1.6 KB per task). Snakemake's own memory is ~18–20 KB per job of the DAG (D14), handed over or not. So a run with 10⁶ jobs all held at once needs ~20 + 10 + 2 GB on the login node (31 GB on turso): run such workflows per target.
+
+**Main-process throughput with `jobs:` very high** (`bench/main_process_throughput.py`, greedy with `--scheduler-subsample 4000`, rate 1000/1s, fake Slurm, settings as in D14; the D14 rows for comparison):
+
+| run | remote jobs/s | Snakemake CPU per remote job (steady / incl. start-up) | first submission | longest gap between submissions | aggregate `all` | wall | Snakemake peak RSS | `plan --serve` peak RSS / CPU | workers |
+|---|---|---|---|---|---|---|---|---|---|
+| 20,000, `jobs` 50000 (D14) | 171 | 5.8 / 6.8 ms | | | 22 s | 164 s | 479 MB | | 12 |
+| 20,000, `jobs` 10⁷, `max_workers` 150 | 194 | 5.0 / 6.0 ms | 12 s | 24.5 s | 23 s | 150 s | 449 MB | 53 MB / 0.4 s | 12 |
+| 20,000, + 1 input file per job (local disk) | 189 | 5.4 / 6.3 ms | 14.5 s | 22 s | 23 s | 152 s | 439 MB | 50 MB / 0.6 s | 14 |
+| 20,000, + 4 input files per job (local disk) | 143 | 7.4 / 8.8 ms | 18 s | 14 s | 28 s | 202 s | 483 MB | 48 MB / 0.9 s | 18 |
+| 100,000, `jobs` 50000 (D14) | 39 | 25.7 / 26.2 ms | | ~26 min (stall) | 535 s | 3141 s | 1809 MB | | 53 |
+| 100,000, `jobs` 150000 (D14) | 139 | 7.3 / 7.7 ms | | | 549 s | 1328 s | 1998 MB | | 54 |
+
+(2026-12-03, jobs `p10-tp-a`, `p10-tp-b`, `p10-tp-c`; JSON files and gzipped logs in `tasks/sls-p10-max-workers/results/bench/` on dx3. The 100,000-job runs with `jobs` 10⁷, with a cap small enough to hold most jobs, with input files, and the 1M-job memory run follow.)
+
+- **Input files** (`--input-files K`, Sebastian's P8 decision on P8R4-5): Snakemake stats every input of every job it considers in every selection pass (`update_input_sizes`: `exists()` and `size()`, uncached while it runs). With the inputs on dx3's local disk, 4 inputs per job (TSE's tsalign jobs have 3–4) cost ~2.4 ms of Snakemake CPU per remote job and 26 % of the throughput at 20,000 jobs; 1 input per job costs ~0.3 ms (3 %). On Lustre each stat is a metadata call to the MDS; test plan S5 measures that case.
 
 ## Reproducing
 
