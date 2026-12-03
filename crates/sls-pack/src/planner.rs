@@ -46,7 +46,7 @@
 //! `long_run`: like long runs they get a worker of their own sized to the
 //! kill limit; the plugin knows the flag and names it in its message.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use sls_schema::protocol::{
     CalibrationGroup, CalibrationState, HeldState, Limits, PackReason, PackedTask, PackedWorker,
@@ -164,6 +164,18 @@ fn group_key(task: &PlanTask) -> GroupKey {
         f.rule.clone(),
         f.version_hash.clone(),
         f.factor_group.clone(),
+    )
+}
+
+/// A borrowed [`GroupKey`].
+type GroupRef<'a> = (&'a str, &'a str, Option<&'a str>);
+
+fn group_ref(task: &PlanTask) -> GroupRef<'_> {
+    let f = &task.features;
+    (
+        f.rule.as_str(),
+        f.version_hash.as_str(),
+        f.factor_group.as_deref(),
     )
 }
 
@@ -498,7 +510,8 @@ impl Planner {
         out
     }
 
-    /// `pack`: the holding decision and the packing (plan §4.1, §4.2).
+    /// `pack`: the holding decision and the packing (plan §4.1, §4.2),
+    /// without a limit on the number of workers.
     pub fn pack(
         &mut self,
         now: f64,
@@ -506,6 +519,29 @@ impl Planner {
         inbox_quiet: bool,
         oracle: &dyn CalibrationOracle,
     ) -> PackOutcome {
+        self.pack_capped(now, running, inbox_quiet, None, oracle)
+    }
+
+    /// `pack` with at most `max_new` workers (the plugin's worker cap,
+    /// P10; `None`: no limit). The holding rules are unchanged; when more
+    /// workers are due than `max_new`, the calibration workers go first
+    /// (they gate the rest of their group), then the workers whose oldest
+    /// task became packable first (so no task waits behind younger ones
+    /// for ever), ties in packing order. The workers not chosen stay held
+    /// and are packed again, with all held tasks, at the next `pack`. With
+    /// `max_new` 0 nothing is packed and no calibration sample is drawn
+    /// (its `calibration_max_wait` would run while it cannot be
+    /// submitted), and at most `max_new` samples are drawn at once;
+    /// calibrations still complete and packable-since times still advance.
+    pub fn pack_capped(
+        &mut self,
+        now: f64,
+        running: &RunningSummary,
+        inbox_quiet: bool,
+        max_new: Option<usize>,
+        oracle: &dyn CalibrationOracle,
+    ) -> PackOutcome {
+        let slots = max_new.unwrap_or(usize::MAX);
         // Undelivered changes first, without those of tasks that are gone
         // or no longer held (R2-5).
         let tasks = &self.tasks;
@@ -579,98 +615,137 @@ impl Planner {
             }
         }
 
-        // 2. Classify the held tasks.
+        // 2. Classify the held tasks. `classes` is aligned with the
+        // iteration order of `tasks` (None: not held), and the groups are
+        // looked up once per group with borrowed keys: no allocation per
+        // task, since `pack` runs every status cycle over up to 10^6 held
+        // tasks (P10).
         let rule3 = running.pending == 0 && running.running == 0 && inbox_quiet;
         let mut needs: BTreeMap<GroupKey, Option<bool>> = BTreeMap::new();
-        let mut classes: BTreeMap<TaskId, (Class, bool)> = BTreeMap::new();
-        for (id, h) in &self.tasks {
-            if h.task.state != HeldState::Held {
-                continue;
+        let mut classes: Vec<Option<(Class, bool)>> = Vec::with_capacity(self.tasks.len());
+        {
+            enum Status<'a> {
+                Fixed(Class),
+                Sampling(&'a [TaskId]),
             }
-            let base = !h.task.flags.blocked && h.task.not_before.is_none_or(|nb| nb <= now);
-            let class = if h.prediction.validate().is_err() {
-                // Never packed (logged once, when it is not sent).
-                Class::Waiting
-            } else if self.pack.is_long(h.prediction.planned_time_s) {
-                Class::Long
-            } else if h.task.flags.own_worker {
-                Class::Own
-            } else if hold.calibration_runs == 0 {
-                Class::Normal
-            } else {
-                let key = group_key(&h.task);
-                match self.groups.get(&key) {
-                    Some(Group::Done) => Class::Normal,
-                    Some(Group::Sampling { sample, .. }) => {
-                        if sample.contains(id) {
-                            Class::Sample
-                        } else {
-                            Class::Waiting
-                        }
-                    }
-                    None => {
-                        let need = *needs.entry(key.clone()).or_insert_with(|| {
-                            oracle.needs_calibration(&key, hold.calibration_runs)
-                        });
-                        if need == Some(false) {
-                            Class::Normal
-                        } else {
-                            Class::Pending
-                        }
-                    }
+            let mut cache: HashMap<GroupRef<'_>, Status<'_>> = HashMap::new();
+            for (id, h) in &self.tasks {
+                if h.task.state != HeldState::Held {
+                    classes.push(None);
+                    continue;
                 }
-            };
-            classes.insert(id.clone(), (class, base));
+                let base = !h.task.flags.blocked && h.task.not_before.is_none_or(|nb| nb <= now);
+                let class = if h.prediction.validate().is_err() {
+                    // Never packed (logged once, when it is not sent).
+                    Class::Waiting
+                } else if self.pack.is_long(h.prediction.planned_time_s) {
+                    Class::Long
+                } else if h.task.flags.own_worker {
+                    Class::Own
+                } else if hold.calibration_runs == 0 {
+                    Class::Normal
+                } else {
+                    let gref = group_ref(&h.task);
+                    let status = match cache.get(&gref) {
+                        Some(status) => status,
+                        None => {
+                            let key = group_key(&h.task);
+                            let status = match self.groups.get(&key) {
+                                Some(Group::Done) => Status::Fixed(Class::Normal),
+                                Some(Group::Sampling { sample, .. }) => Status::Sampling(sample),
+                                None => {
+                                    let need =
+                                        oracle.needs_calibration(&key, hold.calibration_runs);
+                                    needs.insert(key, need);
+                                    Status::Fixed(if need == Some(false) {
+                                        Class::Normal
+                                    } else {
+                                        Class::Pending
+                                    })
+                                }
+                            };
+                            cache.entry(gref).or_insert(status)
+                        }
+                    };
+                    match status {
+                        Status::Fixed(c) => *c,
+                        Status::Sampling(sample) => {
+                            if sample.contains(id) {
+                                Class::Sample
+                            } else {
+                                Class::Waiting
+                            }
+                        }
+                    }
+                };
+                classes.push(Some((class, base)));
+            }
         }
-        for (id, (class, base)) in &classes {
-            let h = self.tasks.get_mut(id).expect("classified");
-            if *base && *class != Class::Waiting {
-                h.packable_since.get_or_insert(now);
-            } else {
-                h.packable_since = None;
+        for (h, c) in self.tasks.values_mut().zip(&classes) {
+            if let Some((class, base)) = c {
+                if *base && *class != Class::Waiting {
+                    h.packable_since.get_or_insert(now);
+                } else {
+                    h.packable_since = None;
+                }
             }
         }
 
-        // 3. Draw the samples of pending groups that are due.
-        let mut pending: BTreeMap<GroupKey, Vec<(&TaskId, f64)>> = BTreeMap::new();
-        for (id, (class, _)) in &classes {
-            if *class == Class::Pending {
-                let h = &self.tasks[id];
-                if let Some(since) = h.packable_since {
-                    pending
-                        .entry(group_key(&h.task))
-                        .or_default()
-                        .push((id, since));
+        // 3. Draw the samples of pending groups that are due (none at the
+        // cap; at most `slots`, oldest first).
+        let mut drawn: Vec<(GroupKey, Vec<TaskId>)> = Vec::new();
+        if slots > 0 {
+            let mut pending: HashMap<GroupRef<'_>, (f64, Vec<&TaskId>)> = HashMap::new();
+            for ((id, h), c) in self.tasks.iter().zip(&classes) {
+                if matches!(c, Some((Class::Pending, _))) {
+                    if let Some(since) = h.packable_since {
+                        let e = pending
+                            .entry(group_ref(&h.task))
+                            .or_insert((f64::INFINITY, Vec::new()));
+                        e.0 = e.0.min(since);
+                        e.1.push(id);
+                    }
                 }
             }
-        }
-        let mut drawn: Vec<(GroupKey, Vec<TaskId>)> = Vec::new();
-        for (key, members) in pending {
-            let need = needs.get(&key).copied().flatten();
-            if need == Some(false) {
-                continue;
-            }
-            let oldest = members.iter().map(|m| m.1).fold(f64::INFINITY, f64::min);
-            let due = now - oldest >= hold.hold_time_s;
-            if need.is_none() && due {
-                out.messages.push((
-                    Level::Warning,
-                    format!(
-                        "rule {}: the history is not read after the hold time; assuming version {}{} needs calibration",
-                        key.0,
-                        key.1,
-                        key.2
-                            .as_deref()
-                            .map(|f| format!(" group {f}"))
-                            .unwrap_or_default()
-                    ),
-                ));
-            }
-            if due || (rule3 && need == Some(true)) {
-                let mut ids: Vec<&TaskId> = members.iter().map(|m| m.0).collect();
-                ids.sort_by_key(|id| (shuffle_key(id), (*id).clone()));
-                ids.truncate(hold.calibration_runs as usize);
-                drawn.push((key, ids.into_iter().cloned().collect()));
+            let mut due_groups: Vec<(f64, GroupKey, Vec<&TaskId>)> = pending
+                .into_iter()
+                .map(|(k, (oldest, ids))| {
+                    (
+                        oldest,
+                        (k.0.to_owned(), k.1.to_owned(), k.2.map(str::to_owned)),
+                        ids,
+                    )
+                })
+                .collect();
+            due_groups.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (oldest, key, mut ids) in due_groups {
+                if drawn.len() >= slots {
+                    break;
+                }
+                let need = needs.get(&key).copied().flatten();
+                if need == Some(false) {
+                    continue;
+                }
+                let due = now - oldest >= hold.hold_time_s;
+                if need.is_none() && due {
+                    out.messages.push((
+                        Level::Warning,
+                        format!(
+                            "rule {}: the history is not read after the hold time; assuming version {}{} needs calibration",
+                            key.0,
+                            key.1,
+                            key.2
+                                .as_deref()
+                                .map(|f| format!(" group {f}"))
+                                .unwrap_or_default()
+                        ),
+                    ));
+                }
+                if due || (rule3 && need == Some(true)) {
+                    ids.sort_by_key(|id| (shuffle_key(id), (*id).clone()));
+                    ids.truncate(hold.calibration_runs as usize);
+                    drawn.push((key, ids.into_iter().cloned().collect()));
+                }
             }
         }
         for (key, mut sample) in drawn {
@@ -696,13 +771,16 @@ impl Planner {
                 started_at: now,
             });
             let set: BTreeSet<&TaskId> = sample.iter().collect();
-            for (id, (class, _)) in classes.iter_mut() {
-                if *class == Class::Pending && group_key(&self.tasks[id].task) == key {
-                    if set.contains(id) {
-                        *class = Class::Sample;
-                    } else {
-                        *class = Class::Waiting;
-                        self.tasks.get_mut(id).expect("held").packable_since = None;
+            let kref = (key.0.as_str(), key.1.as_str(), key.2.as_deref());
+            for ((id, h), c) in self.tasks.iter_mut().zip(classes.iter_mut()) {
+                if let Some((class, _)) = c {
+                    if *class == Class::Pending && group_ref(&h.task) == kref {
+                        if set.contains(id) {
+                            *class = Class::Sample;
+                        } else {
+                            *class = Class::Waiting;
+                            h.packable_since = None;
+                        }
                     }
                 }
             }
@@ -716,15 +794,27 @@ impl Planner {
             );
         }
 
-        // 4. Workers.
-        let packable = |class: Class| -> Vec<&TaskId> {
-            classes
+        // 4. Workers (none at the cap: the packing would be thrown away,
+        // and it is the expensive part with 10^5-10^6 held tasks).
+        let mut workers: Vec<PackedWorker> = Vec::new();
+        let tasks = &self.tasks;
+        // The packable tasks of a class with their packable-since times.
+        let packable_aged = |class: Class| -> Vec<(f64, &TaskId)> {
+            if slots == 0 {
+                return Vec::new();
+            }
+            tasks
                 .iter()
-                .filter(|(id, (c, _))| *c == class && self.tasks[*id].packable_since.is_some())
-                .map(|(id, _)| id)
+                .zip(&classes)
+                .filter_map(|((id, h), c)| match (c, h.packable_since) {
+                    (Some((cl, _)), Some(since)) if *cl == class => Some((since, id)),
+                    _ => None,
+                })
                 .collect()
         };
-        let mut workers: Vec<PackedWorker> = Vec::new();
+        let packable = |class: Class| -> Vec<&TaskId> {
+            packable_aged(class).into_iter().map(|x| x.1).collect()
+        };
         for id in packable(Class::Long) {
             let w = self.pack.single(&Self::item(&self.tasks[id]), false);
             workers.push(self.worker(w, &[id], PackReason::LongRun));
@@ -738,12 +828,21 @@ impl Planner {
         for (w, ids) in self.pack_pool(&sample, Cores::OneWave, 1) {
             workers.push(self.worker(w, &ids, PackReason::Calibration));
         }
-        let normal = packable(Class::Normal);
+        let mut aged = packable_aged(Class::Normal);
+        let pool = slots.saturating_mul(self.pack.max_tasks_per_worker);
+        if aged.len() > pool {
+            // With a cap, only the oldest `slots` x `max_tasks_per_worker`
+            // packable tasks are packed (they always make at least `slots`
+            // workers, and a full one): the cost of a `pack` with a free
+            // slot no longer grows with all held tasks, and the oldest
+            // tasks cannot be passed over by younger ones for ever.
+            aged.select_nth_unstable_by(pool, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
+            aged.truncate(pool);
+            aged.sort_by(|a, b| a.1.cmp(b.1));
+        }
+        let oldest = aged.iter().map(|a| a.0).fold(f64::INFINITY, f64::min);
+        let normal: Vec<&TaskId> = aged.into_iter().map(|a| a.1).collect();
         if !normal.is_empty() {
-            let oldest = normal
-                .iter()
-                .filter_map(|id| self.tasks[*id].packable_since)
-                .fold(f64::INFINITY, f64::min);
             let rule2 = now - oldest >= hold.hold_time_s;
             let planned =
                 self.pack_pool(&normal, Cores::Shape, self.pack.fallback_tasks_per_worker);
@@ -783,6 +882,25 @@ impl Planner {
                 false
             }
         });
+        if workers.len() > slots {
+            // The cap: calibration first, then by the oldest task's
+            // packable-since time, ties in packing order (stable sort).
+            let tasks = &self.tasks;
+            let mut keyed: Vec<(bool, f64, PackedWorker)> = workers
+                .into_iter()
+                .map(|w| {
+                    let oldest = w
+                        .tasks
+                        .iter()
+                        .filter_map(|t| tasks.get(&t.task_id).and_then(|h| h.packable_since))
+                        .fold(f64::INFINITY, f64::min);
+                    (w.reason != PackReason::Calibration, oldest, w)
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            keyed.truncate(slots);
+            workers = keyed.into_iter().map(|(_, _, w)| w).collect();
+        }
         for w in &workers {
             for t in &w.tasks {
                 let h = self.tasks.get_mut(&t.task_id).expect("packed task is held");

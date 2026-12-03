@@ -458,6 +458,7 @@ impl<W: Write> Server<W> {
                 now,
                 running,
                 inbox_quiet,
+                max_new_workers,
                 ..
             } => {
                 if !self.dirty.is_empty() {
@@ -479,7 +480,13 @@ impl<W: Write> Server<W> {
                     rules: &self.rules,
                     no_history: self.no_history,
                 };
-                let out = self.planner.pack(now, &running, inbox_quiet, &oracle);
+                let out = self.planner.pack_capped(
+                    now,
+                    &running,
+                    inbox_quiet,
+                    max_new_workers.map(|n| n as usize),
+                    &oracle,
+                );
                 for (level, m) in &out.messages {
                     log(*level, m);
                 }

@@ -483,6 +483,12 @@ pub enum PlanRequest {
         running: RunningSummary,
         /// No new jobs arrived from Snakemake (rule 3).
         inbox_quiet: bool,
+        /// At most this many workers may be returned (the plugin's
+        /// `max_workers` minus its workers queued or running, P10). Absent:
+        /// no limit. With 0 no worker is packed and no calibration sample
+        /// is drawn; ages and calibrations still advance.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_new_workers: Option<u32>,
     },
     /// These tasks' workers were submitted: they are done.
     Submitted {

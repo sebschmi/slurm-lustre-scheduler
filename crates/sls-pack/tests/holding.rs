@@ -702,6 +702,7 @@ enum Op {
         dt: f64,
         idle: bool,
         quiet: bool,
+        cap: Option<usize>,
     },
     Submit(usize),
     Release(usize),
@@ -714,7 +715,8 @@ fn arb_op() -> impl Strategy<Value = Op> {
         4 => (0u64..60, 1u32..=8, prop_oneof![1.0f64..300.0, 2400.0f64..4000.0], any::<bool>(), proptest::bool::weighted(0.1), 0u8..3)
             .prop_map(|(n, threads, planned, blocked, fallback, rule)| Op::Add { n, threads, planned, blocked, fallback, rule }),
         1 => any::<usize>().prop_map(Op::Unblock),
-        3 => (0.0f64..40.0, any::<bool>(), any::<bool>()).prop_map(|(dt, idle, quiet)| Op::Pack { dt, idle, quiet }),
+        3 => (0.0f64..40.0, any::<bool>(), any::<bool>(), prop_oneof![Just(None), (0usize..3).prop_map(Some)])
+            .prop_map(|(dt, idle, quiet, cap)| Op::Pack { dt, idle, quiet, cap }),
         2 => any::<usize>().prop_map(Op::Submit),
         1 => any::<usize>().prop_map(Op::Release),
         2 => any::<usize>().prop_map(Op::Rehold),
@@ -802,11 +804,14 @@ proptest! {
                         twin.update(&tid, t.flags.clone(), t.not_before, None, predict(&t));
                     }
                 }
-                Op::Pack { dt, idle, quiet } => {
+                Op::Pack { dt, idle, quiet, cap } => {
                     now += dt;
                     let running = if *idle { IDLE } else { BUSY };
-                    let out = p.pack(now, &running, *quiet, &R0);
-                    let out2 = twin.pack(now, &running, *quiet, &R0);
+                    let out = p.pack_capped(now, &running, *quiet, *cap, &R0);
+                    let out2 = twin.pack_capped(now, &running, *quiet, *cap, &R0);
+                    if let Some(cap) = cap {
+                        prop_assert!(out.workers.len() <= *cap, "the worker cap (P10)");
+                    }
                     prop_assert_eq!(&out.workers, &out2.workers, "deterministic / replay-exact");
                     prop_assert_eq!(&out.state_changes, &out2.state_changes);
                     let mut seen = BTreeSet::new();
@@ -1100,4 +1105,226 @@ fn requeued_changes_of_removed_tasks_are_dropped() {
         .pack(T0 + 1.0, &BUSY, false, &NO_CAL)
         .state_changes
         .is_empty());
+}
+
+// --- The worker cap (P10) ---------------------------------------------------
+
+#[test]
+fn cap_zero_packs_nothing_but_ages_advance() {
+    let mut p = planner_with(|s| s.max_tasks_per_worker = 5);
+    for n in 0..20 {
+        add(&mut p, n, 1, 1.0);
+    }
+    // Full workers are due (rule 1), but no slot is free.
+    let out = p.pack_capped(T0, &BUSY, false, Some(0), &NO_CAL);
+    assert!(out.workers.is_empty());
+    assert_eq!(p.ids(HeldState::Held).len(), 20);
+    // The tasks' ages count from now, also while at the cap.
+    assert_eq!(p.packable_since(&id(7)), Some(T0));
+    assert!(out.state_changes.contains(&StateChange::PackableSince {
+        task_id: id(7),
+        packable_since: Some(T0)
+    }));
+    // A slot frees: the oldest go, the ages were kept.
+    let out = p.pack_capped(T0 + 100.0, &BUSY, false, Some(1), &NO_CAL);
+    assert_eq!(out.workers.len(), 1);
+    assert_eq!(reasons(&out), [PackReason::Full]);
+    assert_eq!(out.workers[0].tasks.len(), 5);
+    assert_eq!(p.ids(HeldState::Held).len(), 15);
+}
+
+#[test]
+fn cap_limits_the_workers_and_the_rest_stays_held() {
+    let mut p = planner_with(|s| s.max_tasks_per_worker = 4);
+    for n in 0..20 {
+        add(&mut p, n, 1, 1.0);
+    }
+    let out = p.pack_capped(T0, &BUSY, false, Some(2), &NO_CAL);
+    assert_eq!(out.workers.len(), 2);
+    assert!(out.workers.iter().all(|w| w.tasks.len() == 4));
+    assert_eq!(p.ids(HeldState::Submitting).len(), 8);
+    assert_eq!(p.ids(HeldState::Held).len(), 12);
+    // The rest goes out as slots free, without waiting for a hold time
+    // (rule 1 still fires).
+    let out = p.pack_capped(T0 + 1.0, &BUSY, false, Some(3), &NO_CAL);
+    assert_eq!(out.workers.len(), 3);
+    assert_eq!(p.ids(HeldState::Held).len(), 0);
+    // Unlimited is the same as `pack`.
+    let mut q = planner_with(|s| s.max_tasks_per_worker = 4);
+    let mut r = planner_with(|s| s.max_tasks_per_worker = 4);
+    for n in 0..20 {
+        add(&mut q, n, 1, 1.0);
+        add(&mut r, n, 1, 1.0);
+    }
+    assert_eq!(
+        q.pack(T0, &BUSY, false, &NO_CAL),
+        r.pack_capped(T0, &BUSY, false, None, &NO_CAL)
+    );
+}
+
+#[test]
+fn cap_takes_the_oldest_tasks_first() {
+    let mut p = planner_with(|s| s.max_tasks_per_worker = 4);
+    // Old small tasks, then younger large ones: largest-first packing
+    // alone would always put the old small ones last.
+    for n in 0..4 {
+        add(&mut p, n, 1, 1.0);
+    }
+    p.pack_capped(T0, &BUSY, false, Some(0), &NO_CAL);
+    for n in 10..30 {
+        add(&mut p, n, 1, 100.0);
+    }
+    let out = p.pack_capped(T0 + 10.0, &BUSY, false, Some(1), &NO_CAL);
+    assert_eq!(out.workers.len(), 1);
+    assert_eq!(
+        packed_ids(&out),
+        (0..4).map(id).collect::<BTreeSet<_>>(),
+        "the oldest tasks go first"
+    );
+}
+
+#[test]
+fn cap_pool_is_bounded_by_the_slots() {
+    // With a cap, only the oldest slots x max_tasks_per_worker tasks are
+    // packed: a younger task never displaces an older one.
+    let mut p = planner_with(|s| s.max_tasks_per_worker = 3);
+    for n in 0..5 {
+        add(&mut p, n, 1, 1.0);
+    }
+    p.pack_capped(T0, &BUSY, false, Some(0), &NO_CAL);
+    for n in 5..9 {
+        add(&mut p, n, 1, 50.0);
+    }
+    let out = p.pack_capped(T0 + 1.0, &BUSY, false, Some(1), &NO_CAL);
+    assert_eq!(out.workers.len(), 1);
+    let ids = packed_ids(&out);
+    assert_eq!(ids.len(), 3);
+    assert!(ids.iter().all(|t| *t < id(5)), "{ids:?}");
+}
+
+#[test]
+fn cap_calibration_worker_goes_first_and_no_sample_at_the_cap() {
+    let mut p = planner_with(|s| {
+        s.calibration_runs = 3;
+        s.max_tasks_per_worker = 4;
+    });
+    // A rule without history, and one with enough history.
+    for n in 0..10 {
+        p.add(task(n, "new", 1), prediction(60.0, 100 * MIB));
+    }
+    for n in 100..120 {
+        p.add(task(n, "old", 1), prediction(1.0, 100 * MIB));
+    }
+    struct Oracle;
+    impl CalibrationOracle for Oracle {
+        fn needs_calibration(&self, key: &GroupKey, _: u32) -> Option<bool> {
+            Some(key.0 == "new")
+        }
+    }
+    p.pack_capped(T0, &BUSY, false, Some(0), &Oracle);
+    // Due, but at the cap: no sample is drawn (its max wait would run).
+    let out = p.pack_capped(T0 + 100.0, &BUSY, false, Some(0), &Oracle);
+    assert!(out.workers.is_empty());
+    assert!(!out
+        .state_changes
+        .iter()
+        .any(|c| matches!(c, StateChange::CalibrationSampled { .. })));
+    // One slot: the sample's worker takes it, before the older full
+    // workers of "old".
+    let out = p.pack_capped(T0 + 101.0, &BUSY, false, Some(1), &Oracle);
+    assert_eq!(reasons(&out), [PackReason::Calibration]);
+    assert_eq!(packed_ids(&out).len(), 3);
+}
+
+#[test]
+fn cap_draws_at_most_one_sample_per_slot() {
+    let mut p = planner_with(|s| s.calibration_runs = 2);
+    for (k, rule) in ["a", "b", "c"].iter().enumerate() {
+        for n in 0..5 {
+            p.add(
+                task(k as u64 * 100 + n, rule, 1),
+                prediction(60.0, 100 * MIB),
+            );
+        }
+    }
+    p.pack_capped(T0, &BUSY, false, Some(0), &CAL);
+    let out = p.pack_capped(T0 + 100.0, &BUSY, false, Some(2), &CAL);
+    let sampled = out
+        .state_changes
+        .iter()
+        .filter(|c| matches!(c, StateChange::CalibrationSampled { .. }))
+        .count();
+    assert_eq!(sampled, 2);
+    // Both samples share one short worker (one wave).
+    assert_eq!(reasons(&out), [PackReason::Calibration]);
+    assert_eq!(packed_ids(&out).len(), 4);
+    // The third group's sample comes with the next free slot.
+    let out = p.pack_capped(T0 + 101.0, &BUSY, false, Some(1), &CAL);
+    assert_eq!(reasons(&out), [PackReason::Calibration]);
+}
+
+#[test]
+fn cap_long_runs_and_fallback_jobs_are_workers_too() {
+    let mut p = planner();
+    for n in 0..3 {
+        add(&mut p, n, 1, 5000.0); // long runs
+    }
+    for n in 10..13 {
+        let mut t = task(n, "fb", 1);
+        t.flags.fallback = true;
+        p.add(t, prediction(10.0, 100 * MIB));
+    }
+    let out = p.pack_capped(T0, &BUSY, false, Some(4), &NO_CAL);
+    assert_eq!(out.workers.len(), 4);
+    let out = p.pack_capped(T0 + 1.0, &BUSY, false, Some(4), &NO_CAL);
+    assert_eq!(out.workers.len(), 2);
+    assert!(p.ids(HeldState::Held).is_empty());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(200))]
+
+    /// No deadlock with a cap of 1 (P10): whatever was held, blocked,
+    /// waiting for calibration or delayed, every task is packed after
+    /// finitely many packs once its blocks are gone, one worker at a time.
+    #[test]
+    fn cap_one_drains_everything(
+        tasks in proptest::collection::vec((1u32..=8, prop_oneof![1.0f64..300.0, 2400.0f64..4000.0], proptest::bool::weighted(0.1), 0u8..3, any::<bool>()), 1..60),
+    ) {
+        let s = {
+            let mut s = settings();
+            s.calibration_runs = 3;
+            s.max_tasks_per_worker = 7;
+            s
+        };
+        let mut p = Planner::new(&s);
+        let mut now = T0;
+        for (n, (threads, planned, fallback, rule, blocked)) in tasks.iter().enumerate() {
+            let mut t = task(n as u64, &format!("r{rule}"), *threads);
+            t.features.params = vec![("planned".into(), planned.to_string())];
+            t.flags.fallback = *fallback;
+            t.flags.blocked = *blocked;
+            p.add(t.clone(), predict(&t));
+        }
+        // A few packs at the cap, then the blocks go away.
+        for _ in 0..3 {
+            now += 40.0;
+            prop_assert!(p.pack_capped(now, &BUSY, false, Some(0), &R0).workers.is_empty());
+        }
+        let blocked: Vec<TaskId> = p.ids(HeldState::Held);
+        p.unblock(&blocked);
+        let mut rounds = 0;
+        while !p.is_empty() {
+            rounds += 1;
+            prop_assert!(rounds <= 4 * tasks.len() + 10, "not drained: {:?}", p.ids(HeldState::Held));
+            now += 40.0;
+            let out = p.pack_capped(now, &BUSY, false, Some(1), &R0);
+            prop_assert!(out.workers.len() <= 1);
+            for w in &out.workers {
+                let ids: Vec<TaskId> = w.tasks.iter().map(|t| t.task_id.clone()).collect();
+                p.submitted(&ids);
+                p.collected(&ids);
+            }
+        }
+    }
 }

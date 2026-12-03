@@ -3,6 +3,10 @@
 //!
 //! `cargo bench -p sls-pack --bench pack -- [tasks]` (default 50000).
 //! Single-threaded. The target: pack 50k held < 200 ms.
+//!
+//! The worker cap (P10): a `pack` at the cap (`max_new_workers` 0: ages
+//! only, nothing packed) and with one free slot (everything packed, the
+//! oldest worker chosen), both with all tasks held.
 
 use std::time::Instant;
 
@@ -124,6 +128,28 @@ fn main() {
     println!(
         "pack {n:<8} (rule 1)    {ms:8.1} ms  ({} workers, {packed} tasks, {core_h:.0} reserved core-h)",
         out.workers.len()
+    );
+
+    // The worker cap (P10): at the cap, then one slot free.
+    let mut planner = Planner::new(&settings);
+    for (task, p) in tasks.iter().cloned() {
+        planner.add(task, p);
+    }
+    planner.pack_capped(1.8e9, &busy, false, Some(0), &oracle);
+    let t = Instant::now();
+    let out = planner.pack_capped(1.8e9 + 5.0, &busy, false, Some(0), &oracle);
+    println!(
+        "pack {n:<8} (at the cap) {:8.1} ms  ({} workers)",
+        t.elapsed().as_secs_f64() * 1e3,
+        out.workers.len()
+    );
+    let t = Instant::now();
+    let out = planner.pack_capped(1.8e9 + 10.0, &busy, false, Some(1), &oracle);
+    println!(
+        "pack {n:<8} (1 slot)     {:8.1} ms  ({} workers, {} tasks)",
+        t.elapsed().as_secs_f64() * 1e3,
+        out.workers.len(),
+        out.workers.iter().map(|w| w.tasks.len()).sum::<usize>()
     );
 
     // Hold time: young tasks first (nothing fires), then rule 2.

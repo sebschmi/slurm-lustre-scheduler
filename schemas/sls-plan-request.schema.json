@@ -730,6 +730,16 @@
           "description": "No new jobs arrived from Snakemake (rule 3).",
           "type": "boolean"
         },
+        "max_new_workers": {
+          "description": "At most this many workers may be returned (the plugin's\n`max_workers` minus its workers queued or running, P10). Absent:\nno limit. With 0 no worker is packed and no calibration sample\nis drawn; ages and calibrations still advance.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "now": {
           "format": "double",
           "type": "number"

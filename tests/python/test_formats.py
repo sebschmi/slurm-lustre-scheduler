@@ -483,7 +483,7 @@ def test_protocol_messages_round_trip() -> None:
     read = f.read_with_header(f.HelloRequest, f.PlanRequest, data)
     requests = [read.header, *read.lines]
     assert isinstance(requests[0], f.HelloRequest)
-    assert [r.id for r in requests] == list(range(13))
+    assert [r.id for r in requests] == list(range(14))
     assert "".join(f.to_canonical(r) + "\n" for r in requests).encode() == data
     add = requests[1]
     assert isinstance(add, f.AddRequest)
