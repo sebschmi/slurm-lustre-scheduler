@@ -1501,7 +1501,10 @@ fn random_mix(seed: u64, n: usize) -> Vec<(u32, f64, u64)> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(10))]
+    // PROPTEST_CASES (if set) overrides the 10 cases, for long local runs.
+    #![proptest_config(ProptestConfig::with_cases(
+        std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(10)
+    ))]
 
     /// P10R4-1, P10R5-1: tasks arrive in batches (distinct packable-since
     /// times), one slot per pack, until all have left. Mixes: random
@@ -1510,8 +1513,10 @@ proptest! {
     /// than the one before). No starvation: once the globally oldest
     /// packable time is overdue, a task with that time goes out in that
     /// pack. No degeneration: the workers handed out are about as many as
-    /// packing all tasks at once (+10 % without overdue tasks, +25 % with,
-    /// where partial workers of overdue tasks go out).
+    /// without a cap (+10 % without overdue tasks, +25 % with, where
+    /// partial workers of overdue tasks go out), measured against the
+    /// uncapped planner on the same arrivals or all tasks packed at once,
+    /// whichever made more workers.
     #[test]
     fn cap_one_slot_neither_degenerates_nor_starves(
         seed in 0u64..1_000_000,
@@ -1531,16 +1536,40 @@ proptest! {
             u.add(task(k as u64, "mix", *threads), prediction(*time, *mem));
         }
         let uncapped = u.pack(T0, &BUSY, false, &NO_CAL).workers.len();
+        let batch = (n / 20).max(1);
+        // The same arrivals without a cap: with dt past the hold time each
+        // batch's tasks are due (rule 2) at the next pack and go out in
+        // partial workers whether there is a cap or not (CI found n 200,
+        // dt 300: 10 workers capped, 10 uncapped on the stream, 2 when all
+        // 200 are packed at once).
+        let streamed = {
+            let mut r = Planner::new(&s);
+            let (mut now, mut added, mut workers) = (T0, 0usize, 0usize);
+            while added < n || !r.ids(HeldState::Held).is_empty() {
+                for (k, (threads, time, mem)) in mix.iter().enumerate().skip(added).take(batch) {
+                    r.add(task(k as u64, "mix", *threads), prediction(*time, *mem));
+                }
+                added = (added + batch).min(n);
+                now += dt;
+                let out = r.pack(now, &BUSY, false, &NO_CAL);
+                for w in &out.workers {
+                    workers += 1;
+                    let ids: Vec<TaskId> = w.tasks.iter().map(|t| t.task_id.clone()).collect();
+                    r.submitted(&ids);
+                }
+            }
+            workers
+        };
+        let reference = uncapped.max(streamed);
         let mut p = Planner::new(&s);
         let mut now = T0;
-        let batch = (n / 20).max(1);
         let mut added = 0usize;
         let mut handed = 0usize;
         let mut packs = 0usize;
         let mut overdue_packs = 0usize;
         while added < n || !p.ids(HeldState::Held).is_empty() {
             packs += 1;
-            prop_assert!(packs <= 4 * uncapped + 40, "not drained");
+            prop_assert!(packs <= 4 * reference + 40, "not drained");
             for (k, (threads, time, mem)) in mix.iter().enumerate().skip(added).take(batch) {
                 p.add(task(k as u64, "mix", *threads), prediction(*time, *mem));
             }
@@ -1573,11 +1602,53 @@ proptest! {
                 p.submitted(&ids);
             }
         }
+        // The reference: the uncapped planner on the same arrivals, or all
+        // tasks packed at once, whichever made more workers.
         let bound = if overdue_packs == 0 {
-            uncapped + uncapped / 10 + 3
+            reference + reference / 10 + 3
         } else {
-            uncapped + uncapped / 4 + 5
+            reference + reference / 4 + 5
         };
-        prop_assert!(handed <= bound, "{handed} workers vs {uncapped} uncapped ({overdue_packs} overdue packs)");
+        prop_assert!(
+            handed <= bound,
+            "{handed} workers vs {reference} uncapped ({uncapped} at once, {streamed} streamed; {overdue_packs} overdue packs)"
+        );
     }
+}
+
+#[test]
+fn cap_one_slot_small_batches_past_the_hold_time_regression() {
+    // CI (main 19247e1): n 200, dt 300, oldest = smallest. Each batch of 10
+    // tasks is due by the hold time at the next pack, so capped and uncapped
+    // planners alike hand out ~10 partial workers; packing all 200 at once
+    // gives 2. Not a packing bug: the property's reference was unfair.
+    let s = settings();
+    let n = 200usize;
+    let mix: Vec<(u32, f64)> = (0..n)
+        .map(|k| ([1u32, 1, 4, 16][k % 4], 10.0 + k as f64 * 0.5))
+        .collect();
+    let run = |cap: Option<usize>| {
+        let mut p = Planner::new(&s);
+        let (mut now, mut added, mut workers) = (T0, 0usize, 0usize);
+        while added < n || !p.ids(HeldState::Held).is_empty() {
+            for (k, (threads, time)) in mix.iter().enumerate().skip(added).take(10) {
+                p.add(task(k as u64, "mix", *threads), prediction(*time, GIB));
+            }
+            added = (added + 10).min(n);
+            now += 300.0;
+            let out = p.pack_capped(now, &BUSY, false, cap, &NO_CAL);
+            for w in &out.workers {
+                workers += 1;
+                let ids: Vec<TaskId> = w.tasks.iter().map(|t| t.task_id.clone()).collect();
+                p.submitted(&ids);
+            }
+        }
+        workers
+    };
+    let capped = run(Some(1));
+    let streamed = run(None);
+    assert!(
+        capped <= streamed + streamed / 10 + 3,
+        "{capped} vs {streamed}"
+    );
 }
