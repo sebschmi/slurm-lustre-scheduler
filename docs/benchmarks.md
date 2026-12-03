@@ -4,6 +4,8 @@ Plan §7 asks for benchmarks of the hot paths: fit, predict, pack, conflict chec
 
 **Machine:** dx3, AMD Ryzen Threadripper PRO 5975WX (32 cores, 64 threads), Linux 6.8, data on ZFS (`/abga/work`), shared with other users (load ~2 during the runs). rustc 1.99.0 (release profile), Python 3.12.3, Snakemake 9.27.1. **The fit uses 2 threads** (its time and memory targets in parallel, as in `plan --serve`); **everything else is single-threaded** (the other Rust benches use one thread; the Python code is pure Python; `RAYON_NUM_THREADS` etc. play no role). The data are synthetic and shaped like the TSE workflow (template-switch-experiments): its wildcard and path structure, about one run per (parameter set, input, version) cell. Date: 2026-12-02, commit of this file.
 
+**Snakemake (P11):** the numbers below were measured with stock Snakemake 9.27.1 unless a row says "fork". Since P11 the plugin is developed on Sebastian's fork 9.27.2+sls1 (user guide, "Installation"; `pip install -r requirements-dev.txt` installs it), which removes the main-process stalls described under D14; to measure stock Snakemake, install `snakemake==9.27.x` into the bench's environment instead. The bench records the Snakemake version in its JSON result (`snakemake_version`).
+
 ## Summary against the targets
 
 | hot path | target (plan) | measured | verdict |
