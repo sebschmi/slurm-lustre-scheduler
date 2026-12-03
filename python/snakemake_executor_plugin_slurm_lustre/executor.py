@@ -31,7 +31,11 @@ from .binary import locate_binary
 from .conflicts import JobDirs, normalize
 from .core import Engine
 from .profile_check import check_profiles
-from .selftest import run_scheduler_selftest, run_selftest
+from .selftest import (
+    run_scheduler_selftest,
+    run_selftest,
+    snakemake_version_message,
+)
 from .settings import (
     SNAKEMAKE_DEFAULT_SECONDS_BETWEEN_STATUS_CHECKS,
     ExecutorSettings,
@@ -192,6 +196,8 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
         )
         from snakemake import __version__ as snakemake_version
 
+        is_warning, message = snakemake_version_message(str(snakemake_version))
+        (self.logger.warning if is_warning else self.logger.info)(message)
         self.engine = Engine(
             settings=self.settings,
             host=_Host(self),

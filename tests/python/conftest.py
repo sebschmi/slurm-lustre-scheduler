@@ -3,7 +3,8 @@
 The tests run against the installed plugin if it is installed (CI wheel job),
 otherwise against the source tree (run pytest with PYTHONPATH=python).
 Set SLS_REQUIRE_WHEEL=1 to fail instead of skip the tests that need the
-installed wheel (with its binary).
+installed wheel (with its binary). Set SLS_SNAKEMAKE=fork or =stock to check
+that the intended Snakemake is installed (CI; test_selftest.py).
 """
 
 import os
@@ -20,6 +21,24 @@ import pytest
 
 from snakemake_executor_plugin_slurm_lustre._version import DIST_NAME, __version__
 from snakemake_executor_plugin_slurm_lustre.binary import BINARY_NAME
+
+
+def installed_snakemake() -> str | None:
+    """The installed Snakemake's version, or None."""
+    try:
+        return distribution("snakemake").version
+    except PackageNotFoundError:
+        return None
+
+
+def pytest_report_header() -> str:
+    """Which Snakemake the tests run on (the fork or stock, P11)."""
+    from snakemake_executor_plugin_slurm_lustre.selftest import snakemake_is_fork
+
+    version = installed_snakemake()
+    if version is None:
+        return "snakemake: not installed"
+    return f"snakemake: {version} ({'fork' if snakemake_is_fork(version) else 'stock'})"
 
 
 def wheel_installed() -> bool:
