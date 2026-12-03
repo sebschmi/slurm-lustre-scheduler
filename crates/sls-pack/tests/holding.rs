@@ -1424,3 +1424,53 @@ fn cap_pool_bounds_are_applied() {
     q.pack(T0, &BUSY, false, &NO_CAL);
     assert_eq!(q.last_pool.shell, 1000);
 }
+
+#[test]
+fn cap_no_new_sample_while_an_earlier_one_waits_for_slots() {
+    // P10R2-5 (review P10R3-3): a fallback sample of 3 needs 3 workers; with
+    // one slot per pack it goes out over 3 packs, and another due group is
+    // not drawn before it is out.
+    let mut p = planner_with(|s| s.calibration_runs = 3);
+    for n in 0..10 {
+        let mut t = task(n, "fb", 1);
+        t.flags.fallback = true;
+        p.add(t, prediction(60.0, 100 * MIB));
+    }
+    let mut now = T0;
+    p.pack_capped(now, &BUSY, false, Some(0), &CAL);
+    // Due past hold_time + calibration_max_wait: drawn although it needs
+    // more workers than the one free slot.
+    now += 30.0 + 1200.0 + 1.0;
+    let out = p.pack_capped(now, &BUSY, false, Some(1), &CAL);
+    assert_eq!(reasons(&out), [PackReason::Calibration]);
+    let sampled = |out: &PackOutcome, rule: &str| {
+        out.state_changes
+            .iter()
+            .any(|c| matches!(c, StateChange::CalibrationSampled { rule: r, .. } if r == rule))
+    };
+    assert!(sampled(&out, "fb"));
+    for w in &out.workers {
+        let ids: Vec<TaskId> = w.tasks.iter().map(|t| t.task_id.clone()).collect();
+        p.submitted(&ids);
+    }
+    // Another group, due long ago.
+    for n in 100..110 {
+        add(&mut p, n, 1, 60.0);
+    }
+    p.pack_capped(now, &BUSY, false, Some(0), &CAL);
+    for _ in 0..2 {
+        // Due (past hold_time) but not overdue.
+        now += 60.0;
+        let out = p.pack_capped(now, &BUSY, false, Some(1), &CAL);
+        assert!(!sampled(&out, "align"), "drawn behind the waiting sample");
+        assert_eq!(reasons(&out), [PackReason::Calibration]);
+        for w in &out.workers {
+            let ids: Vec<TaskId> = w.tasks.iter().map(|t| t.task_id.clone()).collect();
+            p.submitted(&ids);
+        }
+    }
+    // The fb sample is out: now the other group's sample.
+    now += 10.0;
+    let out = p.pack_capped(now, &BUSY, false, Some(1), &CAL);
+    assert!(sampled(&out, "align"));
+}

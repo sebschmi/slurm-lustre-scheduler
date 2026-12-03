@@ -1,4 +1,4 @@
-//! P10 review round 2 (#32): the reviewer's probes (packing quality under the cap, P10R2-1; the repeated warning, P10R2-3; equivalence with enough slots; costs, ignored).
+//! P10 review round 2 (#32): the reviewer's probes, with lower bounds (P10R3-2) (packing quality under the cap, P10R2-1; the repeated warning, P10R2-3; equivalence with enough slots; costs, ignored).
 
 mod common;
 
@@ -65,6 +65,10 @@ fn probe_in_order_quality() {
         used_a / na as f64,
         used_b / nb as f64
     );
+    // Review P10R3-2: the seeded packing stays close to largest first
+    // (0.669 uncapped; 0.645 seeded with skips; 0.591 age-ordered).
+    assert!(eb >= 0.62, "capped efficiency {eb:.3}");
+    assert!(used_b / nb as f64 >= 0.9 * used_a / na as f64);
 }
 
 /// Steady state with mixed threads: fill of workers handed out at one slot.
@@ -95,6 +99,7 @@ fn probe_steady_state_mixed() {
         "steady mixed capped: {n} workers, eff {e:.3}, core-s/worker {:.0}",
         used / n as f64
     );
+    assert!(e >= 0.59, "steady efficiency {e:.3}");
     for w in &ws {
         let c: f64 = w
             .tasks

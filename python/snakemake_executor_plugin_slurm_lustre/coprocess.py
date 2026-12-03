@@ -41,6 +41,9 @@ from .formats import (
 
 #: Seconds to wait for one reply (a pack of 50k tasks takes ~0.2 s).
 REPLY_TIMEOUT_S = 120.0
+#: A reply must be complete within this many reply timeouts, however it
+#: trickles in (each chunk restarts the reply timeout).
+REPLY_OVERALL_FACTOR = 10
 CRASH_WINDOW_S = 600.0
 CRASHES_BEFORE_NO_HISTORY = 3
 
@@ -104,6 +107,9 @@ class PlanProcess:
         self._next_id = 1
         self._out_buf = bytearray()
         self._err_buf = b""
+        #: stderr reached EOF: no longer selected (it would be readable,
+        #: at EOF, for ever, review P10R3-4).
+        self._err_closed = False
         #: Recent stderr lines (for refusal reasons).
         self.recent: deque[str] = deque(maxlen=1000)
         argv = [str(binary), "plan", "--serve"] + (
@@ -199,6 +205,9 @@ class PlanProcess:
         progress: each chunk read restarts it, so a large reply that is
         still arriving is not taken for a hung co-process."""
         deadline = time.monotonic() + self.timeout
+        # A reply that trickles in without ever ending is a crash too
+        # (review P10R3-4).
+        overall = time.monotonic() + REPLY_OVERALL_FACTOR * self.timeout
         searched = 0
         while True:
             nl = self._out_buf.find(b"\n", searched)
@@ -207,11 +216,18 @@ class PlanProcess:
                 del self._out_buf[: nl + 1]
                 return line.decode("utf-8", errors="replace")
             searched = len(self._out_buf)
-            left = deadline - time.monotonic()
+            now = time.monotonic()
+            left = deadline - now
             if left <= 0:
                 raise PlanCrash(f"no reply from plan --serve within {self.timeout} s")
+            if now >= overall:
+                raise PlanCrash(
+                    "no complete reply from plan --serve within "
+                    f"{REPLY_OVERALL_FACTOR * self.timeout:.0f} s"
+                )
+            fds = [self._out] if self._err_closed else [self._out, self._err]
             try:
-                ready, _, _ = select.select([self._out, self._err], [], [], left)
+                ready, _, _ = select.select(fds, [], [], min(left, overall - now))
             except (OSError, ValueError) as e:
                 raise PlanCrash(f"cannot read from plan --serve: {e}") from e
             if self._err in ready:
@@ -241,6 +257,7 @@ class PlanProcess:
             except (BlockingIOError, OSError, ValueError):
                 break
             if not chunk:
+                self._err_closed = True
                 break
             self._err_buf += chunk
         *lines, self._err_buf = self._err_buf.split(b"\n")

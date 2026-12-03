@@ -26,6 +26,8 @@
 //! - Long runs and tasks that need their own worker are packed alone
 //!   ([`PackConfig::single`]).
 
+use std::collections::HashSet;
+
 use sls_schema::protocol::{PlanSettings, WorkerShape};
 
 use crate::sim::{self, Capacity, Need, SimTask, Simulation};
@@ -38,6 +40,10 @@ pub const OVERHEAD_SHARE: f64 = 0.03;
 pub const SIMULATE_ABOVE: f64 = 0.9;
 /// After the bisection, the next prefixes tried one by one.
 pub const LINEAR_EXTENSION: usize = 4;
+/// The seeded packing (P10) skips over the tasks that stop a worker's fill
+/// at most this many times (the k-th skip passes 2^k tasks), while the
+/// worker is not nearly full.
+pub const MAX_SKIPS: usize = 12;
 
 /// Bytes rounded up to whole MiB.
 pub fn ceil_mib(bytes: u64) -> u64 {
@@ -321,6 +327,12 @@ impl PackConfig {
         self.pack_order(items, &order, cores, max_tasks)
     }
 
+    /// Whether a worker's simulated makespan reaches the share
+    /// [`SIMULATE_ABOVE`] of the makespan target (no point in skipping).
+    fn nearly_full(&self, w: &Planned) -> bool {
+        w.makespan_s >= SIMULATE_ABOVE * self.makespan_target()
+    }
+
     /// One worker from the start of `rest` (in that order): the largest
     /// prefix that fits (see the module docs). `full`: it was closed by the
     /// target or the task cap, not by the end of `rest`.
@@ -445,20 +457,52 @@ impl PackConfig {
         let mut left = items.len();
         let mut workers = Vec::new();
         let mut seed = 0;
+        // The first index of `by_size` that may be unused (they are taken
+        // largest first, so the used ones gather at the front).
+        let mut front = 0;
         while left > 0 && workers.len() < max_workers {
             while used[seed] {
                 seed += 1;
             }
-            let mut rest = Vec::with_capacity(max_tasks.min(left));
-            rest.push(seed);
-            rest.extend(
-                by_size
-                    .iter()
-                    .copied()
-                    .filter(|&i| !used[i] && i != seed)
-                    .take(max_tasks - 1),
-            );
+            while front < by_size.len() && used[by_size[front]] {
+                front += 1;
+            }
+            // Tasks that stopped the fill are skipped for this worker, so
+            // that a task that cannot share a worker with the seed does not
+            // leave the seed alone (review P10R3-1): the k-th skip passes
+            // over the stopping task and the 2^k - 1 candidates after it
+            // (several distinct blockers are passed quickly; the skipped
+            // tasks stay held for the next workers).
+            let mut skipped: HashSet<usize> = HashSet::new();
+            let candidates = |skipped: &HashSet<usize>| {
+                let mut rest = Vec::with_capacity(max_tasks.min(left));
+                rest.push(seed);
+                rest.extend(
+                    by_size[front..]
+                        .iter()
+                        .copied()
+                        .filter(|&i| !used[i] && i != seed && !skipped.contains(&i))
+                        .take(max_tasks - 1),
+                );
+                rest
+            };
+            let mut rest = candidates(&skipped);
             let mut w = self.grow(items, &rest, cores, max_tasks);
+            let mut skips = 0;
+            while w.tasks.len() < rest.len()
+                && w.tasks.len() < max_tasks
+                && skips < MAX_SKIPS
+                && !self.nearly_full(&w)
+            {
+                let m = w.tasks.len();
+                skipped.extend(rest[m..].iter().take(1 << skips));
+                skips += 1;
+                rest = candidates(&skipped);
+                let next = self.grow(items, &rest, cores, max_tasks);
+                if next.tasks.len() > w.tasks.len() {
+                    w = next;
+                }
+            }
             // The chosen tasks admitted largest first (a long seed admitted
             // first could hold cores that wide tasks wait for), if they all
             // fit that way too.

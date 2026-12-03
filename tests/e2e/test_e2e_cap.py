@@ -26,7 +26,9 @@ rule all:
 rule a:
     output: "res/{i}/a.txt"
     resources: runtime=1, mem_mb=100
-    shell: "sleep 1; echo {wildcards.i} > {output}"
+    # Long enough that a worker is still queued or running at the next
+    # status cycle (1 s), so the cap holds jobs back and logs it.
+    shell: "sleep 4; echo {wildcards.i} > {output}"
 
 rule fb:
     output: "fb/{i}/x.txt"

@@ -168,8 +168,10 @@ def test_large_reply_is_read_linearly_and_progress_restarts_the_timeout(
     tmp_path: Path,
 ) -> None:
     """P10: a reply of ~10^2 MB (10^5-10^6 predictions) arrives in many
-    chunks; reading it is linear, and the timeout counts from the last
-    chunk, so a slow but progressing reply is no crash."""
+    chunks, and the timeout counts from the last chunk, so a slow but
+    progressing reply is no crash. (At 40 MB the quadratic reader of
+    before would pass too; the reader is linear by construction: a
+    bytearray grown in place, only new bytes searched.)"""
     body = (
         "out = sys.stdout.buffer\n"
         "for _ in range(40):\n"
@@ -196,5 +198,32 @@ def test_no_progress_is_a_crash(tmp_path: Path) -> None:
     try:
         with pytest.raises(PlanCrash, match="no reply"):
             plan._read_line()
+    finally:
+        plan.kill()
+
+
+def test_a_trickling_reply_has_an_overall_bound(tmp_path: Path) -> None:
+    """Review P10R3-4: a reply that keeps trickling in without a newline is a
+    crash after REPLY_OVERALL_FACTOR reply timeouts; stderr at EOF is not
+    selected again (no busy loop)."""
+    from snakemake_executor_plugin_slurm_lustre import coprocess
+
+    body = (
+        "sys.stderr.close()\n"
+        "while True:\n"
+        "    sys.stdout.buffer.write(b'x'); sys.stdout.flush(); time.sleep(0.05)\n"
+    )
+    plan = PlanProcess(
+        _fake_plan(tmp_path, body), no_history=True, log=lambda _: None, timeout=0.2
+    )
+    try:
+        start = time.monotonic()
+        cpu = time.process_time()
+        with pytest.raises(PlanCrash, match="no complete reply"):
+            plan._read_line()
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.2 * coprocess.REPLY_OVERALL_FACTOR + 2
+        # Waiting in select, not spinning on the closed stderr.
+        assert time.process_time() - cpu < elapsed / 2
     finally:
         plan.kill()
