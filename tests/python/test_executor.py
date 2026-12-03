@@ -119,7 +119,8 @@ def test_ticks_between_cycles_do_not_walk_the_registry() -> None:
         entries=entries,
         cycle=lambda: cycles.append(1),
     )
-    executor._last_cycle = 0.0
+    # Long ago (time.monotonic() can be small on a freshly booted machine).
+    executor._last_cycle = -1e18
     # A cycle: filtered.
     assert asyncio.run(collect(executor, [in_flight, reported])) == [in_flight]
     assert cycles == [1]
