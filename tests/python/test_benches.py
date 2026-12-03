@@ -2,6 +2,7 @@
 tiny sizes, so they do not rot. Timings are recorded in docs/benchmarks.md,
 not checked here."""
 
+import importlib.metadata
 import importlib.util
 import json
 import signal
@@ -101,6 +102,8 @@ def test_main_process_throughput_inputs_and_cap(tmp_path: Path) -> None:
     assert result["input_files"] == 2
     assert result["max_workers"] == 1
     assert result["snakemake_jobs"] == 10_000_000
+    # P11: which Snakemake (the fork or stock) the numbers are from.
+    assert result["snakemake_version"] == importlib.metadata.version("snakemake")
     assert sorted(p.name for p in (inputs / "0").iterdir())[:3] == [
         "0.0.txt",
         "0.1.txt",

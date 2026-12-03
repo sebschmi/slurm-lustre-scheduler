@@ -1,5 +1,8 @@
 # Development and CI tools (the plugin's own dependencies are in pyproject.toml).
-snakemake==9.27.1
+# Snakemake: Sebastian's fork 9.27.2+sls1 (P11; docs/user-guide.md, "Installation"),
+# pinned to a commit; pip needs git. Keep the commit in sync with
+# .github/workflows/ci.yml and the docs (tests/python/test_docs.py checks it).
+snakemake @ git+https://github.com/sebschmi/snakemake.git@db0caf2af8602fef2d8c2c842c6e931dd8925c47
 maturin==1.16.0
 ruff==0.17.6
 mypy==2.4.1

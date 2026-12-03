@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from conftest import plugin_ran, wheel_installed
+from snakemake_executor_plugin_slurm_lustre import selftest
 from snakemake_executor_plugin_slurm_lustre.profile_check import (
     problems_in_profile,
     read_profile_file,
@@ -206,11 +207,16 @@ def tse_profile_copy(tmp_path: Path, *drop: str) -> Path:
 
 
 def test_tse_profile_starts_the_executor(tmp_path: Path, fake_binary: Path) -> None:
-    """Snakemake 9.27.1 reads the profile and the plugin validates its
-    settings against a workflow with TSE's rule names."""
+    """Snakemake (the fork or stock 9.27.x) reads the profile and the plugin
+    validates its settings against a workflow with TSE's rule names; it names
+    the Snakemake it runs on (P11)."""
+    from snakemake import __version__
+
     output = run_with_tse_profile(tmp_path, fake_binary, tse_profile_copy(tmp_path))
     assert RERUN_WARNING not in output, output
     assert "not in the workflow" not in output, output
+    _, message = selftest.snakemake_version_message(str(__version__))
+    assert output.count(message) == 1, output
 
 
 def test_rerun_incomplete_warning_without_the_key(
@@ -281,7 +287,7 @@ def snakemake_is_fork() -> bool:
     to local jobs in remote mode; stock 9.27.x ignores it."""
     from snakemake import __version__
 
-    return "+sls" in str(__version__)
+    return selftest.snakemake_is_fork(str(__version__))
 
 
 def profile_variant(tmp_path: Path, name: str, local_cores: bool) -> Path:
@@ -414,3 +420,27 @@ def test_guide_prose_numbers_follow_the_defaults() -> None:
         f"at most {d.calibration_max_wait // 60} min",
     ):
         assert needle in holding, needle
+
+
+#: Where the Snakemake fork is pinned (P11): one commit everywhere.
+FORK_PIN = re.compile(
+    r"snakemake @ git\+https://github\.com/sebschmi/snakemake\.git@([0-9a-f]+)"
+)
+FORK_PIN_FILES = (
+    "requirements-dev.txt",
+    ".github/workflows/ci.yml",
+    "docs/user-guide.md",
+    "README.md",
+)
+
+
+def test_snakemake_fork_pinned_to_one_commit() -> None:
+    """P11: CI, the dev requirements and the docs install the same commit
+    of the fork (a full commit hash, not a branch)."""
+    commits: dict[str, set[str]] = {}
+    for name in FORK_PIN_FILES:
+        commits[name] = set(FORK_PIN.findall((ROOT / name).read_text()))
+    assert all(commits.values()), commits
+    pins = set().union(*commits.values())
+    assert len(pins) == 1, commits
+    assert all(len(pin) == 40 for pin in pins), pins

@@ -58,8 +58,9 @@ Measured (from /proc, sampled every 0.5 s, and Snakemake's log time stamps,
 Stopping: at ``--timeout``, or on Ctrl-C of the bench (Snakemake runs in its
 own session and does not see a terminal's Ctrl-C), the bench sends SIGINT to
 Snakemake's process group, again every 10 s until Snakemake logs that it is
-terminating (Snakemake 9.27.1 defers a SIGINT that arrives while one of its
-coroutines runs, e.g. while it prepares a job with very many inputs), and
+terminating (stock Snakemake 9.27 defers a SIGINT that arrives while one of
+its coroutines runs, e.g. while it prepares a job with very many inputs; the
+fork handles the first one at once, so it is never resent there), and
 waits up to 60 s in all (600 s with ``--slurm real``, while Snakemake cancels
 its workers). A Ctrl-C while the bench is already stopping (after the timeout
 or a first Ctrl-C), or the end of that wait, SIGKILLs Snakemake (with real
@@ -82,6 +83,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
@@ -353,8 +355,8 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
 
             def stop() -> None:
                 # SIGINT, as a Ctrl-C would: Snakemake cancels its workers
-                # (with real Slurm that takes a while), then exits. Snakemake
-                # 9.27.1 defers a SIGINT that arrives while one of its
+                # (with real Slurm that takes a while), then exits. Stock
+                # Snakemake 9.27 defers a SIGINT that arrives while one of its
                 # coroutines runs (asyncio.Runner turns the first one into a
                 # task cancellation, which takes effect only when the
                 # coroutine waits or ends; a second SIGINT interrupts at
@@ -463,6 +465,9 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
         "rate": args.rate,
         "scheduler": args.scheduler,
         "scheduler_subsample": args.scheduler_subsample,
+        # The fork (9.27.2+sls1) or stock (P11); Snakemake runs as
+        # `python -m snakemake` in this environment.
+        "snakemake_version": version("snakemake"),
         "timed_out": timed_out,
         "interrupted": interrupted,
         "killed": killed,
