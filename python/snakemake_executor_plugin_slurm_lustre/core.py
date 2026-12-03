@@ -2120,9 +2120,11 @@ class Engine:
         """Logs when the worker cap holds jobs back (P10): at the start of
         such a period and every CAP_LOG_INTERVAL_S while it lasts; and a
         warning when no worker has ended for CAP_STUCK_S at the cap."""
+        # Workers that ended (own collected, adopted ones gone); a new
+        # adoption is no progress (P10R2-7).
         progress = (
             self.collected_workers,
-            -len(self.adopted_names),
+            self.recovery.gone if self.recovery is not None else 0,
         )
         if progress != self.cap_progress:
             self.cap_progress = progress
@@ -2160,8 +2162,9 @@ class Engine:
                 if w.pending_reason:
                     state += f" ({w.pending_reason})"
                 states[state] += 1
-            if self.adopted_names:
-                states["adopted from a dead run"] += len(self.adopted_names)
+            adopted = self.recovery.active_workers() if self.recovery else 0
+            if adopted:
+                states["adopted from a dead run"] += adopted
             self.host.warning(
                 f"slurm-lustre: at the worker cap (max_workers "
                 f"{self.raw.max_workers}) and no worker has ended for "

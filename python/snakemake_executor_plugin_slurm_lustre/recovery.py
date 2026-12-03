@@ -843,6 +843,9 @@ class Recovery:
         )
         self.me = Identity.me()
         self.orphans: dict[tuple[str, int], Orphan] = {}
+        #: Adopted workers forgotten (collected or never submitted): the
+        #: worker cap's progress (P10).
+        self.gone = 0
         self.matches: dict[MatchKey, OrphanSuccess] = {}
         #: Names of orphans found never submitted: a late job is cancelled.
         self.abandoned: set[str] = set()
@@ -1587,7 +1590,9 @@ class Recovery:
     def _forget(self, o: Orphan) -> None:
         """The orphan leaves the conflict map; blocked jobs are checked
         against the match map before they are unblocked (R4)."""
-        self.orphans.pop((str(o.run_id), o.seq), None)
+        if self.orphans.pop((str(o.run_id), o.seq), None) is not None:
+            # A worker gone from the cap's count (P10R2-7).
+            self.gone += 1
         self.engine.adopted_names.discard(str(o.name))
         released: list[Any] = []
         # Jobs whose result the orphan produced are done, whatever else

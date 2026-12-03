@@ -321,13 +321,168 @@ impl PackConfig {
         self.pack_order(items, &order, cores, max_tasks)
     }
 
-    /// [`PackConfig::pack`] with the items taken in the caller's order
-    /// (P10: under the worker cap, oldest first, so that the first workers
-    /// hold the oldest tasks). The admission order within a worker is that
-    /// order too; every worker is simulated as it is handed out.
-    pub fn pack_in_order(&self, items: &[Item], cores: Cores, max_tasks: usize) -> Vec<Planned> {
-        let order: Vec<usize> = (0..items.len()).collect();
-        self.pack_order(items, &order, cores, max_tasks)
+    /// One worker from the start of `rest` (in that order): the largest
+    /// prefix that fits (see the module docs). `full`: it was closed by the
+    /// target or the task cap, not by the end of `rest`.
+    fn grow(&self, items: &[Item], rest: &[usize], cores: Cores, max_tasks: usize) -> Planned {
+        let max_tasks = max_tasks.max(1);
+        let target = self.makespan_target();
+        let shape = self.shape_for(&items[rest[0]]).clone();
+        let max_n = rest.len().min(max_tasks);
+        // Grow while the lower bound stays within the target.
+        let mut sums = Sums::default();
+        let mut upper = 0;
+        let mut below = 0;
+        for (k, &i) in rest[..max_n].iter().enumerate() {
+            add(&mut sums, &items[i], self);
+            let cap = self.capacity(&shape, cores, &sums);
+            let mut lb = (sums.core_s / f64::from(cap.cores.max(1))).max(sums.max_planned);
+            if cap.mem_bytes > 0 {
+                lb = lb.max(sums.mem_s / cap.mem_bytes as f64);
+            }
+            if k > 0 && lb > target {
+                break;
+            }
+            upper = k + 1;
+            if lb < SIMULATE_ABOVE * target {
+                below = k + 1;
+            }
+        }
+        // The largest prefix that fits, by bisection.
+        let (mut lo, mut hi) = (1usize, upper + 1);
+        let mut best = None;
+        for candidate in [upper, below] {
+            if candidate >= lo && candidate < hi {
+                let r = self.try_prefix(items, &rest[..candidate], &shape, cores);
+                if r.0 {
+                    lo = candidate;
+                    best = Some(r);
+                } else {
+                    hi = candidate;
+                }
+            }
+            if lo + 1 >= hi {
+                break;
+            }
+        }
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let r = self.try_prefix(items, &rest[..mid], &shape, cores);
+            if r.0 {
+                lo = mid;
+                best = Some(r);
+            } else {
+                hi = mid;
+            }
+        }
+        // A short linear extension past the bisection (non-monotone
+        // cases, see the module docs).
+        // It keeps going while it finds fitting prefixes, so the
+        // prefix after the chosen one always was tried and did not fit
+        // (or its lower bound already exceeds the target).
+        let mut candidate = lo + 2;
+        while candidate <= upper && candidate <= lo + LINEAR_EXTENSION {
+            let r = self.try_prefix(items, &rest[..candidate], &shape, cores);
+            if r.0 {
+                lo = candidate;
+                best = Some(r);
+            }
+            candidate += 1;
+        }
+        let m = lo;
+        // `best` is always the simulation of `lo`, if `lo` was tried.
+        let (_, _, simulation) = match best {
+            Some(r) => r,
+            None => self.try_prefix(items, &rest[..m], &shape, cores),
+        };
+        let tasks: Vec<usize> = rest[..m].to_vec();
+        let full = m == max_tasks || m < rest.len();
+        let max_threads = tasks.iter().map(|&i| items[i].threads).max().unwrap_or(1);
+        // Cores admission can never use are not requested (P5-3).
+        let worker_cores = max_threads.max(simulation.peak_cores);
+        let admission_cores = worker_cores;
+        let admission_mem = simulation.peak_mem_bytes;
+        let walltime_s = self.normal_walltime(simulation.makespan_s);
+        Planned {
+            planned_time_s: tasks.iter().map(|&i| items[i].planned_time_s).collect(),
+            admission_mem_bytes: tasks
+                .iter()
+                .map(|&i| self.admission_mem(items[i].admission_mem_bytes))
+                .collect(),
+            mem_bytes: self.worker_mem(m, worker_cores, admission_mem),
+            tasks,
+            cores: worker_cores,
+            admission_cores,
+            admission_mem_bytes_total: admission_mem,
+            walltime_s,
+            makespan_s: simulation.makespan_s,
+            full,
+        }
+    }
+
+    /// Packs `items`, given oldest first, into at most `max_workers`
+    /// workers (P10, under the worker cap): each worker is seeded with the
+    /// oldest task not yet packed and filled largest first from the rest
+    /// (the seed is admitted first). So the oldest tasks go out first, in
+    /// full workers, and the packing stays close to largest first. Tasks
+    /// not packed are not returned.
+    pub fn pack_seeded(
+        &self,
+        items: &[Item],
+        cores: Cores,
+        max_tasks: usize,
+        max_workers: usize,
+    ) -> Vec<Planned> {
+        let max_tasks = max_tasks.max(1);
+        let mut by_size: Vec<usize> = (0..items.len()).collect();
+        by_size.sort_by(|&a, &b| {
+            items[b]
+                .order_key
+                .total_cmp(&items[a].order_key)
+                .then(a.cmp(&b))
+        });
+        let mut used = vec![false; items.len()];
+        let mut left = items.len();
+        let mut workers = Vec::new();
+        let mut seed = 0;
+        while left > 0 && workers.len() < max_workers {
+            while used[seed] {
+                seed += 1;
+            }
+            let mut rest = Vec::with_capacity(max_tasks.min(left));
+            rest.push(seed);
+            rest.extend(
+                by_size
+                    .iter()
+                    .copied()
+                    .filter(|&i| !used[i] && i != seed)
+                    .take(max_tasks - 1),
+            );
+            let mut w = self.grow(items, &rest, cores, max_tasks);
+            // The chosen tasks admitted largest first (a long seed admitted
+            // first could hold cores that wide tasks wait for), if they all
+            // fit that way too.
+            let mut sorted = w.tasks.clone();
+            sorted.sort_by(|&a, &b| {
+                items[b]
+                    .order_key
+                    .total_cmp(&items[a].order_key)
+                    .then(a.cmp(&b))
+            });
+            if sorted != w.tasks {
+                let alt = self.grow(items, &sorted, cores, sorted.len());
+                if alt.tasks.len() == sorted.len() && alt.walltime_s <= w.walltime_s {
+                    w = alt;
+                }
+            }
+            w.full = w.tasks.len() == max_tasks || w.tasks.len() < left;
+            for &i in &w.tasks {
+                used[i] = true;
+            }
+            left -= w.tasks.len();
+            workers.push(w);
+        }
+        workers
     }
 
     fn pack_order(
@@ -338,103 +493,13 @@ impl PackConfig {
         max_tasks: usize,
     ) -> Vec<Planned> {
         let max_tasks = max_tasks.max(1);
-        let target = self.makespan_target();
         let mut workers = Vec::new();
         let mut pos = 0;
         while pos < order.len() {
             let rest = &order[pos..];
-            let shape = self.shape_for(&items[rest[0]]).clone();
-            let max_n = rest.len().min(max_tasks);
-            // Grow while the lower bound stays within the target.
-            let mut sums = Sums::default();
-            let mut upper = 0;
-            let mut below = 0;
-            for (k, &i) in rest[..max_n].iter().enumerate() {
-                add(&mut sums, &items[i], self);
-                let cap = self.capacity(&shape, cores, &sums);
-                let mut lb = (sums.core_s / f64::from(cap.cores.max(1))).max(sums.max_planned);
-                if cap.mem_bytes > 0 {
-                    lb = lb.max(sums.mem_s / cap.mem_bytes as f64);
-                }
-                if k > 0 && lb > target {
-                    break;
-                }
-                upper = k + 1;
-                if lb < SIMULATE_ABOVE * target {
-                    below = k + 1;
-                }
-            }
-            // The largest prefix that fits, by bisection.
-            let (mut lo, mut hi) = (1usize, upper + 1);
-            let mut best = None;
-            for candidate in [upper, below] {
-                if candidate >= lo && candidate < hi {
-                    let r = self.try_prefix(items, &rest[..candidate], &shape, cores);
-                    if r.0 {
-                        lo = candidate;
-                        best = Some(r);
-                    } else {
-                        hi = candidate;
-                    }
-                }
-                if lo + 1 >= hi {
-                    break;
-                }
-            }
-            while lo + 1 < hi {
-                let mid = lo + (hi - lo) / 2;
-                let r = self.try_prefix(items, &rest[..mid], &shape, cores);
-                if r.0 {
-                    lo = mid;
-                    best = Some(r);
-                } else {
-                    hi = mid;
-                }
-            }
-            // A short linear extension past the bisection (non-monotone
-            // cases, see the module docs).
-            // It keeps going while it finds fitting prefixes, so the
-            // prefix after the chosen one always was tried and did not fit
-            // (or its lower bound already exceeds the target).
-            let mut candidate = lo + 2;
-            while candidate <= upper && candidate <= lo + LINEAR_EXTENSION {
-                let r = self.try_prefix(items, &rest[..candidate], &shape, cores);
-                if r.0 {
-                    lo = candidate;
-                    best = Some(r);
-                }
-                candidate += 1;
-            }
-            let m = lo;
-            // `best` is always the simulation of `lo`, if `lo` was tried.
-            let (_, _, simulation) = match best {
-                Some(r) => r,
-                None => self.try_prefix(items, &rest[..m], &shape, cores),
-            };
-            let tasks: Vec<usize> = rest[..m].to_vec();
-            let last = pos + m == order.len();
-            let full = m == max_tasks || !last;
-            let max_threads = tasks.iter().map(|&i| items[i].threads).max().unwrap_or(1);
-            // Cores admission can never use are not requested (P5-3).
-            let worker_cores = max_threads.max(simulation.peak_cores);
-            let admission_cores = worker_cores;
-            let admission_mem = simulation.peak_mem_bytes;
-            let walltime_s = self.normal_walltime(simulation.makespan_s);
-            workers.push(Planned {
-                planned_time_s: tasks.iter().map(|&i| items[i].planned_time_s).collect(),
-                admission_mem_bytes: tasks
-                    .iter()
-                    .map(|&i| self.admission_mem(items[i].admission_mem_bytes))
-                    .collect(),
-                mem_bytes: self.worker_mem(m, worker_cores, admission_mem),
-                tasks,
-                cores: worker_cores,
-                admission_cores,
-                admission_mem_bytes_total: admission_mem,
-                walltime_s,
-                makespan_s: simulation.makespan_s,
-                full,
-            });
+            let w = self.grow(items, rest, cores, max_tasks);
+            let m = w.tasks.len();
+            workers.push(w);
             pos += m;
         }
         workers

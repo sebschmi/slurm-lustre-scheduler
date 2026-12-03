@@ -1334,9 +1334,10 @@ proptest! {
 
 #[test]
 fn cap_old_small_tasks_go_first_in_a_full_worker() {
-    // P10R1-1: under the cap the pool is packed oldest first, so the old
-    // small tasks are in the first worker, and that worker is full (filled
-    // with younger big tasks), not a partial worker of the small ones.
+    // P10R1-1, P10R2-1: under the cap each worker is seeded with the oldest
+    // task left and filled largest first, so every old small task goes out
+    // in one of the next workers, and those workers are full (filled with
+    // younger big tasks), not a partial worker of the small ones.
     let mut p = planner();
     for n in 0..3 {
         p.add(task(n, "small", 1), prediction(10.0, 100 * MIB));
@@ -1350,6 +1351,17 @@ fn cap_old_small_tasks_go_first_in_a_full_worker() {
             next += 1;
         }
         now += 60.0;
+        // The oldest held task goes out in this round's worker.
+        let oldest = p
+            .ids(HeldState::Held)
+            .into_iter()
+            .min_by(|a, b| {
+                p.packable_since(a)
+                    .unwrap_or(now)
+                    .total_cmp(&p.packable_since(b).unwrap_or(now))
+                    .then(a.cmp(b))
+            })
+            .unwrap();
         let out = p.pack_capped(now, &BUSY, false, Some(1), &NO_CAL);
         assert_eq!(out.workers.len(), 1);
         let ids: Vec<TaskId> = out.workers[0]
@@ -1358,19 +1370,57 @@ fn cap_old_small_tasks_go_first_in_a_full_worker() {
             .map(|t| t.task_id.clone())
             .collect();
         assert!(ids.len() >= 30, "round {round}: {} tasks", ids.len());
-        if round == 0 {
-            assert!((0..3).all(|n| ids.contains(&id(n))), "{ids:?}");
-        }
-        // Oldest first: no held task is older than a packed one.
-        let newest_packed = ids
-            .iter()
-            .map(|t| p.packable_since(t).unwrap_or(now))
-            .fold(f64::MIN, f64::max);
-        for held in p.ids(HeldState::Held) {
-            if let Some(since) = p.packable_since(&held) {
-                assert!(since >= newest_packed - 1e-9);
-            }
+        assert!(
+            ids.contains(&oldest),
+            "round {round}: {oldest:?} not in {ids:?}"
+        );
+        if round < 3 {
+            assert!(ids.contains(&id(round)), "round {round}: {ids:?}");
         }
         p.submitted(&ids);
     }
+}
+
+#[test]
+fn cap_pool_bounds_are_applied() {
+    // P10R2-4: with k free slots at most k x max_tasks_per_worker shell
+    // tasks, k x fallback_tasks_per_worker fallback tasks and k long runs
+    // and own-worker tasks are packed, however many are held.
+    use sls_pack::planner::PoolSizes;
+    let mut p = planner_with(|s| s.max_tasks_per_worker = 5);
+    for n in 0..1000 {
+        add(&mut p, n, 1, 1.0);
+    }
+    for n in 1000..1100 {
+        let mut t = task(n, "fb", 1);
+        t.flags.fallback = true;
+        p.add(t, prediction(10.0, 100 * MIB));
+    }
+    for n in 2000..2100 {
+        add(&mut p, n, 1, 5000.0); // long runs
+    }
+    for n in 3000..3100 {
+        let mut t = task(n, "own", 1);
+        t.flags.own_worker = true;
+        p.add(t, prediction(10.0, 100 * MIB));
+    }
+    p.pack_capped(T0, &BUSY, false, Some(0), &NO_CAL);
+    assert_eq!(p.last_pool, PoolSizes::default());
+    p.pack_capped(T0 + 100.0, &BUSY, false, Some(2), &NO_CAL);
+    assert_eq!(
+        p.last_pool,
+        PoolSizes {
+            long: 2,
+            own: 2,
+            shell: 10,
+            fallback: 2
+        }
+    );
+    // Without a cap: everything.
+    let mut q = planner_with(|s| s.max_tasks_per_worker = 5);
+    for n in 0..1000 {
+        add(&mut q, n, 1, 1.0);
+    }
+    q.pack(T0, &BUSY, false, &NO_CAL);
+    assert_eq!(q.last_pool.shell, 1000);
 }

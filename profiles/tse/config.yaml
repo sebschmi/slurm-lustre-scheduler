@@ -130,8 +130,8 @@ slurm-lustre-version-factor-by: "tsalign:alignment_method"
 # 128 cores, `ukko&c`) hold 128 default workers of 16 cores; 150 keeps ~20 %
 # more queued, so a freed node is filled at once, and it stays below the 200
 # Slurm jobs that TSE's own profile (`jobs: 200`, one Slurm job per job)
-# allowed. At the cap the plugin holds the jobs and submits the best packing
-# of the oldest ones as workers end.
+# allowed. At the cap the plugin holds the jobs; as workers end it submits
+# workers that start with the oldest held jobs (filled with the largest).
 slurm-lustre-max-workers: 150
 # The defaults fit turso; listed here as the knobs most likely to be tuned
 # after the pilot.

@@ -146,6 +146,16 @@ pub struct PackOutcome {
     pub messages: Vec<(Level, String)>,
 }
 
+/// What the last `pack` considered for packing (for tests of the pool
+/// bounds, P10R2-4): long runs, own-worker tasks, shell and fallback tasks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PoolSizes {
+    pub long: usize,
+    pub own: usize,
+    pub shell: usize,
+    pub fallback: usize,
+}
+
 /// The held set.
 #[derive(Clone, Debug)]
 pub struct Planner {
@@ -156,6 +166,8 @@ pub struct Planner {
     /// State changes of a reply that was not delivered, sent first with
     /// the next `pack` ([`Planner::requeue`]).
     unsent: Vec<StateChange>,
+    /// The pool sizes of the last `pack`.
+    pub last_pool: PoolSizes,
 }
 
 fn group_key(task: &PlanTask) -> GroupKey {
@@ -217,6 +229,7 @@ impl Planner {
             tasks: BTreeMap::new(),
             groups: BTreeMap::new(),
             unsent: Vec::new(),
+            last_pool: PoolSizes::default(),
         }
     }
 
@@ -472,15 +485,16 @@ impl Planner {
 
     /// Packs `ids` (shell tasks into normal workers, fallback tasks into
     /// their own or sequential batches). Returns each worker with its task
-    /// ids in admission order (its `tasks` are then 0..n). `in_order`: the
-    /// shell tasks are taken in the order of `ids` instead of largest
-    /// first ([`PackConfig::pack_in_order`]).
+    /// ids in admission order (its `tasks` are then 0..n). `seeded`: `ids`
+    /// are oldest first, and at most that many workers of each kind are
+    /// packed, each seeded with the oldest task left
+    /// ([`PackConfig::pack_seeded`]).
     fn pack_pool<'a>(
         &self,
         ids: &[&'a TaskId],
         shell_cores: Cores,
         fallback_per_worker: usize,
-        in_order: bool,
+        seeded: Option<usize>,
     ) -> Vec<(Planned, Vec<&'a TaskId>)> {
         fn split<'a>(mut w: Planned, ids: &[&'a TaskId]) -> (Planned, Vec<&'a TaskId>) {
             let mine = w.tasks.iter().map(|&i| ids[i]).collect();
@@ -497,10 +511,9 @@ impl Planner {
                 .map(|id| Self::item(&self.tasks[*id]))
                 .collect();
             let max = self.pack.max_tasks_per_worker;
-            let planned = if in_order {
-                self.pack.pack_in_order(&items, shell_cores, max)
-            } else {
-                self.pack.pack(&items, shell_cores, max)
+            let planned = match seeded {
+                Some(n) => self.pack.pack_seeded(&items, shell_cores, max, n),
+                None => self.pack.pack(&items, shell_cores, max),
             };
             for w in planned {
                 out.push(split(w, &shell));
@@ -520,7 +533,14 @@ impl Planner {
                     .iter()
                     .map(|id| Self::item(&self.tasks[*id]))
                     .collect();
-                for w in self.pack.pack(&items, Cores::Largest, fallback_per_worker) {
+                let planned = match seeded {
+                    Some(n) => {
+                        self.pack
+                            .pack_seeded(&items, Cores::Largest, fallback_per_worker, n)
+                    }
+                    None => self.pack.pack(&items, Cores::Largest, fallback_per_worker),
+                };
+                for w in planned {
                     out.push(split(w, &group));
                 }
             }
@@ -736,7 +756,21 @@ impl Planner {
         // fit the free slots, P10R1-2: a fallback sample takes one worker
         // per task, and its `calibration_max_wait` starts at the draw).
         let mut drawn: Vec<(GroupKey, Vec<TaskId>)> = Vec::new();
+        // Slots that the workers of samples drawn earlier and not yet
+        // submitted will take first (P10R2-5).
         let mut used = 0usize;
+        if slots > 0 && slots < usize::MAX {
+            let waiting: Vec<&TaskId> = self
+                .tasks
+                .iter()
+                .zip(&classes)
+                .filter(|(_, c)| matches!(c, Some((Class::Sample, _))))
+                .map(|((id, _), _)| id)
+                .collect();
+            if !waiting.is_empty() {
+                used = self.pack_pool(&waiting, Cores::OneWave, 1, None).len();
+            }
+        }
         if slots > 0 {
             let mut pending: HashMap<GroupRef<'_>, (f64, Vec<&TaskId>)> = HashMap::new();
             for ((id, h), c) in self.tasks.iter().zip(&classes) {
@@ -770,7 +804,32 @@ impl Planner {
                     continue;
                 }
                 let due = now - oldest >= hold.hold_time_s;
+                if !(due || (rule3 && need == Some(true))) {
+                    continue;
+                }
+                // The sample: a pseudo-random choice, without sorting (or
+                // cloning) the whole group, which waits here every cycle
+                // while its sample does not fit the free slots (P10R2-2).
+                let k = (hold.calibration_runs as usize).min(ids.len());
+                let by_key =
+                    |a: &&TaskId, b: &&TaskId| (shuffle_key(a), *a).cmp(&(shuffle_key(b), *b));
+                if k < ids.len() {
+                    ids.select_nth_unstable_by(k, by_key);
+                    ids.truncate(k);
+                }
+                ids.sort_by(by_key);
+                let needed = self.pack_pool(&ids, Cores::OneWave, 1, None).len().max(1);
+                // More workers than free slots: wait for slots, but at
+                // most `calibration_max_wait` past the hold time (a
+                // sample larger than the cap itself could never fit;
+                // its remaining workers then take the next slots).
+                let overdue = now - oldest >= hold.hold_time_s + hold.calibration_max_wait_s;
+                if used + needed > slots && !overdue {
+                    continue;
+                }
+                used += needed;
                 if need.is_none() && due {
+                    // Once, at the draw (P10R2-3).
                     out.messages.push((
                         Level::Warning,
                         format!(
@@ -784,21 +843,7 @@ impl Planner {
                         ),
                     ));
                 }
-                if due || (rule3 && need == Some(true)) {
-                    ids.sort_by_key(|id| (shuffle_key(id), (*id).clone()));
-                    ids.truncate(hold.calibration_runs as usize);
-                    let needed = self.pack_pool(&ids, Cores::OneWave, 1, false).len().max(1);
-                    // More workers than free slots: wait for slots, but at
-                    // most `calibration_max_wait` past the hold time (a
-                    // sample larger than the cap itself could never fit;
-                    // its remaining workers then take the next slots).
-                    let overdue = now - oldest >= hold.hold_time_s + hold.calibration_max_wait_s;
-                    if used + needed > slots && !overdue {
-                        continue;
-                    }
-                    used += needed;
-                    drawn.push((key, ids.into_iter().cloned().collect()));
-                }
+                drawn.push((key, ids.into_iter().cloned().collect()));
             }
         }
         for (key, mut sample) in drawn {
@@ -867,11 +912,16 @@ impl Planner {
         };
         // Long runs and own workers: one worker each, so at most `slots`
         // of them (P10R1-5).
-        for (_, id) in oldest_of(packable_aged(Class::Long), slots) {
+        let mut pool_sizes = PoolSizes::default();
+        let long = oldest_of(packable_aged(Class::Long), slots);
+        pool_sizes.long = long.len();
+        for (_, id) in long {
             let w = self.pack.single(&Self::item(&self.tasks[id]), false);
             workers.push(self.worker(w, &[id], PackReason::LongRun));
         }
-        for (_, id) in oldest_of(packable_aged(Class::Own), slots) {
+        let own = oldest_of(packable_aged(Class::Own), slots);
+        pool_sizes.own = own.len();
+        for (_, id) in own {
             let w = self.pack.single(&Self::item(&self.tasks[id]), true);
             workers.push(self.worker(w, &[id], PackReason::LongRun));
         }
@@ -880,7 +930,7 @@ impl Planner {
             .map(|x| x.1)
             .collect();
         // Fallback sample tasks one per worker, so each one is short.
-        for (w, ids) in self.pack_pool(&sample, Cores::OneWave, 1, false) {
+        for (w, ids) in self.pack_pool(&sample, Cores::OneWave, 1, None) {
             workers.push(self.worker(w, &ids, PackReason::Calibration));
         }
         // With a cap, only the oldest `slots` x `max_tasks_per_worker`
@@ -896,26 +946,31 @@ impl Planner {
             shell_aged,
             slots.saturating_mul(self.pack.max_tasks_per_worker),
         );
-        aged.extend(oldest_of(
+        pool_sizes.shell = aged.len();
+        let fb = oldest_of(
             fb_aged,
             slots.saturating_mul(self.pack.fallback_tasks_per_worker),
-        ));
+        );
+        pool_sizes.fallback = fb.len();
+        aged.extend(fb);
+        self.last_pool = pool_sizes;
         let oldest = aged.iter().map(|a| a.0).fold(f64::INFINITY, f64::min);
         let normal: Vec<&TaskId> = aged.iter().map(|a| a.1).collect();
         if !normal.is_empty() {
             let rule2 = now - oldest >= hold.hold_time_s;
             let fb_per = self.pack.fallback_tasks_per_worker;
-            let mut planned = self.pack_pool(&normal, Cores::Shape, fb_per, false);
+            let mut planned = self.pack_pool(&normal, Cores::Shape, fb_per, None);
             if workers.len() + planned.len() > slots {
-                // More workers than slots: packed again oldest first, so
-                // that the first workers hold the oldest tasks and are full
-                // (largest first would leave the small tasks, old or not,
-                // to the last, partial worker, which would then take the
-                // slot of the oldest task, P10R1-1); the last, partial
-                // worker then has the youngest tasks and ranks last.
+                // More workers than slots: packed again, each worker seeded
+                // with the oldest task left and filled largest first, so
+                // that the oldest tasks go first and in full workers
+                // (largest first alone would leave the small tasks, old or
+                // not, to the last, partial worker, which would then take
+                // the slot of the oldest task, P10R1-1; packing in age
+                // order lost ~10 % of the fill with mixed tasks, P10R2-1).
                 aged.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(b.1)));
                 let by_age: Vec<&TaskId> = aged.iter().map(|a| a.1).collect();
-                planned = self.pack_pool(&by_age, Cores::Shape, fb_per, true);
+                planned = self.pack_pool(&by_age, Cores::Shape, fb_per, Some(slots));
             }
             let (fb, shell): (Vec<_>, Vec<_>) = planned
                 .into_iter()

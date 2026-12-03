@@ -1584,3 +1584,23 @@ def test_worker_cap_keep_going_continues(tmp_path: Path) -> None:
         assert len(rig.host.kinds("error")) == 1
     finally:
         rig.close()
+
+
+def test_worker_cap_failed_sbatch_frees_its_slot(tmp_path: Path) -> None:
+    """A worker whose sbatch failed takes its slot only until the existence
+    check found it missing (review P10R2 probe); then the jobs drain."""
+    rig = Rig(tmp_path, max_workers=1, max_tasks_per_worker=2)
+    rig.engine.start()
+    try:
+        rig.submit(*jobs(6))
+        rig.cluster.fail.add("sbatch")
+        rig.cycle()
+        assert rig.engine.active_workers() <= 1
+        for _ in range(10):
+            rig.cycle(advance=61)
+            assert rig.engine.active_workers() <= 1
+        rig.cluster.fail.discard("sbatch")
+        drain(rig, cap=1, rounds=400)
+        assert len(rig.host.kinds("success")) == 6
+    finally:
+        rig.close()
