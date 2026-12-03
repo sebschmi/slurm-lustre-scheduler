@@ -196,18 +196,16 @@ def test_no_progress_is_a_crash(tmp_path: Path) -> None:
         _fake_plan(tmp_path, body), no_history=True, log=lambda _: None, timeout=0.5
     )
     try:
-        with pytest.raises(PlanCrash, match="no reply"):
+        with pytest.raises(PlanCrash, match=r"no reply|KiB of its reply"):
             plan._read_line()
     finally:
         plan.kill()
 
 
 def test_a_trickling_reply_has_an_overall_bound(tmp_path: Path) -> None:
-    """Review P10R3-4: a reply that keeps trickling in without a newline is a
-    crash after REPLY_OVERALL_FACTOR reply timeouts; stderr at EOF is not
+    """Review P10R3-4, P10R4-4: a reply that only trickles in (less than
+    REPLY_MIN_BYTES per reply timeout) is a crash; stderr at EOF is not
     selected again (no busy loop)."""
-    from snakemake_executor_plugin_slurm_lustre import coprocess
-
     body = (
         "sys.stderr.close()\n"
         "while True:\n"
@@ -219,11 +217,29 @@ def test_a_trickling_reply_has_an_overall_bound(tmp_path: Path) -> None:
     try:
         start = time.monotonic()
         cpu = time.process_time()
-        with pytest.raises(PlanCrash, match="no complete reply"):
+        with pytest.raises(PlanCrash, match="KiB of its reply"):
             plan._read_line()
         elapsed = time.monotonic() - start
-        assert elapsed < 0.2 * coprocess.REPLY_OVERALL_FACTOR + 2
+        assert elapsed < 2
         # Waiting in select, not spinning on the closed stderr.
         assert time.process_time() - cpu < elapsed / 2
+    finally:
+        plan.kill()
+
+
+def test_a_starved_reader_is_not_taken_for_a_hung_coprocess(tmp_path: Path) -> None:
+    """Review P10R4-4: the reader does not run for longer than the reply
+    timeout (GIL, a long scheduler pass) while the co-process writes its
+    reply; the reply is read, not taken for a hang."""
+    body = (
+        "out = sys.stdout.buffer\n"
+        "out.write(b'y' * (1 << 22) + b'\\n'); out.flush(); time.sleep(5)\n"
+    )
+    plan = PlanProcess(
+        _fake_plan(tmp_path, body), no_history=True, log=lambda _: None, timeout=0.3
+    )
+    try:
+        time.sleep(1.0)  # the reader is "starved" for 3 reply timeouts
+        assert len(plan._read_line()) == 1 << 22
     finally:
         plan.kill()

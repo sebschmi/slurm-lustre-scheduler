@@ -1,5 +1,7 @@
-//! P10 review round 3 (#32): a task that cannot share a worker with the
-//! seed of a capped worker must not leave the seed alone (P10R3-1).
+//! P10 review round 3 (#32): tasks that cannot share a worker with others
+//! (blockers) never leave old small tasks in workers of their own under the
+//! cap (P10R3-1; with the P10R4-1 redesign the capped workers are those of
+//! the normal packing).
 
 mod common;
 
@@ -177,10 +179,11 @@ fn probe_many_distinct_blockers() {
         let out = p.pack_capped(T0 + 100.0, &BUSY, false, Some(3), &NO_CAL);
         show(&format!("{nb} blockers, cap 3"), &out.workers);
         assert_eq!(out.workers.len(), 3);
-        // Never the seed alone: filled with small tasks, or paired with a
-        // blocker into a worker that is nearly full by its makespan.
+        // The capped workers are workers of the normal (largest first)
+        // packing, which is what the uncapped packing hands out first: never
+        // a lone small task (review P10R4-1 redesign).
         assert!(out.workers.iter().all(|w| w.tasks.len() >= 2), "{nb}");
-        if nb <= 20 {
+        if nb <= 10 {
             assert!(out.workers.iter().all(|w| w.tasks.len() >= 600), "{nb}");
         }
     }

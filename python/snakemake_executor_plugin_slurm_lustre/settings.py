@@ -235,8 +235,9 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "workers, including fallback jobs, long runs and calibration samples "
         "(each is a Slurm job), and workers adopted from a dead run. At the "
         "cap the plugin keeps holding jobs and submits nothing; as workers end "
-        "it submits workers that start with the oldest held jobs, each filled "
-        "with the largest held jobs that fit. This cap, not "
+        "it submits full workers packed from the oldest held jobs (a partial "
+        "worker once its oldest job has waited hold_time + "
+        "target_worker_time). This cap, not "
         "Snakemake's jobs, limits what runs on the cluster: set jobs very "
         "high (P10). At most 100000.",
         minimum=1,
