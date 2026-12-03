@@ -40,6 +40,7 @@ def test_plugin_hot_paths_quick(tmp_path: Path) -> None:
         "conflicts-serialized",
         "local-conflicts",
         "seen-dirs-memory",
+        "held-jobs-memory",
         "closures",
         "manifest",
         "batch",
@@ -65,6 +66,52 @@ def test_main_process_throughput_tiny(tmp_path: Path) -> None:
     assert result["scheduler"] == "greedy"
     assert result["timed_out"] is False
     assert result["workers"] >= 1
+
+
+def test_main_process_throughput_inputs_and_cap(tmp_path: Path) -> None:
+    """P10: --input-files gives every job real input files in --input-dir
+    (Snakemake stats them in every selection pass); --max-workers caps the
+    workers; the submission timing is recorded."""
+    if not wheel_installed():
+        pytest.skip("needs the installed wheel's binary")
+    module = load("main_process_throughput")
+    out = tmp_path / "result.json"
+    inputs = tmp_path / "in"
+    code = module.main(
+        [
+            "--workdir",
+            str(tmp_path / "wf"),
+            "--jobs",
+            "30",
+            "--input-files",
+            "2",
+            "--input-dir",
+            str(inputs),
+            "--max-workers",
+            "1",
+            "--json",
+            str(out),
+            "--",
+            "--slurm-lustre-max-tasks-per-worker=10",
+        ]
+    )
+    result = json.loads(out.read_text())
+    assert code == 0, result
+    assert result["remote_finished"] == 30
+    assert result["input_files"] == 2
+    assert result["max_workers"] == 1
+    assert result["snakemake_jobs"] == 10_000_000
+    assert sorted(p.name for p in (inputs / "0").iterdir())[:3] == [
+        "0.0.txt",
+        "0.1.txt",
+        "1.0.txt",
+    ]
+    assert len(list((inputs / "0").iterdir())) == 60
+    snakefile = (tmp_path / "wf" / "Snakefile").read_text()
+    assert str(inputs) in snakefile
+    assert result["workers"] >= 3
+    assert result["first_submission_s"] is not None
+    assert result["max_submission_gap_s"] is not None
 
 
 def _bench(tmp_path: Path, jobs: int, *extra: str) -> "subprocess.Popen[bytes]":

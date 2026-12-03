@@ -12,11 +12,23 @@ usage:
   python bench/main_process_throughput.py --workdir DIR --jobs N
       [--slurm fake|real] [--snakemake-jobs J] [--rate R/1s]
       [--scheduler greedy|ilp] [--scheduler-subsample N] [--timeout S]
+      [--max-workers N] [--job-sleep S] [--input-files K] [--input-dir DIR]
       [--binary PATH] [--json FILE] [-- extra snakemake args]
 
 The workflow: N independent remote jobs ``results/{i}/out.txt`` (one
-directory per job, so nothing conflicts), each ``echo`` into its output,
-plus one local target rule ``all`` with all N outputs as inputs.
+directory per job, so nothing conflicts), each ``echo`` into its output
+(after ``sleep S`` with ``--job-sleep``), plus one local target rule ``all``
+with all N outputs as inputs. Snakemake's ``--jobs`` defaults to 10^7 (P10:
+``jobs:`` very high, the plugin caps the workers with ``max_workers``, set
+by ``--max-workers``; default: the plugin's default).
+
+``--input-files K`` gives every job K small input files
+``<input-dir>/<i // 1000>/<i>.<k>.txt`` (created before Snakemake starts;
+``--input-dir`` defaults to ``<workdir>/inputs``): Snakemake's scheduler
+then stats real files (``update_input_sizes``: exists and size of every
+input of the ready jobs it considers, in every selection pass), as TSE's
+jobs with inputs on Lustre do. Point ``--input-dir`` at the file system
+to measure (on turso: a directory on Lustre).
 Measured (from /proc, sampled every 0.5 s, and Snakemake's log time stamps,
 1 s resolution):
 
@@ -37,7 +49,11 @@ Measured (from /proc, sampled every 0.5 s, and Snakemake's log time stamps,
   Slurm commands); ``plan --serve`` separately;
 - overall: wall time, all finished jobs over the whole span (``jobs_per_s``,
   kept for comparison), total CPU seconds and peak RSS of Snakemake and of
-  ``plan --serve``, the number of workers.
+  ``plan --serve``, the number of workers;
+- submissions (P10, a stall shows here): from the plugin's "submitted
+  worker" log lines, read with each sample: the time from the start to the
+  first submission (``first_submission_s``) and the longest gap between two
+  samples that saw new submissions (``max_submission_gap_s``).
 
 Stopping: at ``--timeout``, or on Ctrl-C of the bench (Snakemake runs in its
 own session and does not see a terminal's Ctrl-C), the bench sends SIGINT to
@@ -57,6 +73,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -80,9 +97,10 @@ rule all:
 
 rule work:
     output: "results/{{i}}/out.txt"
+    input: {inputs}
     threads: 1
     resources: runtime=10, mem_mb=100
-    shell: "echo {{wildcards.i}} > {{output}}"
+    shell: "{sleep}echo {{wildcards.i}} > {{output}}"
 """
 
 #: Settings for a local run (seconds instead of minutes); a real run keeps
@@ -99,6 +117,27 @@ FAKE_SETTINGS = [
 class ProcStats:
     cpu_s: float = 0.0
     peak_rss: int = 0
+
+
+#: The plugin's log line for every submitted worker.
+SUBMITTED = b"slurm-lustre: submitted worker"
+
+
+def make_inputs(directory: Path, jobs: int, per_job: int) -> None:
+    """The jobs' small input files (``--input-files``)."""
+    for i in range(jobs):
+        sub = directory / str(i // 1000)
+        if i % 1000 == 0:
+            sub.mkdir(parents=True, exist_ok=True)
+        for k in range(per_job):
+            (sub / f"{i}.{k}.txt").write_bytes(b"x\n")
+
+
+def max_gap(submissions: list[tuple[float, int]]) -> float | None:
+    """The longest time between two samples that saw new submissions."""
+    if len(submissions) < 2:
+        return None
+    return round(max(b[0] - a[0] for a, b in itertools.pairwise(submissions)), 1)
 
 
 def _children(pid: int) -> list[int]:
@@ -207,7 +246,18 @@ def cpu_at(samples: list[tuple[float, float]], when: float) -> float | None:
 def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: PLR0912, PLR0915
     workdir: Path = args.workdir.resolve()
     workdir.mkdir(parents=True)
-    (workdir / "Snakefile").write_text(SNAKEFILE.format(n=args.jobs))
+    inputs = "[]"
+    if args.input_files:
+        input_dir = (args.input_dir or workdir / "inputs").resolve()
+        make_inputs(input_dir, args.jobs, args.input_files)
+        inputs = (
+            f"lambda wc: [f'{input_dir}/{{int(wc.i) // 1000}}/{{wc.i}}.{{k}}.txt' "
+            f"for k in range({args.input_files})]"
+        )
+    sleep = f"sleep {args.job_sleep:g}; " if args.job_sleep else ""
+    (workdir / "Snakefile").write_text(
+        SNAKEFILE.format(n=args.jobs, inputs=inputs, sleep=sleep)
+    )
     tmp = workdir / "tmp"
     tmp.mkdir()
     env = dict(os.environ)
@@ -256,6 +306,11 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
         "--slurm-lustre-binary",
         find_binary(args.binary),
         *settings,
+        *(
+            [f"--slurm-lustre-max-workers={args.max_workers}"]
+            if args.max_workers
+            else []
+        ),
         *extra,
     ]
     log_path = workdir / "snakemake.log"
@@ -267,6 +322,10 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
     serve = ProcStats()
     serve_cpu: dict[int, float] = {}
     cpu_samples: list[tuple[float, float]] = []
+    #: (seconds since the start, submissions seen so far) at each sample
+    #: that saw new "submitted worker" lines.
+    submissions: list[tuple[float, int]] = []
+    submitted = 0
     start = time.monotonic()
     try:
         with open(log_path, "w") as log:
@@ -324,8 +383,18 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
                             log_tail = (log_tail + follow.read())[-4096:]
                             terminating = TERMINATING in log_tail
 
+            sub_log = open(log_path, "rb")  # noqa: SIM115
+            sub_tail = b""
             try:
                 while proc.poll() is None:
+                    chunk = sub_log.read()
+                    if chunk:
+                        lines = (sub_tail + chunk).split(b"\n")
+                        sub_tail = lines.pop()
+                        new = sum(1 for line in lines if SUBMITTED in line)
+                        if new:
+                            submitted += new
+                            submissions.append((time.monotonic() - start, submitted))
                     cpu = _cpu(proc.pid)
                     with_children = _cpu(proc.pid, children=True)
                     if cpu is not None and with_children is not None:
@@ -364,6 +433,8 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
                 with contextlib.suppress(OSError):
                     os.killpg(proc.pid, signal.SIGKILL)
                 raise
+            finally:
+                sub_log.close()
     finally:
         if fake is not None:
             fake.shutdown()
@@ -418,6 +489,12 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
         "plan_serve_cpu_s": round(serve.cpu_s, 2),
         "plan_serve_peak_rss_mb": round(serve.peak_rss / 2**20, 1),
         "workers": text.count("slurm-lustre: submitted worker"),
+        "max_workers": args.max_workers,
+        "job_sleep_s": args.job_sleep,
+        "input_files": args.input_files,
+        "first_submission_s": (round(submissions[0][0], 1) if submissions else None),
+        "max_submission_gap_s": max_gap(submissions),
+        "cap_held_lines": text.count("until a worker ends"),
         "log": str(log_path),
     }
     signal.signal(signal.SIGINT, previous_sigint)
@@ -435,7 +512,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jobs", type=int, required=True, help="Snakemake jobs")
     parser.add_argument("--slurm", choices=("fake", "real"), default="fake")
     parser.add_argument(
-        "--snakemake-jobs", type=int, default=50000, help="Snakemake's --jobs"
+        "--snakemake-jobs",
+        type=int,
+        default=10_000_000,
+        help="Snakemake's --jobs (default 10^7: very high, P10)",
     )
     parser.add_argument(
         "--rate", default="1000/1s", help="Snakemake's --max-jobs-per-timespan"
@@ -451,6 +531,28 @@ def main(argv: list[str] | None = None) -> int:
         "--scheduler-subsample",
         type=int,
         help="Snakemake's --scheduler-subsample (ready jobs considered per cycle)",
+    )
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        help="the plugin's max_workers (default: the plugin's default)",
+    )
+    parser.add_argument(
+        "--job-sleep",
+        type=float,
+        default=0.0,
+        help="seconds each job sleeps before its echo (keeps workers busy)",
+    )
+    parser.add_argument(
+        "--input-files",
+        type=int,
+        default=0,
+        help="small input files per job (Snakemake stats them every pass)",
+    )
+    parser.add_argument(
+        "--input-dir",
+        type=Path,
+        help="directory of the input files (default <workdir>/inputs)",
     )
     parser.add_argument("--binary", help="slurm-lustre-scheduler binary")
     parser.add_argument("--timeout", type=float, default=3600.0)

@@ -19,6 +19,11 @@ Single-threaded (pure Python). Sections:
   remote jobs the plugin saw.
 - ``seen-dirs-memory``: memory of the JobDirs the engine keeps per remote
   job for that shutdown check (tracemalloc).
+- ``held-jobs-memory``: memory of the engine's structures per held job
+  (P10: with ``jobs:`` very high up to 10^6 jobs are held), TSE-shaped job
+  records entered with ``Engine._accept`` (record, entry, registry, conflict
+  map, seen dirs; tracemalloc). Snakemake's own job objects are not
+  included.
 - ``closures``: the related-jobs closures that ``Executor._local_jobs``
   computes per local job at shutdown, on a TSE-shaped synthetic DAG.
 - ``manifest``: reading a worker's manifest (2000 tasks: header, started and
@@ -191,6 +196,109 @@ def bench_seen_dirs_memory(n: int) -> Row:
     }
 
 
+def _tse_record(i: int) -> Any:
+    """A TSE-shaped job record as the evaluator builds it (new strings per
+    job, as rendered by Snakemake)."""
+    from snakemake_executor_plugin_slurm_lustre.conflicts import JobDirs, normalize
+    from snakemake_executor_plugin_slurm_lustre.formats import (
+        ColdStartResources,
+        Features,
+        Output,
+    )
+    from snakemake_executor_plugin_slurm_lustre.taskbuild import (
+        JobRecord,
+        ShellCommand,
+    )
+
+    outputs, logs, inputs = _tse_job(i)
+    seed, k = str(i % 1000), str(i // 1000 % 30)
+    leaf = outputs[0][0].rsplit("/", 1)[0]
+    command = (
+        f"{BINARY} -p {PAIR.format(seed=seed)} -c {CONFIG} --k {k} "
+        f"--output {leaf}/statistics-raw.toml --log {leaf}/log.txt "
+        f"--window {leaf}/ari_window.txt --threads 1 --memory-limit none"
+    )
+    return JobRecord(
+        job=object(),
+        arrival=0.0,
+        rule="tsalign",
+        jobid=i + 1,
+        attempt=1,
+        threads=1,
+        workdir="/home/user/git/tsalign",
+        outputs=tuple(Output(path=p, is_directory=d) for p, d in outputs),
+        logs=tuple(logs),
+        inputs=tuple(Output(path=p, is_directory=d) for p, d in inputs),
+        shell=ShellCommand(
+            command=command,
+            executable="/bin/bash",
+            env_set={},
+            env_unset=[],
+            env_prepend={},
+        ),
+        shellcmd_sha256=f"{i:064x}",
+        features=Features(
+            rule="tsalign",
+            version_hash="a1b2c3d4e5f60718",
+            version_first_seen=1.7e9,
+            factor_group="a-star",
+            wildcards=[("seed", seed), ("k", k), ("mcs", str(i // 30000))],
+            params=[],
+            threads=1,
+            input_key=f"ari_email-l-0-seed-{seed}",
+            resources=ColdStartResources(runtime_s=3600.0, mem_bytes=1 << 30),
+        ),
+        dirs=JobDirs.of(
+            [(normalize(p, "/wf"), d) for p, d in outputs],
+            [normalize(p, "/wf") for p in logs],
+            [(normalize(p, "/wf"), d) for p, d in inputs],
+        ),
+    )
+
+
+def bench_held_jobs_memory(n: int) -> Row:
+    import tempfile
+
+    from snakemake_executor_plugin_slurm_lustre.core import Engine
+    from snakemake_executor_plugin_slurm_lustre.settings import (
+        ExecutorSettings,
+        parse_settings,
+    )
+    from snakemake_executor_plugin_slurm_lustre.statefiles import StateDir
+
+    class Quiet:
+        def __getattr__(self, name: str) -> Any:
+            return lambda *a, **k: None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        engine = Engine(
+            settings=parse_settings(ExecutorSettings()),
+            host=Quiet(),  # type: ignore[arg-type]
+            state=StateDir(Path(tmp)),
+            binary=Path("/nonexistent"),
+            snakemake_version="9.27.1",
+        )
+        engine._accept(_tse_record(0))  # the first-seen file, once
+        gc.collect()
+        tracemalloc.start()
+        before = tracemalloc.get_traced_memory()[0]
+        t = time.perf_counter()
+        for i in range(1, n + 1):
+            engine._accept(_tse_record(i))
+        elapsed = time.perf_counter() - t
+        after = tracemalloc.get_traced_memory()[0]
+        tracemalloc.stop()
+        held = sum(1 for e in engine.entries.values() if e.state == "held")
+    return {
+        "section": "held-jobs-memory",
+        "jobs": n,
+        "held": held,
+        "bytes": after - before,
+        "bytes_per_job": (after - before) / n,
+        "accept_us_per_job": elapsed / n * 1e6,
+    }
+
+
 def bench_closures(n: int) -> Row:
     """TSE-shaped DAG: per tsalign job a local statistics job (child), a local
     named-pair link per input (parent); 1 aggregate per 1000 tsalign jobs;
@@ -343,6 +451,7 @@ def run(quick: bool, max_jobs: int) -> list[Row]:
             bench_conflicts_serialized(100),
             bench_local_conflicts(500, 100),
             bench_seen_dirs_memory(200),
+            bench_held_jobs_memory(200),
             bench_closures(2000),
             bench_manifest(50, 2),
             bench_batch(50),
@@ -356,6 +465,8 @@ def run(quick: bool, max_jobs: int) -> list[Row]:
         rows.append(bench_local_conflicts(n, n // 2))
     for n in sizes(100_000, 1_000_000):
         rows.append(bench_seen_dirs_memory(n))
+    for n in sizes(100_000, 1_000_000):
+        rows.append(bench_held_jobs_memory(n))
     for n in sizes(100_000, 1_000_000):
         rows.append(bench_closures(n))
     rows.append(bench_manifest(2000, max_jobs // 2000 or 1))
