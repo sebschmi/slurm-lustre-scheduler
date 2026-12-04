@@ -62,7 +62,8 @@ pub struct ColdStartResources {
     pub mem_bytes: Option<u64>,
 }
 
-/// Escalated kill limits (plan §5.4); each is absent if not escalated.
+/// Escalated kill limits (plan §5.4), and the floors of a re-held task (at
+/// least the limits of its last attempt); each is absent if not set.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {

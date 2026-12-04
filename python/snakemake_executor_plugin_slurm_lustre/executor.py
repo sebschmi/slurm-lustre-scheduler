@@ -30,6 +30,7 @@ from snakemake_interface_executor_plugins.settings import SharedFSUsage
 from .binary import locate_binary
 from .conflicts import JobDirs, normalize
 from .core import Engine
+from .interpreter import interpreter_warning
 from .profile_check import check_profiles
 from .selftest import (
     run_scheduler_selftest,
@@ -176,6 +177,10 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
         is_warning, message = snakemake_version_message(str(snakemake_version))
         (self.logger.warning if is_warning else self.logger.info)(message)
         run_selftest(self.workflow)
+        if not settings.ignore_node_local_python:
+            warning = interpreter_warning()
+            if warning is not None:
+                self.logger.warning(warning)
         self.binary = locate_binary(settings.binary)
         self.status_interval = effective_status_interval(
             self.workflow.remote_execution_settings.seconds_between_status_checks,

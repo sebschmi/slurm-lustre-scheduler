@@ -119,6 +119,14 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "with this plugin (the environment's scripts directory). For "
         "development and testing.",
     )
+    ignore_node_local_python: bool = _setting(
+        False,
+        "Do not warn at start-up when Snakemake's Python interpreter (or its "
+        "venv's base interpreter) looks node-local (a system directory such as "
+        "/usr or /opt on a local file system). Fallback jobs (run:, script:, "
+        "...) run an inner Snakemake with it on the compute nodes; set this if "
+        "that interpreter exists on every node.",
+    )
     keep_worker_dirs: str = _setting(
         "failed",
         "Which worker directories to keep after collection: never, failed "
@@ -157,6 +165,14 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "Timeout in seconds of every Slurm command (sbatch, squeue, sacct, "
         "scancel). A timeout counts as a failure of that call.",
         minimum=1,
+    )
+    cancel_wait: int = _setting(
+        60,
+        "After a cancel (Ctrl-C), seconds to wait for the cancelled workers "
+        "to leave the queue; they are then collected and the run ends cleanly. "
+        "Workers still listed after that (or with a task that finished before "
+        "the cancel) are left to the next run's recovery. 0: do not wait.",
+        minimum=0,
     )
     sbatch_failure_budget: int = _setting(
         900,

@@ -146,7 +146,7 @@ Only then is the inbox drained.
   4. an `ended` line in the index;
   5. release the index flock.
 
-  **Run lifecycle** (S10). `end <run-id>` is appended to `active.jsonl` only when no uncollected or adopted worker remains. This happens after a normal finish. After cancel or an executor error it does not, so a later run recovers and collects the cancelled workers.
+  **Run lifecycle** (S10). `end <run-id>` is appended to `active.jsonl` only when no uncollected or adopted worker remains. This happens after a normal finish. After a cancel (Ctrl-C), the run first waits up to `cancel_wait` (60 s) for its cancelled workers to leave the queue and collects them without reporting to Snakemake (pilot S4, #28); if none is left, it ends. A worker still listed after the wait, or one with a task that finished `ok` but was not reported yet (its result is reused by recovery, R4), stays uncollected, and so does every worker of a run that adopted workers. After an executor error, or a cancel that leaves workers, a later run recovers and collects them.
 
 ### 1.2 `plan --serve`
 - **Protocol:** JSON lines on stdin/stdout with request ids (§3.5). It exits on stdin EOF.
@@ -534,6 +534,8 @@ Records are deduplicated on read by (run_id, worker, task_id).
 
 ### 5.4 Retry escalation
 - Only the limit that failed is raised: 2 × max(old, peak).
+- Every re-held task keeps the limits of its last attempt as floors (pilot S4, #28): the measurements of a killed or interrupted run are lower bounds only, so a prediction fitted on them must not lower the other limit. A floor raises the limit, not the planned time.
+- Each limit of the retry is the max of the escalated value, the floor and the current prediction at packing time; the log names these final limits when the retry is packed.
 - The result is clamped to the cap. A hit at the cap is an error.
 - `max_limit_retries` (5).
 - The state is kept per (rule, outputs) for the run.

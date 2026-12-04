@@ -39,9 +39,31 @@ def test_e2e_ctrl_c_cancels_workers(wf: Workflow) -> None:
     assert result.returncode != 0
     assert all(job.state == "CANCELLED" for job in wf.jobs()), wf.jobs()
     assert '"event":"cancelled"' in index_text(wf)
-    # S10: a cancelled run is not ended; a later run recovers it (P7).
-    assert not active_has_end(wf)
     assert "cancelled 1 workers" in result.output
+    # Pilot S4 (#28): the run waits for its cancelled workers, collects
+    # them (interrupted: history records) and ends with an `end` record, so
+    # the next run has nothing to recover.
+    assert active_has_end(wf), result
+    assert '"event":"collected"' in index_text(wf)
+    history = "".join(p.read_text() for p in (wf.state / "history").rglob("*Z-*.jsonl"))
+    assert history.count('"outcome":"interrupted"') == 2, history
+    assert not list((wf.state / "workers").glob("*/*")), "worker dirs left"
+
+
+def test_e2e_ctrl_c_without_waiting_leaves_the_run_to_recovery(wf: Workflow) -> None:
+    """S10: with cancel_wait 0 the cancelled run gets no `end`; the next run
+    recovers it (a kill -9 leaves the same state)."""
+    wf.write(LONG)
+    (wf.dir / "l").mkdir()
+    proc = wf.start(settings={"cancel-wait": 0})
+    wf.wait_for(
+        lambda: (wf.dir / "l/0.started").exists() and (wf.dir / "l/1.started").exists(),
+        what="running tasks",
+    )
+    os.killpg(proc.pid, signal.SIGINT)
+    result = wf.wait(proc, timeout=120)
+    assert result.returncode != 0
+    assert not active_has_end(wf)
 
 
 def test_e2e_ctrl_c_during_submit(wf: Workflow) -> None:
@@ -59,7 +81,8 @@ def test_e2e_ctrl_c_during_submit(wf: Workflow) -> None:
     (job,) = wf.jobs()
     wf.fake.wait(job.id, timeout=60)
     assert wf.fake.job(job.id).state == "CANCELLED"
-    assert not active_has_end(wf)
+    # The worker never ran: collected while the run waits, then `end`.
+    assert active_has_end(wf), result
 
 
 def test_e2e_graceful_sigterm(wf: Workflow) -> None:

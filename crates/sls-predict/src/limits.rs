@@ -320,11 +320,13 @@ impl Escalation {
 /// `AdmissionMemory::Limit`, the admission memory follows the memory limit.
 ///
 /// After a time escalation the run is known to take longer than
-/// L = `time_exceeded_s` = max(the limit it hit, its wall time); without it
-/// (an older caller), L = escalated / 2. The planned time becomes
-/// min(new limit, max(planned, E[T | T > L], L)) + overhead, with the
-/// prediction's log-normal time distribution and the rule's mean overhead
-/// (`overhead_mean`, as for [`prediction`]).
+/// L = `time_exceeded_s` = max(the limit it hit, its wall time). The
+/// planned time becomes min(new limit, max(planned, E[T | T > L], L)) +
+/// overhead, with the prediction's log-normal time distribution and the
+/// rule's mean overhead (`overhead_mean`, as for [`prediction`]). A
+/// `time_limit_s` without `time_exceeded_s` is a floor only (the limit of
+/// the previous attempt, which was killed for memory or interrupted; pilot
+/// S4): it raises the limit, not the planned time.
 pub fn apply_escalation(
     p: &mut Prediction,
     escalated: &Limits,
@@ -333,10 +335,9 @@ pub fn apply_escalation(
 ) {
     if let Some(t) = escalated.time_limit_s {
         p.time_limit_s = p.time_limit_s.max(t);
+    }
+    if let Some(hit) = escalated.time_exceeded_s {
         let overhead = overhead_mean.unwrap_or(DEFAULT_OVERHEAD_S);
-        let hit = escalated
-            .time_exceeded_s
-            .unwrap_or(t / LIMIT_ESCALATION_FACTOR);
         let planned = (p.planned_time_s - overhead).max(0.0);
         let above = lognormal_mean_above(p.time.median.ln(), p.time.sd_log, hit);
         p.planned_time_s = planned.max(above).max(hit).min(p.time_limit_s) + overhead;

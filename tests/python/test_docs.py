@@ -29,7 +29,6 @@ PREFIX = "slurm-lustre-"
 #: The rules of template-switch-experiments (Snakefile at commit b1b60c8)
 #: that the profile may name.
 TSE_RULES = (
-    "compare_ts",
     "tsverify",
     "tsalign_preprocess",
     "tsalign",
@@ -65,6 +64,8 @@ TSE_LOCAL_RULES = (
     "download_tsstat",
     "download_tsverify",
     "download_fpa",
+    # A local rule since TSE 824a316.
+    "compare_ts",
 )
 
 ROW = re.compile(r"^\| `slurm-lustre-([a-z0-9-]+)` \| `([^`]*)` \|")

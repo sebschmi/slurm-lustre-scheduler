@@ -134,6 +134,27 @@ class Escalation:
             )
         self.retries += 1
 
+    def keep_at_least(self, previous: TaskLimits) -> None:
+        """A re-held task never gets lower limits than its last attempt had
+        (pilot S4): a killed or interrupted run's measurements are lower
+        bounds only, so a prediction fitted on them must not shrink the
+        other limit. Sets floors only: the planned time is raised by a time
+        escalation alone (``time_exceeded_s``)."""
+        time = self.limits.time_limit_s
+        mem = self.limits.mem_limit_bytes
+        self.limits = dataclasses.replace(
+            self.limits,
+            time_limit_s=max(time or 0.0, previous.time_limit_s),
+            mem_limit_bytes=max(mem or 0, previous.mem_limit_bytes),
+        )
+
+    @property
+    def sent(self) -> Limits | None:
+        """The limits for ``plan --serve`` (``escalated``), if any."""
+        if self.limits == Limits():
+            return None
+        return self.limits
+
 
 class Action(Enum):
     SUCCESS = "success"
