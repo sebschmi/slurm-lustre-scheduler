@@ -192,7 +192,7 @@ All messages go through Snakemake's log, prefixed `slurm-lustre:`.
 |---|---|
 | `holding N jobs to pack them into workers (up to S s)` | normal: the plugin collects jobs for a worker |
 | `submitted worker sls-<run>-<seq> (Slurm job ID): N runs (…), C cores, M MiB, time limit …, triggered by …` | one per worker; the trigger is the holding rule |
-| `submitted worker … triggered by calibration` | a new code version (or a rule without history): a sample of `calibration_runs` jobs runs first; the rest of the rule waits for it (at most `calibration_max_wait`) |
+| `submitted worker … triggered by calibration` | a new code version (or a rule without history): a sample of `calibration_runs` jobs runs first; the rest of the rule waits for it (at most `calibration_max_wait`). The sample runs as one wave: the worker gets the sum of the sample's threads and memory (20 single-threaded runs: 20 cores), capped by `max_worker_cores` and the memory cap, not the normal shape `worker_cores`/`worker_mem_gib` (by design, Q3 / P5 M12) |
 | `rule R: the new code version V is calibrated; its jobs are packed normally now` | the sample is collected |
 | `--rerun-incomplete is not set` | add it to the profile (see above) |
 | `jobs that were serialized because of directory conflicts` | the layout serializes jobs; fix the paths |
