@@ -166,6 +166,14 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "scancel). A timeout counts as a failure of that call.",
         minimum=1,
     )
+    cancel_wait: int = _setting(
+        60,
+        "After a cancel (Ctrl-C), seconds to wait for the cancelled workers "
+        "to leave the queue; they are then collected and the run ends cleanly. "
+        "Workers still listed after that (or with a task that finished before "
+        "the cancel) are left to the next run's recovery. 0: do not wait.",
+        minimum=0,
+    )
     sbatch_failure_budget: int = _setting(
         900,
         "Seconds of consecutive sbatch failures (retried with a backoff of "

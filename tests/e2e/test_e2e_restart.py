@@ -272,7 +272,8 @@ def test_e2e_cancelled_run_recovered(wf: Workflow) -> None:
     """S10: a cancelled run (Ctrl-C) has no `end`; the next run recovers
     it (its workers were cancelled: their tasks run again)."""
     counted(wf)
-    proc = wf.start(env={"SLEEP_S": "60"})
+    # Without waiting for the cancelled workers (cancel_wait 0): no `end`.
+    proc = wf.start(env={"SLEEP_S": "60"}, settings={"cancel-wait": 0})
     wf.wait_for(lambda: counts(wf) == [1, 1], what="running tasks")
     os.killpg(proc.pid, signal.SIGINT)
     assert wf.wait(proc, timeout=120).returncode != 0
@@ -324,8 +325,10 @@ def test_e2e_two_concurrent_runs(wf: Workflow) -> None:
     states = {j.name.rsplit("-", 2)[0]: j.state for j in wf.jobs()}
     assert sorted(states.values()) == ["CANCELLED", "COMPLETED"], wf.jobs()
     assert group_counts(wf, "b") == [1, 1]
-    _ra, rb_id = runs(wf)
-    assert ends(wf) == {rb_id: None}
+    ra_id, rb_id = runs(wf)
+    # Run a collected its cancelled worker before it exited (P12 X4): both
+    # runs ended on their own.
+    assert ends(wf) == {ra_id: None, rb_id: None}
 
 
 def test_e2e_two_simultaneous_recoveries(wf: Workflow, tmp_path: Path) -> None:

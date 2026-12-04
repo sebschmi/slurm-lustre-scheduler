@@ -26,6 +26,7 @@ PLAN_DEFAULTS = {
     "status_interval": 5,
     "slurm_poll_interval": 60,
     "slurm_cmd_timeout": 120,
+    "cancel_wait": 60,
     "sbatch_failure_budget": 900,
     "max_cycle_error_time": 1800,
     "fatal_pending_reasons": "BadConstraints,PartitionConfig,QOSMax*PerJob*",

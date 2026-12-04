@@ -173,6 +173,7 @@ class Rig:
             snakemake_version="9.27.1",
             slurm=SlurmCli(5, self.cluster),
             now=lambda: self.now,
+            sleep=lambda s: None,  # no real waits (cancel_wait)
         )
         self.evaluator = Evaluator(
             self.settings,
@@ -1688,3 +1689,91 @@ def test_retry_log_names_the_enforced_limits(rig: Rig) -> None:
     assert len(ok) == 1
     assert ok[0]["mem_limit_bytes"] == second["mem_limit_bytes"]
     assert ok[0]["time_limit_s"] == second["time_limit_s"]
+
+
+def _cancel(rig: Rig) -> None:
+    rig.engine.stop.set()
+    rig.cycle()
+    assert rig.engine.cancelled
+
+
+def _active_events(rig: Rig) -> list[str]:
+    return [
+        line.event
+        for line in read_self_describing(
+            ActiveLine, rig.engine.state.active.read_bytes()
+        )
+        .strict()
+        .lines
+    ]
+
+
+def test_cancelled_run_ends_after_collecting_its_workers(rig: Rig) -> None:
+    """Pilot S4 (#28): after a Ctrl-C the run waits for its cancelled
+    workers, collects them (their interrupted tasks give history records,
+    nothing is reported to Snakemake) and writes its `end` record."""
+    rig.submit(*jobs(2))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    _cancel(rig)
+    # The worker got SIGTERM: interrupted lines, then it leaves the queue.
+    rig.finish(worker, {"1-1": "interrupted", "2-1": "interrupted"})
+    events = len(rig.host.events)
+    rig.close()
+    assert _active_events(rig) == ["start", "end"]
+    assert rig.index()[-3:] == ["Cancelled", "Collected", "Ended"]
+    assert len(rig.host.events) == events  # no reports after the cancel
+    assert not worker.exists()
+    history = "".join(
+        p.read_text() for p in (rig.engine.state.root / "history").rglob("*Z-*.jsonl")
+    )
+    assert history.count('"outcome":"interrupted"') == 2
+
+
+def test_cancelled_run_with_a_finished_task_is_left_to_recovery(rig: Rig) -> None:
+    """A cancelled worker whose task finished after the last collection is
+    not collected at shutdown: the next run's recovery reuses the result
+    (R4), so the run gets no `end`."""
+    rig.submit(*jobs(2))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    _cancel(rig)
+    rig.finish(worker, {"2-1": "interrupted"})  # 1-1 finished ok
+    rig.close()
+    assert _active_events(rig) == ["start"]
+    assert worker.exists()
+
+
+def test_cancelled_run_gives_up_waiting(rig: Rig) -> None:
+    """Workers still listed after cancel_wait: no `end` (a later run
+    recovers them); the wait is bounded by the number of polls."""
+    slept: list[float] = []
+    rig.engine.sleep = slept.append
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    _cancel(rig)
+    rig.close()
+    assert _active_events(rig) == ["start"]
+    assert slept
+    assert sum(slept) >= rig.settings.raw.cancel_wait
+    assert sum(slept) <= rig.settings.raw.cancel_wait + max(slept)
+
+
+def test_cancel_wait_zero_keeps_the_old_behaviour(tmp_path: Path) -> None:
+    r = Rig(tmp_path, cancel_wait=0)
+    r.engine.start()
+    try:
+        r.submit(*jobs(1))
+        r.cycle()
+        r.cycle()
+        (worker,) = r.worker_dirs()
+        _cancel(r)
+        r.finish(worker, {"1-1": "interrupted"})
+        r.close()
+        assert _active_events(r) == ["start"]
+    finally:
+        if r.engine.plan is not None:
+            r.engine.plan.kill()

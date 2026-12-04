@@ -52,6 +52,7 @@ from .formats import (
     Features,
     FormatError,
     HistoryRecord,
+    ManifestFinished,
     ManifestHeader,
     ManifestLine,
     ManifestNotStarted,
@@ -438,6 +439,7 @@ class Engine:
         now: Callable[[], float] = time.time,
         plan_env: dict[str, str] | None = None,
         bash: str | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.settings = settings
         self.raw = settings.raw
@@ -446,6 +448,10 @@ class Engine:
         self.binary = binary
         self.snakemake_version = snakemake_version
         self.now = now
+        self.sleep = sleep
+        #: Collecting cancelled workers at shutdown: nothing is reported to
+        #: Snakemake any more (pilot S4).
+        self.draining = False
         self.slurm = slurm or SlurmCli(float(self.raw.slurm_cmd_timeout))
         self.plan_env = plan_env
         self.bash = bash or shutil.which("bash") or "/bin/bash"
@@ -1465,6 +1471,9 @@ class Engine:
     def _finish_success(self, entry: Entry) -> list[Any]:
         if self.entries.get(entry.rec.job) is not entry:
             return []  # already reported
+        if self.draining:
+            self._forget(entry)
+            return self._leave_conflicts(entry)
         info = entry.info or self.host.report_submission(entry.rec.job, "")
         self._forget(entry)
         self.host.report_success(info)
@@ -1491,6 +1500,8 @@ class Engine:
         if self.entries.get(entry.rec.job) is not entry:
             return []  # already reported
         self._forget(entry)
+        if self.draining:
+            return self._leave_conflicts(entry)
         # R3-3: before the report; Snakemake's scheduler thread may raise
         # job.attempt for a restart as soon as the error is queued.
         stops = self.host.error_stops(entry.rec.job)
@@ -2254,6 +2265,7 @@ class Engine:
     ) -> None:
         """After the status thread was joined (plan §1.1 ``shutdown()``)."""
         self._conflict_summary(local_jobs)
+        self._drain_cancelled()
         if self.plan is not None:
             with contextlib.suppress(Exception):
                 if self.plan.alive():
@@ -2275,7 +2287,6 @@ class Engine:
         clean = (
             not self.workers
             and not self.adopted_names
-            and not self.cancelled
             # P7R5-4: a dead run whose `end` is pending is recovered later
             # together with this run's index (its adopted/collected lines).
             and not self.recovery_pending
@@ -2288,6 +2299,79 @@ class Engine:
                 f"slurm-lustre: {self.kept_dirs} worker directories could not be "
                 "removed (not empty)."
             )
+
+    def _drain_cancelled(self) -> None:
+        """After a cancel (Ctrl-C): waits up to ``cancel_wait`` for the
+        cancelled workers to leave the queue and collects them, so that the
+        run can write its ``end`` (pilot S4, #28). Nothing is reported to
+        Snakemake any more; the history gets the interrupted tasks. A worker
+        with a task that finished ``ok`` but was not reported yet is left to
+        the next run's recovery, which reuses the result (R4); so is any
+        worker still listed at the end of the wait, and a run that adopted
+        workers of dead runs. A second Ctrl-C skips the wait."""
+        wait = self.raw.cancel_wait
+        if (
+            not self.cancelled
+            or not self.workers
+            or wait <= 0
+            or self.adopted_names
+            or self.index is None
+        ):
+            return
+        interval = float(max(1, min(self.raw.slurm_poll_interval, 5)))
+        polls = -(-wait // int(interval)) + 1
+        self.host.info(
+            f"slurm-lustre: waiting up to {wait} s for the {len(self.workers)} "
+            "cancelled workers to end (Ctrl-C again to skip; the next run then "
+            "collects them)."
+        )
+        left: set[int] = set()
+        self.draining = True
+        try:
+            for i in range(polls):
+                if i:
+                    self.sleep(interval)
+                try:
+                    ended = self._poll()
+                    ended += self._recheck_tombstones()
+                except Exception as e:
+                    self.host.debug(f"slurm-lustre: poll while waiting failed: {e}")
+                    continue
+                collect = []
+                for w in ended:
+                    if self._finished_unreported(w):
+                        left.add(w.seq)
+                    else:
+                        collect.append(w)
+                if collect:
+                    with contextlib.suppress(Exception):
+                        self._collect(collect)
+                if all(seq in left for seq in self.workers):
+                    break
+        except KeyboardInterrupt:
+            self.host.info("slurm-lustre: stopped waiting for the cancelled workers.")
+        finally:
+            self.draining = False
+        if self.workers:
+            self.host.info(
+                f"slurm-lustre: {len(self.workers)} cancelled workers are left "
+                "to the next run, which collects them."
+            )
+
+    def _finished_unreported(self, w: Worker) -> bool:
+        """Whether an ended worker has a task that finished ``ok`` and whose
+        job was not reported yet (its result can be reused by recovery)."""
+        summary, _, _ = self._read_manifest(w)
+        if summary is None:
+            return False
+        for task_id in w.task_ids:
+            entry = self.by_task.get(task_id)
+            if entry is None or entry.worker != w.seq:
+                continue
+            line = summary.tasks.get(task_id)
+            if isinstance(line, ManifestFinished) and line.outcome == "ok":
+                return True
+        return False
 
     def _end_run(self) -> None:
         from .formats import ActiveLine

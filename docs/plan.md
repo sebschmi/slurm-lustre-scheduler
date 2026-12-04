@@ -146,7 +146,7 @@ Only then is the inbox drained.
   4. an `ended` line in the index;
   5. release the index flock.
 
-  **Run lifecycle** (S10). `end <run-id>` is appended to `active.jsonl` only when no uncollected or adopted worker remains. This happens after a normal finish. After cancel or an executor error it does not, so a later run recovers and collects the cancelled workers.
+  **Run lifecycle** (S10). `end <run-id>` is appended to `active.jsonl` only when no uncollected or adopted worker remains. This happens after a normal finish. After a cancel (Ctrl-C), the run first waits up to `cancel_wait` (60 s) for its cancelled workers to leave the queue and collects them without reporting to Snakemake (pilot S4, #28); if none is left, it ends. A worker still listed after the wait, or one with a task that finished `ok` but was not reported yet (its result is reused by recovery, R4), stays uncollected, and so does every worker of a run that adopted workers. After an executor error, or a cancel that leaves workers, a later run recovers and collects them.
 
 ### 1.2 `plan --serve`
 - **Protocol:** JSON lines on stdin/stdout with request ids (§3.5). It exits on stdin EOF.
