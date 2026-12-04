@@ -119,6 +119,14 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "with this plugin (the environment's scripts directory). For "
         "development and testing.",
     )
+    ignore_node_local_python: bool = _setting(
+        False,
+        "Do not warn at start-up when Snakemake's Python interpreter (or its "
+        "venv's base interpreter) looks node-local (a system directory such as "
+        "/usr or /opt on a local file system). Fallback jobs (run:, script:, "
+        "...) run an inner Snakemake with it on the compute nodes; set this if "
+        "that interpreter exists on every node.",
+    )
     keep_worker_dirs: str = _setting(
         "failed",
         "Which worker directories to keep after collection: never, failed "

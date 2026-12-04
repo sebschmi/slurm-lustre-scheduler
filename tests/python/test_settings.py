@@ -21,6 +21,7 @@ PLAN_DEFAULTS = {
     "keep_worker_dirs": "failed",
     "max_workers": 100,
     "per_task_tmpdir": False,
+    "ignore_node_local_python": False,
     "recover_foreign_runs": "auto",
     "status_interval": 5,
     "slurm_poll_interval": 60,

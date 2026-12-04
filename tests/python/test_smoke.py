@@ -161,3 +161,56 @@ def test_scheduler_selftest_runs_in_the_first_status_cycle(
     output = result.stdout + result.stderr
     assert "SCHEDULER-CHECKED True" in output, output
     assert "internal attributes are missing" not in output, output
+
+
+NODE_LOCAL_SCRIPT = """
+import sys
+from snakemake_executor_plugin_slurm_lustre import executor as ex, interpreter
+
+# As if this Snakemake ran on a venv built on the login node's /usr/bin/python3.
+ex.interpreter_warning = lambda: interpreter.interpreter_warning(
+    "/venv/bin/python3",
+    "/usr/lib/sls-test/python3",
+    mountinfo=None,
+    read_mountinfo=False,
+)
+from snakemake.cli import main
+sys.argv = ["snakemake", *sys.argv[1:]]
+main()
+"""
+
+
+@pytest.mark.parametrize("silenced", [False, True])
+def test_node_local_python_warning(
+    tmp_path: Path, fake_binary: Path, silenced: bool
+) -> None:
+    """Pilot S4 (#28): a node-local interpreter gets one start-up warning;
+    the setting ignore_node_local_python silences it."""
+    workdir = tmp_path / "workflow"
+    workdir.mkdir()
+    (workdir / "Snakefile").write_text(
+        'rule a:\n    output: "a.txt"\n    resources: gpu=1\n'
+        '    shell: "touch {output}"\n'
+    )
+    script = tmp_path / "node_local.py"
+    script.write_text(NODE_LOCAL_SCRIPT)
+    args = ["--executor", "slurm-lustre", "--jobs", "1"]
+    if silenced:
+        args += ["--slurm-lustre-ignore-node-local-python"]
+    if not wheel_installed():
+        args += ["--slurm-lustre-binary", str(fake_binary)]
+    result = subprocess.run(
+        [sys.executable, str(script), *args],
+        cwd=workdir,
+        env=plugin_env(),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    output = result.stdout + result.stderr
+    assert plugin_ran(output), output
+    expected = 0 if silenced else 1
+    assert (
+        output.count("/usr/lib/sls-test/python3, which looks node-local") == expected
+    ), output
