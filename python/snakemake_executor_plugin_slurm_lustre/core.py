@@ -220,6 +220,9 @@ class Entry:
     limits: outcomes.TaskLimits | None = None
     #: Released from the conflict map; plan --serve not told yet.
     unblock_pending: bool = False
+    #: Re-held after a limit hit: the limits of the failed attempt, logged
+    #: with the retry's own limits when it is packed (pilot S4).
+    retry_from: outcomes.TaskLimits | None = None
 
 
 @dataclass
@@ -775,7 +778,7 @@ class Engine:
             flags=e.rec.flags(e.blocked, e.own_worker),
             not_before=e.not_before,
             packable_since=self.mirror.packable_since.get(e.task_id),
-            escalated=escalation.limits if escalation and escalation.retries else None,
+            escalated=escalation.sent if escalation else None,
         )
 
     def _store_predictions(self, reply: AddReply, sent: list[PlanTask]) -> None:
@@ -1313,6 +1316,8 @@ class Engine:
                     )
                 released += self._finish_error(entry, f"{message} ({where})", aux)
             else:
+                # Pilot S4: never below the limits of this attempt.
+                escalation.keep_at_least(entry.limits)
                 self._log_rehold(entry, decision, where)
                 entry.own_worker = entry.own_worker or decision.own_worker
                 rehold.append(entry)
@@ -1366,15 +1371,14 @@ class Engine:
 
     def _log_rehold(self, entry: Entry, d: outcomes.Decision, where: str) -> None:
         if d.limit_hit is not None and d.escalated is not None:
-            limits = d.escalated
-            new = (
-                f"time limit {limits.time_limit_s:.0f} s"
-                if d.limit_hit == "time" and limits.time_limit_s is not None
-                else f"memory limit {(limits.mem_limit_bytes or 0) // MIB} MiB"
-            )
+            # The retry's limits are known only when it is packed (each is
+            # the max of the escalated value and the prediction then):
+            # :meth:`_submit` logs them (pilot S4).
+            entry.retry_from = entry.limits
             self.host.info(
                 f"slurm-lustre: job {entry.rec.jobid} (rule {entry.rec.rule}) "
-                f"{d.message} ({where}); retrying with {new}."
+                f"{d.message} ({where}); retrying with a larger "
+                f"{'time' if d.limit_hit == 'time' else 'memory'} limit."
             )
         else:
             self.host.debug(
@@ -1906,6 +1910,7 @@ class Engine:
             for t, e in good:
                 e.limits = outcomes.TaskLimits(t.time_limit_s, t.mem_limit_bytes)
                 tasks.append(self._task(e, t, worker))
+            retries = [(e, e.retry_from) for e in entries if e.retry_from is not None]
             spec = WorkerSpec(
                 name=name,
                 seq=seq,
@@ -1956,6 +1961,18 @@ class Engine:
             return None
         worker.submitted_at = self.now()
         self.workers[seq] = worker
+        # The limits the worker enforces (batch.json, later the history).
+        for e, before in retries:
+            e.retry_from = None
+            assert e.limits is not None
+            self.host.info(
+                f"slurm-lustre: job {e.rec.jobid} (rule {e.rec.rule}) is retried "
+                f"in worker {name} with memory limit "
+                f"{e.limits.mem_limit_bytes // MIB} MiB, time limit "
+                f"{e.limits.time_limit_s:.0f} s (the failed attempt had "
+                f"{before.mem_limit_bytes // MIB} MiB, "
+                f"{before.time_limit_s:.0f} s)."
+            )
         # 5. report the submission per task (D2).
         for e in entries:
             e.state = "submitted"

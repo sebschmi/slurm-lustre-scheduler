@@ -1604,3 +1604,87 @@ def test_worker_cap_failed_sbatch_frees_its_slot(tmp_path: Path) -> None:
         assert len(rig.host.kinds("success")) == 6
     finally:
         rig.close()
+
+
+def _batch_tasks(worker: Path) -> dict[str, Any]:
+    import json
+
+    batch = json.loads((worker / "batch.json").read_text())
+    return {t["rule"] + ":" + t["task_id"]: t for t in batch["tasks"]}
+
+
+def test_retry_after_memory_kill_keeps_the_time_limit(rig: Rig) -> None:
+    """Pilot S4: a task killed at its memory limit after 0.5 s: its retry
+    never gets a time limit below the attempt's own (the killed run's wall
+    time is a lower bound only), and the memory limit is escalated."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    first = next(iter(_batch_tasks(worker).values()))
+    rig.finish(worker, {"1-1": "mem_limit"})
+    rig.cycle()
+    (entry,) = rig.engine.entries.values()
+    task = rig.engine._plan_task(entry)
+    assert task.escalated is not None
+    assert task.escalated.time_limit_s == first["time_limit_s"]
+    # Only a time escalation raises the planned time.
+    assert task.escalated.time_exceeded_s is None
+    assert task.escalated.mem_limit_bytes == 2 * first["mem_limit_bytes"]
+    rig.cycle()
+    retry = rig.worker_dirs()[-1]
+    assert retry != worker
+    (second,) = _batch_tasks(retry).values()
+    assert second["time_limit_s"] >= first["time_limit_s"]
+    assert second["mem_limit_bytes"] >= 2 * first["mem_limit_bytes"]
+
+
+def test_retry_after_interruption_keeps_both_limits(rig: Rig) -> None:
+    """A re-held task never gets lower limits than its last attempt."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    first = next(iter(_batch_tasks(worker).values()))
+    rig.finish(worker, {"1-1": "interrupted"})
+    rig.cycle()
+    (entry,) = rig.engine.entries.values()
+    task = rig.engine._plan_task(entry)
+    assert task.escalated is not None
+    assert task.escalated.time_limit_s == first["time_limit_s"]
+    assert task.escalated.mem_limit_bytes == first["mem_limit_bytes"]
+    assert task.escalated.time_exceeded_s is None
+
+
+def test_retry_log_names_the_enforced_limits(rig: Rig) -> None:
+    """Pilot S4: the log of a retry names the limits its worker enforces
+    (those of batch.json and of the history record), not only the
+    escalated one."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    rig.finish(worker, {"1-1": "mem_limit"})
+    rig.cycle()
+    rig.cycle()
+    retry = rig.worker_dirs()[-1]
+    (second,) = _batch_tasks(retry).values()
+    log = rig.host.messages("info")
+    assert "hit its memory limit" in log
+    mib = second["mem_limit_bytes"] >> 20
+    secs = second["time_limit_s"]
+    assert f"memory limit {mib} MiB, time limit {secs:.0f} s" in log, log
+    # The history record of the retry carries the same limits.
+    rig.finish(retry, {})
+    rig.cycle()
+    import json
+
+    records = [
+        json.loads(line)
+        for p in (rig.engine.state.root / "history").rglob("*Z-*.jsonl")
+        for line in p.read_text().splitlines()
+    ]
+    ok = [r for r in records if r["outcome"] == "ok"]
+    assert len(ok) == 1
+    assert ok[0]["mem_limit_bytes"] == second["mem_limit_bytes"]
+    assert ok[0]["time_limit_s"] == second["time_limit_s"]

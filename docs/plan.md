@@ -534,6 +534,8 @@ Records are deduplicated on read by (run_id, worker, task_id).
 
 ### 5.4 Retry escalation
 - Only the limit that failed is raised: 2 × max(old, peak).
+- Every re-held task keeps the limits of its last attempt as floors (pilot S4, #28): the measurements of a killed or interrupted run are lower bounds only, so a prediction fitted on them must not lower the other limit. A floor raises the limit, not the planned time.
+- Each limit of the retry is the max of the escalated value, the floor and the current prediction at packing time; the log names these final limits when the retry is packed.
 - The result is clamped to the cap. A hit at the cap is an error.
 - `max_limit_retries` (5).
 - The state is kept per (rule, outputs) for the run.

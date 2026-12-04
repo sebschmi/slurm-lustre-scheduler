@@ -261,8 +261,9 @@ fn escalation_carries_the_exceeded_bound() {
     apply_escalation(&mut p, &e.limits, Some(0.0), &s);
     let above = lognormal_mean_above(4.0, 0.3, 705.0);
     assert!((p.planned_time_s - above.min(1000.0)).abs() < 1e-9);
-    // Without the field (older callers): escalated / 2.
+    // Without the field: a floor only (pilot S4), the planned time stays.
     let mut p = prediction(Some(m), &ColdStartResources::default(), Some(0.0), &s);
+    let planned = p.planned_time_s;
     apply_escalation(
         &mut p,
         &Limits {
@@ -272,7 +273,8 @@ fn escalation_carries_the_exceeded_bound() {
         Some(0.0),
         &s,
     );
-    assert!((p.planned_time_s - lognormal_mean_above(4.0, 0.3, 500.0)).abs() < 1e-9);
+    assert_eq!(p.planned_time_s, planned);
+    assert_eq!(p.time_limit_s, 1000.0);
 }
 
 /// N6: the undated-version check sees the versions already in the history;
