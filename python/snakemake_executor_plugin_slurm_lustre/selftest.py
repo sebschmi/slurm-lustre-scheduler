@@ -294,6 +294,41 @@ def run_scheduler_selftest(workflow: Any) -> bool:
     return True
 
 
+#: The local version label of Sebastian's Snakemake fork starts with this
+#: (9.27.2+sls1). The plugin is developed and tested on the fork until
+#: Snakemake 10 (P11); stock 9.27.x is supported with known stalls (D14).
+FORK_LABEL = "sls"
+
+
+def snakemake_is_fork(version: str) -> bool:
+    """True for Sebastian's Snakemake fork (a ``+sls…`` local version)."""
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        local = Version(version).local
+    except InvalidVersion:
+        return False
+    return local is not None and local.startswith(FORK_LABEL)
+
+
+def snakemake_version_message(version: str) -> tuple[bool, str]:
+    """The start-up message naming the Snakemake in use: (is_warning, text).
+
+    Stock Snakemake gets a warning: it works, but has the stalls the fork
+    fixes (docs/user-guide.md, "Installation").
+    """
+    if snakemake_is_fork(version):
+        return False, f"slurm-lustre: running on Snakemake {version} (the fork)."
+    return True, (
+        f"slurm-lustre: running on stock Snakemake {version}. It works, but "
+        "has known stalls with this plugin (its scheduler loop spins while "
+        "ready jobs cannot be selected, SIGTERM can deadlock, Ctrl-C can be "
+        "deferred, --local-cores is ignored, Job.prepare is quadratic in the "
+        "inputs). Use Sebastian's fork 9.27.2+sls1 (docs/user-guide.md, "
+        '"Installation").'
+    )
+
+
 def raise_if_missing(missing: list[str]) -> None:
     if missing:
         raise WorkflowError(
@@ -301,5 +336,6 @@ def raise_if_missing(missing: list[str]) -> None:
             "version: these internal attributes are missing: "
             + ", ".join(missing)
             + ". Use the Snakemake versions the plugin declares "
-            "(snakemake>=9.27,<10)."
+            "(snakemake>=9.27,<10; recommended: Sebastian's fork 9.27.2+sls1, "
+            'docs/user-guide.md, "Installation").'
         )

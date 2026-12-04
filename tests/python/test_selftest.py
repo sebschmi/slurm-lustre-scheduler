@@ -1,6 +1,7 @@
 """Tests of the self-test of Snakemake internals."""
 
 import inspect
+import os
 from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -8,6 +9,7 @@ from typing import Any, ClassVar
 import pytest
 from snakemake_interface_common.exceptions import WorkflowError
 
+from conftest import installed_snakemake
 from snakemake_executor_plugin_slurm_lustre.selftest import (
     CONDA_ENV_ATTRIBUTES,
     IOFILE_ATTRIBUTES,
@@ -22,6 +24,8 @@ from snakemake_executor_plugin_slurm_lustre.selftest import (
     check_shell_class,
     run_scheduler_selftest,
     run_selftest,
+    snakemake_is_fork,
+    snakemake_version_message,
 )
 
 
@@ -285,3 +289,35 @@ def test_dag_and_job_retry_attributes_are_checked() -> None:
     del workflow.conda_base_path
     with pytest.raises(WorkflowError, match=r"workflow\.conda_base_path"):
         fake_selftest(workflow)
+
+
+@pytest.mark.parametrize(
+    ("version", "fork"),
+    [
+        ("9.27.2+sls1", True),
+        ("9.27.3+sls2", True),
+        ("9.27.2", False),
+        ("9.27.1", False),
+        ("9.27.2+local", False),
+        ("not a version", False),
+    ],
+)
+def test_snakemake_is_fork(version: str, fork: bool) -> None:
+    assert snakemake_is_fork(version) is fork
+    is_warning, message = snakemake_version_message(version)
+    assert is_warning is not fork
+    assert version in message
+    assert ("stock" in message) is not fork
+
+
+def test_installed_snakemake_is_the_intended_one() -> None:
+    """P11: CI sets SLS_SNAKEMAKE=fork (the default) or =stock, so that a
+    job cannot silently test another Snakemake than it says (e.g. pip
+    replacing the fork with a PyPI release)."""
+    intended = os.environ.get("SLS_SNAKEMAKE")
+    if intended is None:
+        pytest.skip("SLS_SNAKEMAKE is not set")
+    assert intended in {"fork", "stock"}
+    version = installed_snakemake()
+    assert version is not None
+    assert snakemake_is_fork(version) is (intended == "fork"), version

@@ -17,6 +17,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The plugin runs on Sebastian's Snakemake fork (9.27.2+sls1) until
+  # Snakemake 10 (P11; docs/user-guide.md, "Installation"). The same pin is in
+  # requirements-dev.txt; pip needs git to install it.
+  SNAKEMAKE_FORK: "snakemake @ git+https://github.com/sebschmi/snakemake.git@db0caf2af8602fef2d8c2c842c6e931dd8925c47"
+  # Stock Snakemake, still supported (with its known stalls, D14): one smoke
+  # test job runs the unit tests against it.
+  SNAKEMAKE_STOCK: "snakemake==9.27.2"
 
 jobs:
   rust:
@@ -64,6 +71,8 @@ jobs:
       - run: pytest
         env:
           PYTHONPATH: python
+          # requirements-dev.txt installs the fork (test_selftest.py checks).
+          SLS_SNAKEMAKE: fork
       # The fake Slurm used by the integration tests (tests/fake-slurm,
       # standard library only): type check and self-tests (about 100 s).
       - name: Fake Slurm (mypy, self-tests)
@@ -95,13 +104,17 @@ jobs:
           if-no-files-found: error
 
   wheel-smoke:
-    name: Wheel smoke test (Python ${{ matrix.python }})
+    name: Wheel smoke test (Python ${{ matrix.python }}, Snakemake ${{ matrix.snakemake }})
     needs: wheel-build
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         python: ["3.11", "3.14"]
+        snakemake: [fork]
+        include:
+          - python: "3.11"
+            snakemake: stock
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -111,17 +124,23 @@ jobs:
         with:
           name: wheel
           path: dist
-      - name: Install the wheel into a fresh venv together with Snakemake
+      - name: Install Snakemake, then the wheel, into a fresh venv
+        env:
+          SNAKEMAKE: ${{ matrix.snakemake == 'stock' && env.SNAKEMAKE_STOCK || env.SNAKEMAKE_FORK }}
         run: |
           python -m venv "$RUNNER_TEMP/wheel-venv"
-          "$RUNNER_TEMP/wheel-venv/bin/pip" install dist/*.whl snakemake==9.27.1 pytest==9.2.0
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install "$SNAKEMAKE" pytest==9.2.0
+          # As the user guide says: Snakemake first; the wheel keeps it.
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install dist/*.whl
       - name: Smoke test
         run: |
           export PATH="$RUNNER_TEMP/wheel-venv/bin:$PATH"
+          snakemake --version
           slurm-lustre-scheduler --version
           snakemake --executor slurm-lustre --help | grep -- --slurm-lustre-hold-time
           # Against the installed wheel (not the source tree), with its binary.
-          SLS_REQUIRE_WHEEL=1 pytest
+          # SLS_SNAKEMAKE checks that the intended Snakemake is installed.
+          SLS_REQUIRE_WHEEL=1 SLS_SNAKEMAKE=${{ matrix.snakemake }} pytest
 
   e2e:
     name: End-to-end tests (Python 3.14)
@@ -136,15 +155,17 @@ jobs:
         with:
           name: wheel
           path: dist
-      - name: Install the wheel into a fresh venv together with Snakemake
+      - name: Install Snakemake (the fork), then the wheel, into a fresh venv
         run: |
           python -m venv "$RUNNER_TEMP/wheel-venv"
-          "$RUNNER_TEMP/wheel-venv/bin/pip" install dist/*.whl snakemake==9.27.1 pytest==9.2.0
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install "$SNAKEMAKE_FORK" pytest==9.2.0
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install dist/*.whl
       # Real Snakemake against the fake Slurm and the wheel's binary (P6;
       # about 7 min, the walltime test alone takes 2 min).
       - name: End-to-end tests
         run: |
           export PATH="$RUNNER_TEMP/wheel-venv/bin:$PATH"
+          snakemake --version | grep -F 9.27.2+sls1
           pytest -p no:cacheprovider tests/e2e
 
   wheel-el9:
@@ -158,14 +179,18 @@ jobs:
         with:
           name: wheel
           path: dist
-      - name: Install Python 3.11, the wheel and Snakemake
+      # git: pip installs the Snakemake fork from its git URL (the image has
+      # no git).
+      - name: Install Python 3.11, git, Snakemake (the fork) and the wheel
         run: |
-          dnf install -y python3.11 python3.11-pip
+          dnf install -y python3.11 python3.11-pip git
           python3.11 -m venv /opt/sls-venv
-          /opt/sls-venv/bin/pip install dist/*.whl snakemake==9.27.1
+          /opt/sls-venv/bin/pip install "$SNAKEMAKE_FORK"
+          /opt/sls-venv/bin/pip install dist/*.whl
       - name: Smoke test
         run: |
           export PATH="/opt/sls-venv/bin:$PATH"
+          snakemake --version | grep -F 9.27.2+sls1
           slurm-lustre-scheduler --version
           snakemake --executor slurm-lustre --help | grep -- --slurm-lustre-hold-time
           # The executor starts (self-test, binary check, plan --serve) and
@@ -175,3 +200,4 @@ jobs:
           snakemake --executor slurm-lustre --jobs 1 > out.log 2>&1 || true
           cat out.log
           grep -q "slurm-lustre refuses the job" out.log
+          grep -qF "running on Snakemake 9.27.2+sls1 (the fork)" out.log

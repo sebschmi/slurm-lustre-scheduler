@@ -1,4 +1,5 @@
-"""End-to-end tests: real Snakemake 9.27.1 with ``--executor slurm-lustre``
+"""End-to-end tests: real Snakemake (the fork 9.27.2+sls1 in CI; stock 9.27.x
+works too) with ``--executor slurm-lustre``
 against the fake Slurm (tests/fake-slurm) and the real worker binary.
 
 Every test gets its own workflow dir, fake Slurm and TMPDIR under pytest's
