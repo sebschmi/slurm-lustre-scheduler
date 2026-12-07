@@ -174,7 +174,7 @@ def test_main_process_throughput_timeout_stops_snakemake(tmp_path: Path) -> None
     result = _result(tmp_path, 3000)
     assert result["timed_out"] is True
     assert result["interrupted"] is False
-    assert result["killed"] is False
+    assert result["killed"] is False, _log(tmp_path)[-4000:]
     log = _log(tmp_path)
     if "Execute" in log.split(TERMINATING)[0] or TERMINATING in log:
         assert TERMINATING in log, log[-2000:]
@@ -196,7 +196,7 @@ def test_main_process_throughput_ctrl_c_stops_snakemake(tmp_path: Path) -> None:
     result = _result(tmp_path, 20000)
     assert result["interrupted"] is True
     assert result["timed_out"] is False
-    assert result["killed"] is False
+    assert result["killed"] is False, _log(tmp_path)[-4000:]
     assert TERMINATING in _log(tmp_path)
 
 
