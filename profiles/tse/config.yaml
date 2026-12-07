@@ -14,10 +14,9 @@
 # always get --constraint="ukko&c" (setting slurm-lustre-constraint),
 # --no-requeue and their own --signal.
 #
-# TSE change still needed (Q6): rule compare_ts is a `run:` rule, so each of
-# its ~5,800 jobs runs an inner Snakemake in its own Slurm job. Make it a
-# local rule (`localrules: compare_ts`, then also `compare_ts:local_slots=1`
-# under set-resources below) or turn it into a `shell:` rule; Sebastian's call.
+# compare_ts (Q6) is a local rule since TSE 824a316 (7,513 jobs; before, as a
+# `run:` rule, each of its jobs ran an inner Snakemake in its own Slurm job),
+# so it is capped with local_slots below like TSE's other local rules.
 
 executor: slurm-lustre
 software-deployment-method: "conda"
@@ -62,7 +61,7 @@ cores: 100000
 # fork's scheduler returns early when no ready job fits, which avoids it. TSE's tsalign_statistics_files (~48,000 per build) makes
 # such a backlog. Sebastian's decision (2026-12-03): keep the local_slots cap
 # and TSE's rules as they are (docs/user-guide.md, "Cap the local jobs").
-# A rule made local later (e.g. compare_ts, tsverify) must be added here too.
+# A rule made local later must be added here too (as compare_ts was).
 local-cores: 2
 resources:
   - local_slots=2
@@ -90,6 +89,7 @@ set-resources:
   - download_tsstat:local_slots=1
   - download_tsverify:local_slots=1
   - download_fpa:local_slots=1
+  - compare_ts:local_slots=1
 # Lustre is coherent across nodes, and outputs are checked only after the
 # worker left squeue: a short wait suffices (a missing output fails after it).
 latency-wait: 30

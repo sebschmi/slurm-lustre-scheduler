@@ -367,7 +367,7 @@
     },
     "Limits": {
       "additionalProperties": false,
-      "description": "Escalated kill limits (plan §5.4); each is absent if not escalated.",
+      "description": "Escalated kill limits (plan §5.4), and the floors of a re-held task (at\nleast the limits of its last attempt); each is absent if not set.",
       "properties": {
         "mem_exceeded_bytes": {
           "description": "Likewise for memory: max(the limit it hit, its peak).",

@@ -173,6 +173,7 @@ class Rig:
             snakemake_version="9.27.1",
             slurm=SlurmCli(5, self.cluster),
             now=lambda: self.now,
+            sleep=lambda s: None,  # no real waits (cancel_wait)
         )
         self.evaluator = Evaluator(
             self.settings,
@@ -1604,3 +1605,175 @@ def test_worker_cap_failed_sbatch_frees_its_slot(tmp_path: Path) -> None:
         assert len(rig.host.kinds("success")) == 6
     finally:
         rig.close()
+
+
+def _batch_tasks(worker: Path) -> dict[str, Any]:
+    import json
+
+    batch = json.loads((worker / "batch.json").read_text())
+    return {t["rule"] + ":" + t["task_id"]: t for t in batch["tasks"]}
+
+
+def test_retry_after_memory_kill_keeps_the_time_limit(rig: Rig) -> None:
+    """Pilot S4: a task killed at its memory limit after 0.5 s: its retry
+    never gets a time limit below the attempt's own (the killed run's wall
+    time is a lower bound only), and the memory limit is escalated."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    first = next(iter(_batch_tasks(worker).values()))
+    rig.finish(worker, {"1-1": "mem_limit"})
+    rig.cycle()
+    (entry,) = rig.engine.entries.values()
+    task = rig.engine._plan_task(entry)
+    assert task.escalated is not None
+    assert task.escalated.time_limit_s == first["time_limit_s"]
+    # Only a time escalation raises the planned time.
+    assert task.escalated.time_exceeded_s is None
+    assert task.escalated.mem_limit_bytes == 2 * first["mem_limit_bytes"]
+    rig.cycle()
+    retry = rig.worker_dirs()[-1]
+    assert retry != worker
+    (second,) = _batch_tasks(retry).values()
+    assert second["time_limit_s"] >= first["time_limit_s"]
+    assert second["mem_limit_bytes"] >= 2 * first["mem_limit_bytes"]
+
+
+def test_retry_after_interruption_keeps_both_limits(rig: Rig) -> None:
+    """A re-held task never gets lower limits than its last attempt."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    first = next(iter(_batch_tasks(worker).values()))
+    rig.finish(worker, {"1-1": "interrupted"})
+    rig.cycle()
+    (entry,) = rig.engine.entries.values()
+    task = rig.engine._plan_task(entry)
+    assert task.escalated is not None
+    assert task.escalated.time_limit_s == first["time_limit_s"]
+    assert task.escalated.mem_limit_bytes == first["mem_limit_bytes"]
+    assert task.escalated.time_exceeded_s is None
+
+
+def test_retry_log_names_the_enforced_limits(rig: Rig) -> None:
+    """Pilot S4: the log of a retry names the limits its worker enforces
+    (those of batch.json and of the history record), not only the
+    escalated one."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    rig.finish(worker, {"1-1": "mem_limit"})
+    rig.cycle()
+    rig.cycle()
+    retry = rig.worker_dirs()[-1]
+    (second,) = _batch_tasks(retry).values()
+    log = rig.host.messages("info")
+    assert "hit its memory limit" in log
+    mib = second["mem_limit_bytes"] >> 20
+    secs = second["time_limit_s"]
+    assert f"memory limit {mib} MiB, time limit {secs:.0f} s" in log, log
+    # The history record of the retry carries the same limits.
+    rig.finish(retry, {})
+    rig.cycle()
+    import json
+
+    records = [
+        json.loads(line)
+        for p in (rig.engine.state.root / "history").rglob("*Z-*.jsonl")
+        for line in p.read_text().splitlines()
+    ]
+    ok = [r for r in records if r["outcome"] == "ok"]
+    assert len(ok) == 1
+    assert ok[0]["mem_limit_bytes"] == second["mem_limit_bytes"]
+    assert ok[0]["time_limit_s"] == second["time_limit_s"]
+
+
+def _cancel(rig: Rig) -> None:
+    rig.engine.stop.set()
+    rig.cycle()
+    assert rig.engine.cancelled
+
+
+def _active_events(rig: Rig) -> list[str]:
+    return [
+        line.event
+        for line in read_self_describing(
+            ActiveLine, rig.engine.state.active.read_bytes()
+        )
+        .strict()
+        .lines
+    ]
+
+
+def test_cancelled_run_ends_after_collecting_its_workers(rig: Rig) -> None:
+    """Pilot S4 (#28): after a Ctrl-C the run waits for its cancelled
+    workers, collects them (their interrupted tasks give history records,
+    nothing is reported to Snakemake) and writes its `end` record."""
+    rig.submit(*jobs(2))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    _cancel(rig)
+    # The worker got SIGTERM: interrupted lines, then it leaves the queue.
+    rig.finish(worker, {"1-1": "interrupted", "2-1": "interrupted"})
+    events = len(rig.host.events)
+    rig.close()
+    assert _active_events(rig) == ["start", "end"]
+    assert rig.index()[-3:] == ["Cancelled", "Collected", "Ended"]
+    assert len(rig.host.events) == events  # no reports after the cancel
+    assert not worker.exists()
+    history = "".join(
+        p.read_text() for p in (rig.engine.state.root / "history").rglob("*Z-*.jsonl")
+    )
+    assert history.count('"outcome":"interrupted"') == 2
+
+
+def test_cancelled_run_with_a_finished_task_is_left_to_recovery(rig: Rig) -> None:
+    """A cancelled worker whose task finished after the last collection is
+    not collected at shutdown: the next run's recovery reuses the result
+    (R4), so the run gets no `end`."""
+    rig.submit(*jobs(2))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    _cancel(rig)
+    rig.finish(worker, {"2-1": "interrupted"})  # 1-1 finished ok
+    rig.close()
+    assert _active_events(rig) == ["start"]
+    assert worker.exists()
+
+
+def test_cancelled_run_gives_up_waiting(rig: Rig) -> None:
+    """Workers still listed after cancel_wait: no `end` (a later run
+    recovers them); the wait is bounded by the number of polls."""
+    slept: list[float] = []
+    rig.engine.sleep = slept.append
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    _cancel(rig)
+    rig.close()
+    assert _active_events(rig) == ["start"]
+    assert slept
+    assert sum(slept) >= rig.settings.raw.cancel_wait
+    assert sum(slept) <= rig.settings.raw.cancel_wait + max(slept)
+
+
+def test_cancel_wait_zero_keeps_the_old_behaviour(tmp_path: Path) -> None:
+    r = Rig(tmp_path, cancel_wait=0)
+    r.engine.start()
+    try:
+        r.submit(*jobs(1))
+        r.cycle()
+        r.cycle()
+        (worker,) = r.worker_dirs()
+        _cancel(r)
+        r.finish(worker, {"1-1": "interrupted"})
+        r.close()
+        assert _active_events(r) == ["start"]
+    finally:
+        if r.engine.plan is not None:
+            r.engine.plan.kill()

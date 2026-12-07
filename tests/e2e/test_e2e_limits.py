@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 from e2e_harness import Workflow
 
 HOG = "python3 -c 'import time; x = bytearray({mb} << 20); time.sleep(3)'"
@@ -18,15 +20,35 @@ rule m:
     shell: "echo try >> m.count; {HOG.format(mb=450)}; echo ok > {{output}}"
 """
     )
-    result = wf.run()
+    result = wf.run(settings={"keep-worker-dirs": "always"})
     assert result.returncode == 0, result
     assert (wf.dir / "m.count").read_text().count("try") == 2
     assert "hit its memory limit" in result.output
-    assert "retrying with memory limit" in result.output
+    assert "retrying with a larger memory limit" in result.output
     history = "".join(p.read_text() for p in (wf.state / "history" / "m").glob("*Z-*"))
     assert '"outcome":"mem_limit"' in history
     assert '"outcome":"ok"' in history
     assert len(wf.jobs()) == 2
+    # Pilot S4: the log, the retry's batch.json (what the worker enforces)
+    # and its history record name the same limits; the retry's time limit
+    # is not below the first attempt's.
+    records = {r["outcome"]: r for r in map(json.loads, history.splitlines())}
+    first, retry = records["mem_limit"], records["ok"]
+    (batch,) = [
+        b
+        for p in (wf.state / "workers").rglob("batch.json")
+        if (b := json.loads(p.read_text()))["worker"]["name"] == retry["worker"]
+    ]
+    (task,) = batch["tasks"]
+    assert task["mem_limit_bytes"] == retry["mem_limit_bytes"]
+    assert task["time_limit_s"] == retry["time_limit_s"]
+    assert retry["time_limit_s"] >= first["time_limit_s"]
+    assert retry["mem_limit_bytes"] >= 2 * first["mem_limit_bytes"]
+    mib = retry["mem_limit_bytes"] >> 20
+    assert (
+        f"with memory limit {mib} MiB, time limit {retry['time_limit_s']:.0f} s"
+        in result.output
+    ), result
 
 
 def test_e2e_retries_with_resources_rendering_rule(wf: Workflow) -> None:

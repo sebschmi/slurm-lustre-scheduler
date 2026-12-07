@@ -1175,9 +1175,7 @@ class Recovery:
             task_id=e.task_id,
             flags=e.rec.flags(True, e.own_worker),
             not_before=e.not_before,
-            escalated=escalation.limits
-            if escalation is not None and escalation.retries
-            else None,
+            escalated=escalation.sent if escalation is not None else None,
         )
 
         def send() -> None:

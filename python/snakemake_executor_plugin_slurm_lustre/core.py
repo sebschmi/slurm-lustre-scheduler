@@ -52,6 +52,7 @@ from .formats import (
     Features,
     FormatError,
     HistoryRecord,
+    ManifestFinished,
     ManifestHeader,
     ManifestLine,
     ManifestNotStarted,
@@ -220,6 +221,9 @@ class Entry:
     limits: outcomes.TaskLimits | None = None
     #: Released from the conflict map; plan --serve not told yet.
     unblock_pending: bool = False
+    #: Re-held after a limit hit: the limits of the failed attempt, logged
+    #: with the retry's own limits when it is packed (pilot S4).
+    retry_from: outcomes.TaskLimits | None = None
 
 
 @dataclass
@@ -435,6 +439,7 @@ class Engine:
         now: Callable[[], float] = time.time,
         plan_env: dict[str, str] | None = None,
         bash: str | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.settings = settings
         self.raw = settings.raw
@@ -443,6 +448,10 @@ class Engine:
         self.binary = binary
         self.snakemake_version = snakemake_version
         self.now = now
+        self.sleep = sleep
+        #: Collecting cancelled workers at shutdown: nothing is reported to
+        #: Snakemake any more (pilot S4).
+        self.draining = False
         self.slurm = slurm or SlurmCli(float(self.raw.slurm_cmd_timeout))
         self.plan_env = plan_env
         self.bash = bash or shutil.which("bash") or "/bin/bash"
@@ -775,7 +784,7 @@ class Engine:
             flags=e.rec.flags(e.blocked, e.own_worker),
             not_before=e.not_before,
             packable_since=self.mirror.packable_since.get(e.task_id),
-            escalated=escalation.limits if escalation and escalation.retries else None,
+            escalated=escalation.sent if escalation else None,
         )
 
     def _store_predictions(self, reply: AddReply, sent: list[PlanTask]) -> None:
@@ -1313,6 +1322,8 @@ class Engine:
                     )
                 released += self._finish_error(entry, f"{message} ({where})", aux)
             else:
+                # Pilot S4: never below the limits of this attempt.
+                escalation.keep_at_least(entry.limits)
                 self._log_rehold(entry, decision, where)
                 entry.own_worker = entry.own_worker or decision.own_worker
                 rehold.append(entry)
@@ -1366,15 +1377,14 @@ class Engine:
 
     def _log_rehold(self, entry: Entry, d: outcomes.Decision, where: str) -> None:
         if d.limit_hit is not None and d.escalated is not None:
-            limits = d.escalated
-            new = (
-                f"time limit {limits.time_limit_s:.0f} s"
-                if d.limit_hit == "time" and limits.time_limit_s is not None
-                else f"memory limit {(limits.mem_limit_bytes or 0) // MIB} MiB"
-            )
+            # The retry's limits are known only when it is packed (each is
+            # the max of the escalated value and the prediction then):
+            # :meth:`_submit` logs them (pilot S4).
+            entry.retry_from = entry.limits
             self.host.info(
                 f"slurm-lustre: job {entry.rec.jobid} (rule {entry.rec.rule}) "
-                f"{d.message} ({where}); retrying with {new}."
+                f"{d.message} ({where}); retrying with a larger "
+                f"{'time' if d.limit_hit == 'time' else 'memory'} limit."
             )
         else:
             self.host.debug(
@@ -1461,6 +1471,9 @@ class Engine:
     def _finish_success(self, entry: Entry) -> list[Any]:
         if self.entries.get(entry.rec.job) is not entry:
             return []  # already reported
+        if self.draining:
+            self._forget(entry)
+            return self._leave_conflicts(entry)
         info = entry.info or self.host.report_submission(entry.rec.job, "")
         self._forget(entry)
         self.host.report_success(info)
@@ -1487,6 +1500,8 @@ class Engine:
         if self.entries.get(entry.rec.job) is not entry:
             return []  # already reported
         self._forget(entry)
+        if self.draining:
+            return self._leave_conflicts(entry)
         # R3-3: before the report; Snakemake's scheduler thread may raise
         # job.attempt for a restart as soon as the error is queued.
         stops = self.host.error_stops(entry.rec.job)
@@ -1906,6 +1921,7 @@ class Engine:
             for t, e in good:
                 e.limits = outcomes.TaskLimits(t.time_limit_s, t.mem_limit_bytes)
                 tasks.append(self._task(e, t, worker))
+            retries = [(e, e.retry_from) for e in entries if e.retry_from is not None]
             spec = WorkerSpec(
                 name=name,
                 seq=seq,
@@ -1956,6 +1972,18 @@ class Engine:
             return None
         worker.submitted_at = self.now()
         self.workers[seq] = worker
+        # The limits the worker enforces (batch.json, later the history).
+        for e, before in retries:
+            e.retry_from = None
+            assert e.limits is not None
+            self.host.info(
+                f"slurm-lustre: job {e.rec.jobid} (rule {e.rec.rule}) is retried "
+                f"in worker {name} with memory limit "
+                f"{e.limits.mem_limit_bytes // MIB} MiB, time limit "
+                f"{e.limits.time_limit_s:.0f} s (the failed attempt had "
+                f"{before.mem_limit_bytes // MIB} MiB, "
+                f"{before.time_limit_s:.0f} s)."
+            )
         # 5. report the submission per task (D2).
         for e in entries:
             e.state = "submitted"
@@ -2237,6 +2265,7 @@ class Engine:
     ) -> None:
         """After the status thread was joined (plan §1.1 ``shutdown()``)."""
         self._conflict_summary(local_jobs)
+        self._drain_cancelled()
         if self.plan is not None:
             with contextlib.suppress(Exception):
                 if self.plan.alive():
@@ -2258,7 +2287,6 @@ class Engine:
         clean = (
             not self.workers
             and not self.adopted_names
-            and not self.cancelled
             # P7R5-4: a dead run whose `end` is pending is recovered later
             # together with this run's index (its adopted/collected lines).
             and not self.recovery_pending
@@ -2271,6 +2299,79 @@ class Engine:
                 f"slurm-lustre: {self.kept_dirs} worker directories could not be "
                 "removed (not empty)."
             )
+
+    def _drain_cancelled(self) -> None:
+        """After a cancel (Ctrl-C): waits up to ``cancel_wait`` for the
+        cancelled workers to leave the queue and collects them, so that the
+        run can write its ``end`` (pilot S4, #28). Nothing is reported to
+        Snakemake any more; the history gets the interrupted tasks. A worker
+        with a task that finished ``ok`` but was not reported yet is left to
+        the next run's recovery, which reuses the result (R4); so is any
+        worker still listed at the end of the wait, and a run that adopted
+        workers of dead runs. A second Ctrl-C skips the wait."""
+        wait = self.raw.cancel_wait
+        if (
+            not self.cancelled
+            or not self.workers
+            or wait <= 0
+            or self.adopted_names
+            or self.index is None
+        ):
+            return
+        interval = float(max(1, min(self.raw.slurm_poll_interval, 5)))
+        polls = -(-wait // int(interval)) + 1
+        self.host.info(
+            f"slurm-lustre: waiting up to {wait} s for the {len(self.workers)} "
+            "cancelled workers to end (Ctrl-C again to skip; the next run then "
+            "collects them)."
+        )
+        left: set[int] = set()
+        self.draining = True
+        try:
+            for i in range(polls):
+                if i:
+                    self.sleep(interval)
+                try:
+                    ended = self._poll()
+                    ended += self._recheck_tombstones()
+                except Exception as e:
+                    self.host.debug(f"slurm-lustre: poll while waiting failed: {e}")
+                    continue
+                collect = []
+                for w in ended:
+                    if self._finished_unreported(w):
+                        left.add(w.seq)
+                    else:
+                        collect.append(w)
+                if collect:
+                    with contextlib.suppress(Exception):
+                        self._collect(collect)
+                if all(seq in left for seq in self.workers):
+                    break
+        except KeyboardInterrupt:
+            self.host.info("slurm-lustre: stopped waiting for the cancelled workers.")
+        finally:
+            self.draining = False
+        if self.workers:
+            self.host.info(
+                f"slurm-lustre: {len(self.workers)} cancelled workers are left "
+                "to the next run, which collects them."
+            )
+
+    def _finished_unreported(self, w: Worker) -> bool:
+        """Whether an ended worker has a task that finished ``ok`` and whose
+        job was not reported yet (its result can be reused by recovery)."""
+        summary, _, _ = self._read_manifest(w)
+        if summary is None:
+            return False
+        for task_id in w.task_ids:
+            entry = self.by_task.get(task_id)
+            if entry is None or entry.worker != w.seq:
+                continue
+            line = summary.tasks.get(task_id)
+            if isinstance(line, ManifestFinished) and line.outcome == "ok":
+                return True
+        return False
 
     def _end_run(self) -> None:
         from .formats import ActiveLine
