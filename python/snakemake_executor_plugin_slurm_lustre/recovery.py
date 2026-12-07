@@ -46,14 +46,11 @@ The next run in the same state dir finds them, without listing a directory:
    Adopting appends ``adopted`` to this run's index; the worker's tasks
    (from ``.tasks.json``) enter the conflict map before any new job, so
    overlapping new jobs wait for them.
-5. **Orphan match map** (R4): every ``ok`` shell task of a collected orphan
-   (now, or later from an adopted worker) under the key (sorted output
-   paths, ``sha256(job.shellcmd)`` as rendered in ``run_jobs`` before the
-   tmpdir substitution). A new job with the same key is reported
-   successful without running if the orphan task started after the mtime
-   of every input and all its outputs exist. A held job blocked by an
-   adopted orphan is checked against the map when the orphan is collected,
-   before it is unblocked. Fallback orphans are never reused.
+5. **No result reuse** (R4): a collected orphan's results are never
+   reported to Snakemake. Snakemake decides what to rerun
+   (``--rerun-incomplete``, its rerun triggers); a new job whose outputs an
+   orphan produced simply runs again — after every adopted orphan whose
+   tasks overlap it has left the queue (no two writers).
 6. **Write order** (T6): ``adopted``/``collected`` lines in this run's
    index (each fsynced), then ``ended recovered_by=<us>`` in the dead
    run's index, then ``end <dead>`` (``by`` us) in ``active.jsonl``.
@@ -116,7 +113,6 @@ from .formats import (
     ManifestLine,
     ManifestSummary,
     ObserveRequest,
-    RemoveRequest,
     RunId,
     RunIndexAbandoned,
     RunIndexAdopted,
@@ -158,7 +154,6 @@ from .statefiles import (
 
 if TYPE_CHECKING:
     from .core import Engine
-    from .taskbuild import JobRecord
 
 #: A run of another host is dead after this long without an index line.
 FOREIGN_SILENCE_S = 900.0
@@ -726,12 +721,9 @@ def classify(ref: WorkerRef, rows: Sequence[QueueRow] | None) -> Act:
 
 
 # ---------------------------------------------------------------------------
-# Orphans: adopted workers and the match map.
+# Orphans: adopted workers.
 
 OrphanStatus = Literal["adopted", "unknown"]
-
-
-MatchKey = tuple[tuple[str, ...], str]
 
 
 @dataclass
@@ -762,45 +754,6 @@ class Orphan:
     retry_collect: bool = False
     #: The fatal-pending state (A1, review P7-1), as for an own worker.
     pending: Worker | None = None
-    #: The match keys its collection added (review P7-7).
-    match_keys: list[MatchKey] = field(default_factory=list)
-
-
-@dataclass(frozen=True)
-class OrphanSuccess:
-    """An ``ok`` shell task of an orphan, for the match map (R4)."""
-
-    run_id: RunId
-    worker: WorkerName
-    task_id: str
-    started_at: float
-
-
-def match_key(outputs: Iterable[str], shellcmd_sha256: str) -> MatchKey:
-    return (tuple(sorted(outputs)), shellcmd_sha256)
-
-
-def reusable(
-    hit: OrphanSuccess,
-    inputs: Iterable[str],
-    outputs: Iterable[str],
-    stat: Callable[[str], os.stat_result] = os.stat,
-) -> str | None:
-    """Why an orphan's result cannot be reused (None: it can): it must have
-    started after the mtime of every input, and every output must exist."""
-    for path in inputs:
-        try:
-            mtime = stat(path).st_mtime
-        except OSError:
-            return f"input {path} is missing"
-        if not hit.started_at > mtime:
-            return f"input {path} is newer than the orphan run"
-    for path in outputs:
-        try:
-            stat(path)
-        except OSError:
-            return f"output {path} is missing"
-    return None
 
 
 @dataclass
@@ -827,7 +780,7 @@ class Compaction:
 
 class Recovery:
     """Recovery state of a run; runs on the status thread (start-up, then
-    the hooks :meth:`match`, :meth:`on_poll`, :meth:`tick`)."""
+    the hooks :meth:`on_poll`, :meth:`tick`)."""
 
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
@@ -846,7 +799,6 @@ class Recovery:
         #: Adopted workers forgotten (collected or never submitted): the
         #: worker cap's progress (P10).
         self.gone = 0
-        self.matches: dict[MatchKey, OrphanSuccess] = {}
         #: Names of orphans found never submitted: a late job is cancelled.
         self.abandoned: set[str] = set()
         #: History records of orphans not yet sent to ``plan`` (T10).
@@ -857,11 +809,6 @@ class Recovery:
         #: starts no child (review P7R5-6).
         self.compaction_stop = threading.Event()
         self.counts: dict[str, int] = {}
-        #: Drained jobs by match key while orphans are adopted (P7-7): the
-        #: jobs a collected orphan may have run, without scanning all.
-        self.by_match: dict[MatchKey, list[Any]] = {}
-        #: Task ids to remove from plan --serve in one request (P7-7).
-        self.removals: list[Any] = []
         #: Runs that could not be checked (I/O error): attempts so far and
         #: the `/` conflict key that blocks every job meanwhile (P7R2-3).
         self.unclaimed: dict[RunId, float] = {}
@@ -1185,7 +1132,7 @@ class Recovery:
 
     def _release_keys(self, keys: Iterable[Hashable]) -> None:
         """Removes conflict keys of orphans (as Engine._leave_conflicts) and
-        releases the jobs they blocked (R4 first)."""
+        releases the jobs they blocked."""
         self._release_blocked(self._remove_keys(keys))
 
     def _remove_keys(self, keys: Iterable[Hashable]) -> list[Any]:
@@ -1486,7 +1433,7 @@ class Recovery:
         """Review P7-2 (fail safe): a live orphan whose tasks are unknown
         could be running any job. It enters the conflict map as a writer of
         the whole tree ``/``, so every new job waits until it has left the
-        queue, and it is cancelled (its results could never be matched).
+        queue, and it is cancelled.
         Then it is collected without tasks and the jobs run here."""
         key = ("orphan-unknown", str(o.run_id), o.seq)
         self._block(key)
@@ -1586,72 +1533,23 @@ class Recovery:
         self._count("never submitted")
 
     def _forget(self, o: Orphan) -> None:
-        """The orphan leaves the conflict map; blocked jobs are checked
-        against the match map before they are unblocked (R4)."""
+        """The orphan leaves the conflict map; the jobs it blocked are
+        unblocked (and run: its results are never reused, R4)."""
         if self.orphans.pop((str(o.run_id), o.seq), None) is not None:
             # A worker gone from the cap's count (P10R2-7).
             self.gone += 1
         self.engine.adopted_names.discard(str(o.name))
-        released: list[Any] = []
-        # Jobs whose result the orphan produced are done, whatever else
-        # still blocks them; only the jobs with its match keys are looked at
-        # (review P7-7).
-        for mkey in o.match_keys:
-            for job in self.by_match.pop(mkey, []):
-                entry = self.engine.entries.get(job)
-                if (
-                    entry is not None
-                    and entry.state == "held"
-                    and self._matches(entry.rec)
-                ):
-                    released += self._succeed(entry)
-        o.match_keys = []
-        if not self.orphans:
-            self.by_match.clear()
         keys = list(o.keys)
         o.keys = []
         self._update_prefixes()
         # The conflict map first (it cannot fail), then plan --serve
         # (review P7R4-5).
-        released += self._remove_keys(keys)
-        self._release_blocked(released)
+        self._release_blocked(self._remove_keys(keys))
 
     def _release_blocked(self, keys: Iterable[Any]) -> None:
-        """Released jobs: those an orphan already ran are done (R4), the
-        others are unblocked."""
-        engine = self.engine
-        pending = list(keys)
-        unblock: list[Any] = []
-        while pending:
-            key = pending.pop()
-            entry = engine.entries.get(key)
-            if entry is None:
-                continue
-            if entry.state == "held" and self._matches(entry.rec):
-                pending += self._succeed(entry)
-            else:
-                unblock.append(key)
-        self._flush_removals()
-        # One `unblock` request for all of them (Engine._unblock, P7R4-2).
-        engine._unblock(unblock)
-
-    def _succeed(self, entry: Any) -> list[Any]:
-        """A held job whose result an orphan produced: reported successful
-        and queued for one ``remove`` (:meth:`_flush_removals`). Returns
-        the released keys."""
-        self.removals.append(entry.task_id)
-        return self.engine._finish_success(entry)
-
-    def _flush_removals(self) -> None:
-        """One ``remove`` for all jobs an orphan ran (review P7-7);
-        best-effort: a restarted co-process never sees them again."""
-        if not self.removals:
-            return
-        ids, self.removals = list(self.removals), []
-        self.engine._soft(
-            "remove",
-            lambda: self.engine._ack(lambda i: RemoveRequest(id=i, task_ids=ids)),
-        )
+        """Released jobs are unblocked; one ``unblock`` request for all of
+        them (Engine._unblock, P7R4-2)."""
+        self.engine._unblock(keys)
 
     def _batch(self, o: Orphan) -> Batch | None:
         for name in (BATCH, ABANDONED):
@@ -1734,18 +1632,6 @@ class Recovery:
                         host=host,
                     )
                 )
-            if (
-                ok
-                and isinstance(line, ManifestFinished)
-                and t.kind == "shell"
-                and t.shellcmd_sha256 is not None
-                and t.outputs
-            ):
-                key = match_key((x.path for x in t.outputs), str(t.shellcmd_sha256))
-                self.matches[key] = OrphanSuccess(
-                    o.run_id, o.name, str(t.task_id), line.started_at
-                )
-                o.match_keys.append(key)
         if records and engine.history is not None:
             try:
                 for r in records:
@@ -1875,43 +1761,6 @@ class Recovery:
         """Waits until the background start of the compaction is done."""
         if self.compaction_thread is not None:
             self.compaction_thread.join(timeout)
-
-    def match(self, rec: JobRecord) -> OrphanSuccess | None:
-        """A drained job whose result an orphan already produced (R4): the
-        entry is removed from the map. While orphans are adopted, other
-        shell jobs are indexed by their match key (review P7-7)."""
-        hit = self._matches(rec) if self.matches else None
-        if (
-            hit is None
-            and self.orphans
-            and rec.kind == "shell"
-            and rec.shellcmd_sha256 is not None
-            and rec.outputs
-        ):
-            key = match_key((o.path for o in rec.outputs), rec.shellcmd_sha256)
-            self.by_match.setdefault(key, []).append(rec.job)
-        return hit
-
-    def _matches(self, rec: JobRecord) -> OrphanSuccess | None:
-        if rec.kind != "shell" or rec.shellcmd_sha256 is None or not rec.outputs:
-            return None
-        key = match_key((o.path for o in rec.outputs), rec.shellcmd_sha256)
-        hit = self.matches.get(key)
-        if hit is None:
-            return None
-        why = reusable(hit, (i.path for i in rec.inputs), (o.path for o in rec.outputs))
-        del self.matches[key]
-        if why is not None:
-            self.engine.host.info(
-                f"slurm-lustre: job {rec.jobid} (rule {rec.rule}) was run by worker "
-                f"{hit.worker} of a dead run, but {why}: it runs again."
-            )
-            return None
-        self.engine.host.info(
-            f"slurm-lustre: job {rec.jobid} (rule {rec.rule}) was completed by "
-            f"worker {hit.worker} of the dead run {hit.run_id}; it is not run again."
-        )
-        return hit
 
     def active_workers(self) -> int:
         """Adopted workers that may still be queued or running (P10: they
@@ -2248,16 +2097,13 @@ __all__ = [
     "ClaimFile",
     "Identity",
     "Orphan",
-    "OrphanSuccess",
     "ProcessState",
     "Recovery",
     "RunView",
     "WorkerRef",
     "acquire_claim",
     "classify",
-    "match_key",
     "parse_index",
     "process_state",
-    "reusable",
     "worker_refs",
 ]

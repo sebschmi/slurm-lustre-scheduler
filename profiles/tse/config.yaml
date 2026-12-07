@@ -93,10 +93,9 @@ set-resources:
 # Lustre is coherent across nodes, and outputs are checked only after the
 # worker left squeue: a short wait suffices (a missing output fails after it).
 latency-wait: 30
-# If the pilot shows that the per-job metadata writes of the main process are
-# the bottleneck (D14), drop them (rerun triggers on params/code changes are
-# then lost; TSE's binary is an input, so code changes still rerun):
-# drop-metadata: true
+# Never set drop-metadata, even if the per-job metadata writes of the main
+# process are the bottleneck (D14): it disables Snakemake's rerun triggers, and
+# jobs must always rerun when code or parameters change.
 
 # Cold-start resources for rules that declare none (the plugin learns the
 # real ones; the declared values are the first kill limits).

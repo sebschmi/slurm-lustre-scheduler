@@ -112,8 +112,6 @@ class JobRecord:
     #: The sentinel standing for resources.tmpdir in ``shell.command``.
     tmpdir_sentinel: str | None = None
     fallback_exec: str | None = None
-    #: sha256(job.shellcmd) as rendered here (orphan matching, R4).
-    shellcmd_sha256: str | None = None
     renders_resources: bool = False
     features: Features | None = None
     dirs: JobDirs = field(default_factory=JobDirs)
@@ -438,7 +436,6 @@ class Evaluator:
         )
         if renders:
             self._warn_resources_rule(rule, int(getattr(job, "restart_times", 0) or 0))
-        sha = hashlib.sha256(shellcmd.encode()).hexdigest() if shellcmd else None
         record_fields: dict[str, Any] = {
             "features": features,
             "renders_resources": renders,
@@ -472,7 +469,6 @@ class Evaluator:
                 kind="shell",
                 shell=shell,
                 tmpdir_sentinel=sentinel,
-                shellcmd_sha256=sha,
                 **record_fields,
             )
         self._info_fallback(rule, reason)

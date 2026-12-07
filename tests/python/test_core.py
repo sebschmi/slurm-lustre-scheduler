@@ -1731,19 +1731,27 @@ def test_cancelled_run_ends_after_collecting_its_workers(rig: Rig) -> None:
     assert history.count('"outcome":"interrupted"') == 2
 
 
-def test_cancelled_run_with_a_finished_task_is_left_to_recovery(rig: Rig) -> None:
-    """A cancelled worker whose task finished after the last collection is
-    not collected at shutdown: the next run's recovery reuses the result
-    (R4), so the run gets no `end`."""
+def test_cancelled_run_collects_a_finished_task_too(rig: Rig) -> None:
+    """A cancelled worker whose task finished ok after the last collection
+    is collected at shutdown like the others (history only, nothing is
+    reported): its job is not left for a later run to reuse (R4, results
+    are never reused; Snakemake reruns it), so the run gets its `end`."""
     rig.submit(*jobs(2))
     rig.cycle()
     rig.cycle()
     (worker,) = rig.worker_dirs()
     _cancel(rig)
     rig.finish(worker, {"2-1": "interrupted"})  # 1-1 finished ok
+    events = len(rig.host.events)
     rig.close()
-    assert _active_events(rig) == ["start"]
-    assert worker.exists()
+    assert _active_events(rig) == ["start", "end"]
+    assert len(rig.host.events) == events  # no reports after the cancel
+    assert not worker.exists()
+    history = "".join(
+        p.read_text() for p in (rig.engine.state.root / "history").rglob("*Z-*.jsonl")
+    )
+    assert history.count('"outcome":"ok"') == 1
+    assert history.count('"outcome":"interrupted"') == 1
 
 
 def test_cancelled_run_gives_up_waiting(rig: Rig) -> None:

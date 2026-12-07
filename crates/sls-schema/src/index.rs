@@ -307,8 +307,8 @@ pub struct TaskPaths {
     pub logs: Vec<String>,
     /// `directory()` inputs have `is_directory` (conflict subtrees).
     pub inputs: Vec<Output>,
-    /// `sha256(job.shellcmd)` as rendered in `run_jobs`; `shell` tasks only
-    /// (fallback orphans are never reused).
+    /// Deprecated and ignored: written by plugin versions that reused the
+    /// results of orphans (removed); still accepted in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shellcmd_sha256: Option<Sha256Hex>,
     /// The history identity (as in `HistoryRecord`).
@@ -363,15 +363,6 @@ impl Validate for WorkerTasks {
             }
             if task.threads == 0 {
                 return Err(ctx("threads must be >= 1".into()));
-            }
-            match (task.kind, &task.shellcmd_sha256) {
-                (TaskKind::Shell, None) => {
-                    return Err(ctx("a shell task needs shellcmd_sha256".into()))
-                }
-                (TaskKind::Fallback, Some(_)) => {
-                    return Err(ctx("a fallback task has no shellcmd_sha256".into()))
-                }
-                _ => {}
             }
         }
         Ok(())

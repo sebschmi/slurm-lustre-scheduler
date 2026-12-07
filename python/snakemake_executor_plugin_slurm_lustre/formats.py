@@ -905,6 +905,8 @@ class TaskPaths(_Record):
     outputs: list[Output]
     logs: list[str]
     inputs: list[Output]
+    #: Deprecated, ignored: written by plugin versions that reused orphan
+    #: results (removed, R4); still accepted in older files.
     shellcmd_sha256: Sha256Hex | None = None
     version_hash: str
     version_first_seen: float
@@ -952,10 +954,6 @@ class WorkerTasks(_Record):
                     raise ValueError("attempt must be >= 1")
                 if task.threads == 0:
                     raise ValueError("threads must be >= 1")
-                if task.kind == "shell" and task.shellcmd_sha256 is None:
-                    raise ValueError("a shell task needs shellcmd_sha256")
-                if task.kind == "fallback" and task.shellcmd_sha256 is not None:
-                    raise ValueError("a fallback task has no shellcmd_sha256")
             except ValueError as e:
                 raise ValueError(f"task {task.task_id}: {e}") from None
 

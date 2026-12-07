@@ -167,7 +167,6 @@ def test_task_command_is_rendered_shellcmd(tmp_path: Path) -> None:
     assert rec.shell.command == "set -euo pipefail;  echo 1 > out/1.txt"
     assert rec.shell.executable == "/bin/bash"
     assert rec.outputs[0].path == str(tmp_path / "out/1.txt")
-    assert rec.shellcmd_sha256 is not None
 
 
 def test_task_environment(tmp_path: Path) -> None:
@@ -270,10 +269,10 @@ def test_unwritable_jobs_refused(tmp_path: Path) -> None:
         # error of this job alone: both are reported per job.
         assert rec.refused is not None or rec.error is not None, kw
         assert rec.features is None
-    # Rendering a lone surrogate into the command fails the evaluation of
-    # that job alone (reported per job).
+    # A lone surrogate rendered into the command: that job alone is refused
+    # (reported per job).
     rec = ev.evaluate(Job(wildcards={"i": "\ud800"}))
-    assert rec.error is not None
+    assert rec.refused is not None
     # The fallback path is checked too.
     rec = ev.evaluate(Job(shellcmd=None, params={"p": "\ud800"}))
     assert rec.refused is not None

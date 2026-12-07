@@ -11,7 +11,7 @@ The design as agreed (version of 2026-12-01, with the owner decisions from the d
   - polls `squeue`/`sacct` at a low rate;
   - reads a worker's output directory only after that worker's Slurm job has ended. It then marks each Snakemake job done or failed and requeues failures with larger limits.
 
-  When Snakemake exits normally or is interrupted, the plugin cancels its workers. If it dies without that, workers may keep running; after a restart the plugin finds them through its worker index, waits for running ones and collects finished ones, matching them to jobs by output paths and command. If this can be done without much effort, a restart should not need `--rerun-incomplete` (see I2 below).
+  When Snakemake exits normally or is interrupted, the plugin cancels its workers. If it dies without that, workers may keep running; after a restart the plugin finds them through its worker index, waits for running ones and collects finished ones for their history records. It never reports a job as done without running it: Snakemake decides what to rerun (Sebastian, 2026-12-07: "we shouldn't do our own rerun avoidance. That's snakemake's job."). If this can be done without much effort, a restart should not need `--rerun-incomplete` (see I2 below).
 - **Rust core, thin Python.** The plugin must be Python, but it only wraps one Rust binary, shipped in the plugin's wheel via maturin (`bindings = "bin"`):
   - `plan`: resource prediction, batch packing and retry decisions. JSON in and out, called by the plugin.
   - `run`: the worker that runs inside the Slurm job.
