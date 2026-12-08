@@ -70,7 +70,7 @@ The plan does not change any agreed decision:
    - `Job`: `shellcmd`, `is_shell`, `is_run`, `is_script`, `is_notebook`, `is_wrapper`, `is_cwl`, `is_shadow`, `is_group`, `benchmark`, `conda_env`, `container_img`, `env_modules`, `format_wildcards`, IOFile flags;
    - `snakemake.shell.shell`: `_process_prefix`, `_process_suffix`, `get_executable`, `conda_block_conflicting_envvars`;
    - scheduler: `_errors`, `keepgoing`, `_user_kill`, `_executor_error`.
-2. Recovery (§2): adopt or collect orphans and build the orphan match map.
+2. Recovery (§2): adopt or collect orphans.
 3. Start `plan --serve`.
 
 Only then is the inbox drained.
@@ -82,7 +82,6 @@ Only then is the inbox drained.
 - An `idle` event is cleared at the start of each cycle and set at its end.
 1. **Drain the inbox.**
    - `refused` jobs (GPU resources, or threads > 128) → `report_job_error`.
-   - Jobs that match an orphan (§2 step 4) → `report_job_submission`, then `report_job_success`.
    - Every other job enters the conflict map (§4.3) and the held set, and `plan` gets an `add`.
 2. **Slurm poll**, at most every `slurm_poll_interval` (default 60 s). Run one `squeue --me --noheader -o '%i|%j|%T|%r'` and filter in the plugin on the name prefix `sls-<run-id>-` and on adopted workers' names (R1).
    - A submitted worker that is not listed has ended.
@@ -90,12 +89,12 @@ Only then is the inbox drained.
    - Any other pending reason only means the worker is waiting. That includes `ReqNodeNotAvail`, which appears for maintenance reservations and drained nodes (S5). A reason that persists for more than 1 h is logged once as a warning.
 3. **Collect** each ended worker once (§3.4).
    - Run one batched `sacct --jobs=<ids> -X` for diagnostics.
-   - Re-check the jobs blocked by an adopted orphan against the orphan match map (R4).
+   - An adopted orphan that has ended is collected (history only) and the jobs it blocked are unblocked; they run (R4).
 4. **Holding decision:** `pack` (§3.5, §4).
 5. **Submit** each planned worker:
    1. `mkdir` the worker dir and the output/log parent dirs, in the main process [Q1 answered 2026-12-01: option (i)];
    2. write `batch.json`;
-   3. write `runs/<run-id>/<seq>.tasks.json` (output, log and input paths and `sha256(shellcmd)` per task; kept out of the index, R18);
+   3. write `runs/<run-id>/<seq>.tasks.json` (output, log and input paths and the history identity per task; kept out of the index, R18);
    4. append `submitting <seq>` to the index and fsync;
    5. call `report_job_submission(SubmittedJobInfo(job, external_jobid=<worker name>))` per task;
    6. run `sbatch --parsable`;
@@ -146,7 +145,7 @@ Only then is the inbox drained.
   4. an `ended` line in the index;
   5. release the index flock.
 
-  **Run lifecycle** (S10). `end <run-id>` is appended to `active.jsonl` only when no uncollected or adopted worker remains. This happens after a normal finish. After a cancel (Ctrl-C), the run first waits up to `cancel_wait` (60 s) for its cancelled workers to leave the queue and collects them without reporting to Snakemake (pilot S4, #28); if none is left, it ends. A worker still listed after the wait, or one with a task that finished `ok` but was not reported yet (its result is reused by recovery, R4), stays uncollected, and so does every worker of a run that adopted workers. After an executor error, or a cancel that leaves workers, a later run recovers and collects them.
+  **Run lifecycle** (S10). `end <run-id>` is appended to `active.jsonl` only when no uncollected or adopted worker remains. This happens after a normal finish. After a cancel (Ctrl-C), the run first waits up to `cancel_wait` (60 s) for its cancelled workers to leave the queue and collects them without reporting to Snakemake (pilot S4, #28); if none is left, it ends. A worker still listed after the wait stays uncollected (one with a task that finished `ok` but was not reported yet is collected like the others: history only, Snakemake reruns its job), and so does every worker of a run that adopted workers. After an executor error, or a cancel that leaves workers, a later run recovers and collects them.
 
 ### 1.2 `plan --serve`
 - **Protocol:** JSON lines on stdin/stdout with request ids (§3.5). It exits on stdin EOF.
@@ -211,11 +210,7 @@ Only then is the inbox drained.
       - Listed by `squeue` in a pending or running state → **adopt** it: append `adopted <run>/<seq>` to our own index and fsync. Its tasks' paths (from `.tasks.json`) enter the conflict map as an earlier job, so overlapping new jobs block.
       - Listed in a terminal state, or not listed → collect it. Any other state (CG and SUSPENDED included) → adopt it (W1).
       - squeue failed → inconclusive: adopted, re-checked later.
-5. **Orphan match map.** For every `shell` orphan task with outcome `ok` (collected now, or collected later from an adopted worker, R4), key = (sorted output paths, `sha256(job.shellcmd)` as rendered in `run_jobs`, before the tmpdir substitution). Fallback orphans are never reused: their commands contain a random path and the attempt number (S14). A new job with the same key is reported successful without running, if:
-   - the orphan task started later than the mtime of every input (one stat per input);
-   - all its outputs exist.
-
-   A held job that was blocked by an adopted orphan is checked against the map again when the orphan is collected, before it is unblocked.
+5. **No result reuse** (R4; Sebastian, 2026-12-07: "we shouldn't do our own rerun avoidance. That's snakemake's job."). The plugin never reports a job as successful without running it. Collected orphans (now, or later from an adopted worker) only give history records (step 7). Snakemake decides what to rerun: with `--rerun-incomplete` (step 8) it schedules the jobs the dead run had started again, and they run once every adopted orphan whose paths overlap theirs has left the queue (no two writers). An earlier design reported a job successful without running when an `ok` orphan task had the same outputs and command; that bypassed Snakemake's rerun triggers (params not in the command, conda environment, code) and was removed.
 6. **Write order** (T6):
    1. `adopted` lines in our own index (fsync);
    2. `ended recovered_by=<run-id>` in the dead run's index (we hold its claim, so we are its only writer);
@@ -333,7 +328,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
 ### 3.4 Collection (plugin)
 | Outcome | What the plugin does |
 |---|---|
-| `ok` | `report_job_success`; history observation; enter the orphan map if the worker was adopted. |
+| `ok` | `report_job_success`; history observation (an adopted worker's task: history only, nothing is reported). |
 | `time_limit`, `mem_limit` | Censored observation; re-hold with only that limit ×2 (§5.4). |
 | `oom_killed` | Re-hold without escalation. Censored observation only if peak ≥ the task's own limit. After 2 kernel kills, escalate memory anyway. |
 | `interrupted`, `not_started`, missing | Re-hold unchanged. A censored time observation if it was interrupted (D3). After 2 interruptions the task gets its own worker sized to its kill limit; after `max_interruptions` (default 3), error. |
@@ -560,7 +555,7 @@ Requirements live in `docs/requirements/<part>.md`.
 | P4 | Prediction | §5, reference model, parity + statistical test, property tests, `import-history`, benchmark | tests + bench |
 | P5 | Packing + `plan --serve` | §3.5, §4.1, §4.2, async fit, replay, static-packing simulation (D15) | tests + bench (pack 50k < 200 ms) + simulation report |
 | P6 | Plugin core | §1.1, §3.2, §3.4, §4.3, and the write side of §2/§5.3 (S19): `active.jsonl` start/end, the run index with its flock, `.tasks.json`, history appends. e2e on real Snakemake 9.27.1 + fake Slurm + a fake conda prefix: shell rules; `shell.prefix`; `shell_exec`; `run:` fallback; `directory()`; `touch()`; failures; limit hit + retry; `--retries` with a `{resources}`-rendering rule; `size_mb` param; `<TBD>` tmpdir; walltime interruption; conflict blocking; `--keep-going`; Ctrl-C; Ctrl-C during submit (R2); graceful SIGTERM (D22); `-R`; sbatch backoff; sbatch failure with a late-created job, including one that runs to completion before sbatch reports failure (U1, V1); fatal pending reason; co-process crash + replay; cycle-error budget | e2e green |
-| P7 | Restart + history | §2 recovery (flock claims, heartbeat fallback), history reading, compaction. Additional e2e: a late job appearing during recovery of a crashed sbatch (U1); the claimant is killed during recovery (S1); a cancelled run is recovered (S10); an sbatch that failed but created the job (S2). e2e: SIGKILL of the main process with workers finished, running (an orphan finishes later and is not rerun, R4) and unsubmitted; restart on the "same" and a simulated foreign host; two concurrent runs; two simultaneous recoveries | e2e green |
+| P7 | Restart + history | §2 recovery (flock claims, heartbeat fallback), history reading, compaction. Additional e2e: a late job appearing during recovery of a crashed sbatch (U1); the claimant is killed during recovery (S1); a cancelled run is recovered (S10); an sbatch that failed but created the job (S2). e2e: SIGKILL of the main process with workers finished, running (an orphan finishes later: the new jobs wait for it, then run again, R4) and unsubmitted; restart on the "same" and a simulated foreign host; two concurrent runs; two simultaneous recoveries | e2e green |
 | P8 | Docs, benchmarks, pilot plan | user guide + TSE profile; hot-path benchmarks; review of all requirement files against #1/#3/#4/#5; real-cluster test plan issue (cgroup-delegation probe, main-process throughput, D14) | review OK |
 
 **Parallel work:** P2, P3 and P4 are developed in parallel after P1, then stacked P2 → P3 → P4. On each rebase, `Cargo.lock` is regenerated and the shared files (workspace `Cargo.toml`, `main.rs`, CI) are merged by hand.

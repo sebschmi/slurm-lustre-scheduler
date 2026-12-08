@@ -1,12 +1,15 @@
 """e2e: restart and recovery (plan §2, §6 P7): the Snakemake main process
 dies (SIGKILL) or is cancelled while its workers run or have finished; the
 next run (``--rerun-incomplete``, ``--nolock`` because the killed run left
-Snakemake's lock behind) finds them and never runs a task twice.
+Snakemake's lock behind) finds them, waits for the ones still running and
+collects them (history only). The plugin never reports a job successful
+without running it: Snakemake decides what to rerun, and with
+``--rerun-incomplete`` it reruns the jobs the dead run started — after
+their orphans have ended, never at the same time (no two writers).
 
-Each task appends one line to ``c/<i>.count`` and sleeps ``$SLEEP_S``
-seconds (the environment reaches the task through the fake sbatch's
-``--export=ALL``), so the command, and with it the orphan match key, is the
-same in every run.
+Each task appends ``run`` to ``c/<i>.count``, sleeps ``$SLEEP_S`` seconds
+(the environment reaches the task through the fake sbatch's
+``--export=ALL``) and appends ``end``.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ rule all:
 
 rule c:
     output: "c/{i}/out.txt"
-    shell: "echo run >> c/{wildcards.i}.count; sleep ${{SLEEP_S:-0.2}}; echo done > {output}"
+    shell: "echo run >> c/{wildcards.i}.count; sleep ${{SLEEP_S:-0.2}}; echo end >> c/{wildcards.i}.count; echo done > {output}"
 """
 
 RESTART = ("--rerun-incomplete", "--nolock")
@@ -43,12 +46,24 @@ def counted(wf: Workflow, n: int = 2) -> None:
     (wf.dir / "c").mkdir()
 
 
+def count_lines(wf: Workflow, i: int) -> list[str]:
+    path = wf.dir / f"c/{i}.count"
+    return path.read_text().splitlines() if path.exists() else []
+
+
 def counts(wf: Workflow, n: int = 2) -> list[int]:
-    result = []
+    """How often each task started."""
+    return [count_lines(wf, i).count("run") for i in range(n)]
+
+
+def serial(wf: Workflow, n: int = 2) -> bool:
+    """Whether every run of each task ended before the next one started
+    (no two writers): ``run``, ``end``, ``run``, ``end``, ..."""
     for i in range(n):
-        path = wf.dir / f"c/{i}.count"
-        result.append(len(path.read_text().splitlines()) if path.exists() else 0)
-    return result
+        lines = count_lines(wf, i)
+        if len(lines) % 2 or lines != ["run", "end"] * (len(lines) // 2):
+            return False
+    return True
 
 
 def outputs_done(wf: Workflow, n: int = 2) -> bool:
@@ -107,9 +122,11 @@ def index_has(wf: Workflow, event: str) -> bool:
     return False
 
 
-def test_e2e_restart_collects_finished_workers(wf: Workflow) -> None:
-    """A8: the workers finished after the main process died; the next run
-    collects them and reports their jobs without running them again."""
+def test_e2e_restart_collects_finished_workers_and_reruns(wf: Workflow) -> None:
+    """A8, R4: the workers finished (ok, outputs written) after the main
+    process died; the next run collects them for their history records,
+    and Snakemake (--rerun-incomplete) runs their jobs again: the plugin
+    never reports a job successful without running it."""
     counted(wf)
     proc = wf.start(settings={"slurm-poll-interval": 600})
     wf.wait_for(
@@ -118,34 +135,41 @@ def test_e2e_restart_collects_finished_workers(wf: Workflow) -> None:
     )
     kill(wf, proc)
     assert counts(wf) == [1, 1]
+    assert outputs_done(wf)
     first = runs(wf)[0]
     result = wf.run(*RESTART)
     assert result.returncode == 0, result
-    assert counts(wf) == [1, 1]
-    assert len(wf.jobs()) == 1
-    assert "it is not run again" in result.output
+    assert counts(wf) == [2, 2]
+    assert serial(wf)
+    assert len(wf.jobs()) == 2
+    assert "not run again" not in result.output
     second = runs(wf)[1]
     assert ends(wf) == {first: second, second: None}
     assert names(wf, second)[0] == "Collected"
-    # History: the orphans' records are in the second run's file.
+    # History: the orphans' records (with the dead run's id) and the
+    # second run's own records, both in the second run's file.
     history = (wf.state / "history" / "c" / f"{second}.jsonl").read_text()
     assert history.count(f'"run_id":"{first}"') == 2
+    assert history.count(f'"run_id":"{second}"') == 2
 
 
-def test_e2e_orphan_finishes_later_not_rerun(wf: Workflow) -> None:
+def test_e2e_orphan_finishes_later_then_reruns(wf: Workflow) -> None:
     """R4: the worker still runs when the next run starts: it is adopted,
-    the new jobs wait for it and are not run again."""
+    and the new jobs for the same outputs wait until it has ended (no two
+    writers); then they run again (Snakemake decides, not the plugin)."""
     counted(wf)
     proc = wf.start(env={"SLEEP_S": "8"})
     wf.wait_for(lambda: counts(wf) == [1, 1], what="running tasks")
     kill(wf, proc)
     result = wf.run(*RESTART)
     assert result.returncode == 0, result
-    assert counts(wf) == [1, 1]
-    assert len(wf.jobs()) == 1
+    assert counts(wf) == [2, 2]
+    # The orphan's task ended before the new one started.
+    assert serial(wf), [count_lines(wf, i) for i in range(2)]
+    assert len(wf.jobs()) == 2
     second = runs(wf)[1]
     assert names(wf, second)[:2] == ["Adopted", "Collected"]
-    assert "it is not run again" in result.output
+    assert "not run again" not in result.output
 
 
 def test_e2e_sigkill_with_held_jobs(wf: Workflow) -> None:
@@ -179,7 +203,8 @@ def test_e2e_sigkill_while_submitting(wf: Workflow) -> None:
 def test_e2e_sbatch_failed_but_job_created(wf: Workflow) -> None:
     """S2: sbatch hung (and would fail) but created the job; the main
     process died meanwhile. Recovery's existence check finds the job, renames
-    the batch back and adopts it: the tasks run once."""
+    the batch back and adopts it: the new jobs wait until it has ended,
+    then Snakemake runs them again."""
     counted(wf)
     wf.fake.add_fault("sbatch", result="hang", create="now", count=1)
     proc = wf.start(env={"SLEEP_S": "4"})
@@ -187,8 +212,11 @@ def test_e2e_sbatch_failed_but_job_created(wf: Workflow) -> None:
     kill(wf, proc)
     result = wf.run(*RESTART, env={"SLEEP_S": "4"})
     assert result.returncode == 0, result
-    assert counts(wf) == [1, 1]
-    assert len(wf.jobs()) == 1
+    # Once by the adopted job (unless it started while its batch was
+    # tombstoned: then it ran nothing), once by the new run; never at once.
+    assert all(c in (1, 2) for c in counts(wf)), counts(wf)
+    assert serial(wf)
+    assert len(wf.jobs()) == 2
     second = runs(wf)[1]
     assert "Adopted" in names(wf, second)
 
@@ -226,7 +254,8 @@ def test_e2e_restart_on_the_same_host(wf: Workflow) -> None:
     result = wf.run(*RESTART)
     assert result.returncode == 0, result
     assert "its process is gone" in result.output
-    assert counts(wf) == [1, 1]
+    assert counts(wf) == [2, 2]
+    assert serial(wf)
 
 
 def test_e2e_restart_simulated_foreign_host(wf: Workflow) -> None:
@@ -239,8 +268,9 @@ def test_e2e_restart_simulated_foreign_host(wf: Workflow) -> None:
     result = wf.run(*RESTART)
     assert result.returncode == 0, result
     assert "its run index is not locked" in result.output
-    assert counts(wf) == [1, 1]
-    assert len(wf.jobs()) == 1
+    assert counts(wf) == [2, 2]
+    assert serial(wf)
+    assert len(wf.jobs()) == 2
 
 
 def test_e2e_heartbeat_foreign_host(wf: Workflow) -> None:
@@ -262,8 +292,9 @@ def test_e2e_heartbeat_foreign_host(wf: Workflow) -> None:
     result = wf.run(*RESTART, env={"SLS_TEST_FOREIGN_SILENCE_S": "4"})
     assert result.returncode == 0, result
     assert "it has been silent for" in result.output
-    assert counts(wf) == [1, 1]
-    assert len(wf.jobs()) == 1
+    assert counts(wf) == [2, 2]
+    assert serial(wf)
+    assert len(wf.jobs()) == 2
     first = runs(wf)[0]
     assert not (wf.state / "runs" / f"{first}.recovering.1").exists()
 
@@ -352,7 +383,8 @@ def test_e2e_two_simultaneous_recoveries(wf: Workflow, tmp_path: Path) -> None:
     assert r3.returncode == 0, r3
     first, second, third = runs(wf)
     assert ends(wf)[first] == second
-    assert group_counts(wf, "a") == [1, 1]
+    # Run 1's tasks ran to the end (adopted), then again in run 2.
+    assert group_counts(wf, "a") == [2, 2]
     assert group_counts(wf, "b") == [1, 1]
     assert names(wf, third)[0] == "Submitting"
 
@@ -377,5 +409,6 @@ def test_e2e_claimant_killed_during_recovery(wf: Workflow, tmp_path: Path) -> No
     assert ends(wf)[first] == third
     assert ends(wf)[second] == third
     assert names(wf, third).count("Adopted") == 1
-    assert counts(wf) == [1, 1]
-    assert len(wf.jobs()) == 1
+    assert counts(wf) == [2, 2]
+    assert serial(wf)
+    assert len(wf.jobs()) == 2

@@ -122,7 +122,7 @@
               "type": "null"
             }
           ],
-          "description": "`sha256(job.shellcmd)` as rendered in `run_jobs`; `shell` tasks only\n(fallback orphans are never reused)."
+          "description": "Deprecated and ignored: written by plugin versions that reused the\nresults of orphans (removed); still accepted in older files."
         },
         "task_id": {
           "$ref": "#/$defs/TaskId"

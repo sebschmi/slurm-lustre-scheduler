@@ -52,7 +52,6 @@ from .formats import (
     Features,
     FormatError,
     HistoryRecord,
-    ManifestFinished,
     ManifestHeader,
     ManifestLine,
     ManifestNotStarted,
@@ -913,10 +912,6 @@ class Engine:
                 self.host.warning(
                     f"slurm-lustre: job {rec.jobid} arrived twice; ignored."
                 )
-                continue
-            if self.recovery is not None and self.recovery.match(rec) is not None:
-                # An orphan of a dead run produced its result (R4).
-                self.host.report_success(self.host.report_submission(rec.job, ""))
                 continue
             try:
                 new.append(self._accept(rec))
@@ -2133,7 +2128,6 @@ class Engine:
             outputs=list(rec.outputs),
             logs=list(rec.logs),
             inputs=list(rec.inputs),
-            shellcmd_sha256=rec.shellcmd_sha256 if rec.kind == "shell" else None,  # type: ignore[arg-type]
             version_hash=f.version_hash,
             version_first_seen=f.version_first_seen,
             factor_group=f.factor_group,
@@ -2304,11 +2298,11 @@ class Engine:
         """After a cancel (Ctrl-C): waits up to ``cancel_wait`` for the
         cancelled workers to leave the queue and collects them, so that the
         run can write its ``end`` (pilot S4, #28). Nothing is reported to
-        Snakemake any more; the history gets the interrupted tasks. A worker
-        with a task that finished ``ok`` but was not reported yet is left to
-        the next run's recovery, which reuses the result (R4); so is any
-        worker still listed at the end of the wait, and a run that adopted
-        workers of dead runs. A second Ctrl-C skips the wait."""
+        Snakemake any more; the history gets the interrupted tasks (and the
+        ``ok`` ones not reported yet: Snakemake reruns their jobs, it decides
+        what to rerun). A worker still listed at the end of the wait is left
+        to the next run's recovery, and so is a run that adopted workers of
+        dead runs. A second Ctrl-C skips the wait."""
         wait = self.raw.cancel_wait
         if (
             not self.cancelled
@@ -2325,7 +2319,6 @@ class Engine:
             "cancelled workers to end (Ctrl-C again to skip; the next run then "
             "collects them)."
         )
-        left: set[int] = set()
         self.draining = True
         try:
             for i in range(polls):
@@ -2337,16 +2330,10 @@ class Engine:
                 except Exception as e:
                     self.host.debug(f"slurm-lustre: poll while waiting failed: {e}")
                     continue
-                collect = []
-                for w in ended:
-                    if self._finished_unreported(w):
-                        left.add(w.seq)
-                    else:
-                        collect.append(w)
-                if collect:
+                if ended:
                     with contextlib.suppress(Exception):
-                        self._collect(collect)
-                if all(seq in left for seq in self.workers):
+                        self._collect(ended)
+                if not self.workers:
                     break
         except KeyboardInterrupt:
             self.host.info("slurm-lustre: stopped waiting for the cancelled workers.")
@@ -2357,21 +2344,6 @@ class Engine:
                 f"slurm-lustre: {len(self.workers)} cancelled workers are left "
                 "to the next run, which collects them."
             )
-
-    def _finished_unreported(self, w: Worker) -> bool:
-        """Whether an ended worker has a task that finished ``ok`` and whose
-        job was not reported yet (its result can be reused by recovery)."""
-        summary, _, _ = self._read_manifest(w)
-        if summary is None:
-            return False
-        for task_id in w.task_ids:
-            entry = self.by_task.get(task_id)
-            if entry is None or entry.worker != w.seq:
-                continue
-            line = summary.tasks.get(task_id)
-            if isinstance(line, ManifestFinished) and line.outcome == "ok":
-                return True
-        return False
 
     def _end_run(self) -> None:
         from .formats import ActiveLine

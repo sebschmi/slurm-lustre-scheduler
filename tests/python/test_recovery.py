@@ -1,5 +1,5 @@
 """Recovery of dead runs (plan §2, P7): liveness and claims, the worker
-case order, orphan adoption and collection, the orphan match map, the
+case order, orphan adoption and collection (never result reuse), the
 write order and history compaction. Engines are driven cycle by cycle
 with a fake host, a scripted Slurm and the real plan --serve (as in
 test_core.py); a "dead" run is an engine whose index was closed without
@@ -43,16 +43,13 @@ from snakemake_executor_plugin_slurm_lustre.formats import (
 from snakemake_executor_plugin_slurm_lustre.recovery import (
     Act,
     Identity,
-    OrphanSuccess,
     ProcessState,
     RunView,
     WorkerRef,
     acquire_claim,
     classify,
-    match_key,
     process_state,
     release_claim,
-    reusable,
     worker_refs,
 )
 from snakemake_executor_plugin_slurm_lustre.slurm import CmdResult, QueueRow, SlurmCli
@@ -229,6 +226,20 @@ def make_outputs(r: Rig, n: int) -> None:
 # Pure decisions.
 
 
+def runs_again(b: Rig, before: int, n: int = 2) -> None:
+    """R4: the jobs an ended orphan ran are never reported successful
+    without running: they are unblocked and submitted again (Snakemake
+    decides what to rerun)."""
+    for _ in range(3):
+        if sbatch_count(b) > before:
+            break
+        b.cycle()
+    assert b.host.kinds("success") == []
+    assert sbatch_count(b) > before
+    assert len(b.engine.entries) == n
+    assert all(e.worker is not None for e in b.engine.entries.values())
+
+
 def test_process_state() -> None:
     me = Identity.me()
     assert process_state(me, me) is ProcessState.ALIVE
@@ -303,24 +314,6 @@ def test_workers_deduplicated_by_run_and_seq() -> None:
         (str(a), 3): ("collected", None),
         (str(b), 1): ("submitting", None),
     }
-
-
-def test_orphan_reuse_conditions(tmp_path: Path) -> None:
-    """R4: the orphan started after every input's mtime; every output
-    exists."""
-    inp = tmp_path / "in.txt"
-    out = tmp_path / "out.txt"
-    inp.write_text("x")
-    out.write_text("y")
-    mtime = inp.stat().st_mtime
-    run = RunId.from_parts(1_800_000_000, 1)
-    hit = OrphanSuccess(run, WorkerName.make(run, 1), "1-1", mtime + 1)
-    assert reusable(hit, [str(inp)], [str(out)]) is None
-    old = OrphanSuccess(run, WorkerName.make(run, 1), "1-1", mtime - 1)
-    assert "newer" in (reusable(old, [str(inp)], [str(out)]) or "")
-    assert "missing" in (reusable(hit, [str(tmp_path / "nope")], [str(out)]) or "")
-    assert "missing" in (reusable(hit, [str(inp)], [str(tmp_path / "x")]) or "")
-    assert match_key(["b", "a"], "h") == match_key(["a", "b"], "h")
 
 
 def claim_of(claimant: str, pid: int, host: str | None = None) -> Claim:
@@ -556,11 +549,14 @@ def test_cancelled_run_recovered(tmp_path: Path, rigs: list[Rig]) -> None:
 # Workers: adopt, collect, existence check.
 
 
-def test_finished_orphan_collected_and_matched(tmp_path: Path, rigs: list[Rig]) -> None:
+def test_finished_orphan_collected_job_runs_again(
+    tmp_path: Path, rigs: list[Rig]
+) -> None:
     """A8: a worker that finished after its run died is collected at
-    start-up; its jobs, scheduled again by Snakemake, are reported
-    successful without running (R4); history records are written and
-    queued for plan until it started (T10)."""
+    start-up, for its history records only (queued for plan until it
+    started, T10). Its jobs, scheduled again by Snakemake, run again: the
+    plugin never reports a job successful without running it (R4), even
+    if the orphan's task finished ok and its outputs exist."""
     a, worker = first_run_with_worker(tmp_path, rigs)
     a.finish(worker, {"2-1": "error"})
     die(a)
@@ -574,14 +570,15 @@ def test_finished_orphan_collected_and_matched(tmp_path: Path, rigs: list[Rig]) 
     assert b.engine.adopted_names == set()
     events = index_events(b.engine.state, b.engine.run_id)
     assert [type(e).__name__ for e in events] == ["RunIndexCollected"]
-    # The ok task is in the match map; the failed one is not.
     sbatches = sbatch_count(b)
     b.submit(*jobs(2))
     b.cycle()
-    # Job 1 is done; job 2 (its orphan task failed) runs again.
-    assert b.host.kinds("success") == [1]
+    b.cycle()
+    # Both jobs run again, also job 1, whose orphan task finished ok.
+    assert b.host.kinds("success") == []
     assert sorted(b.host.kinds("submission")) == [1, 2]
-    assert sbatch_count(b) == sbatches + 1
+    assert sbatch_count(b) > sbatches
+    assert "not run again" not in b.host.messages()
     # History: both tasks, with the dead run's id, in this run's file.
     path = b.engine.state.history_dir("r") / f"{b.engine.run_id}.jsonl"
     records = read_self_describing(HistoryRecord, path.read_bytes()).lines
@@ -604,51 +601,10 @@ def test_finished_orphan_cleaned_up(tmp_path: Path, rigs: list[Rig]) -> None:
     assert not b.engine.state.run_workers_dir(a.engine.run_id).exists()
 
 
-def test_orphan_match_requires_newer_than_inputs(
-    tmp_path: Path, rigs: list[Rig]
-) -> None:
-    a = rig(tmp_path)
-    rigs.append(a)
-    a.engine.start()
-    inp = tmp_path / "wf/in.txt"
-    inp.parent.mkdir(parents=True, exist_ok=True)
-    inp.write_text("x")
-    job = Job(
-        jobid=1,
-        output=[IOFile("res/0/out.txt")],
-        input={"x": IOFile("in.txt")},
-        wildcards={"i": "0"},
-    )
-    a.submit(job)
-    a.cycle()
-    a.cycle()
-    (worker,) = a.worker_dirs()
-    a.finish(worker, {})
-    die(a)
-    make_outputs(a, 1)
-    # The input changed after the orphan ran (the fake manifest says it
-    # started at a.now - 1).
-    future = a.now + 10
-    os.utime(inp, (future, future))
-    b = second_run(tmp_path, rigs, a)
-    b.engine.start()
-    b.submit(
-        Job(
-            jobid=1,
-            output=[IOFile("res/0/out.txt")],
-            input={"x": IOFile("in.txt")},
-            wildcards={"i": "0"},
-        )
-    )
-    b.cycle()
-    assert b.host.kinds("success") == []
-    assert "is newer than the orphan run" in b.host.messages("info")
-
-
-def test_live_orphan_blocks_and_is_not_rerun(tmp_path: Path, rigs: list[Rig]) -> None:
-    """R4: an adopted orphan's tasks block overlapping new jobs; when it
-    finishes, the blocked jobs are checked against the match map before
-    they are unblocked: not run again."""
+def test_live_orphan_blocks_then_jobs_run(tmp_path: Path, rigs: list[Rig]) -> None:
+    """R4: an adopted orphan's tasks block overlapping new jobs (no two
+    writers); when it finishes ok, it is collected and the blocked jobs are
+    unblocked and run (never reported successful without running)."""
     a, worker = first_run_with_worker(tmp_path, rigs)
     die(a)
     b = second_run(tmp_path, rigs, a)
@@ -662,14 +618,22 @@ def test_live_orphan_blocks_and_is_not_rerun(tmp_path: Path, rigs: list[Rig]) ->
     a.finish(worker, {})
     make_outputs(a, 2)
     b.cycle()
-    assert sorted(b.host.kinds("success")) == [1, 2]
-    assert sbatch_count(b) == sbatches
     assert b.engine.adopted_names == set()
+    assert not any(e.blocked for e in b.engine.entries.values())
+    b.cycle()
+    assert b.host.kinds("success") == []
+    assert sorted(b.host.kinds("submission")) == [1, 2]
+    assert sbatch_count(b) > sbatches
     events = index_events(b.engine.state, b.engine.run_id)
-    assert [type(e).__name__ for e in events] == [
+    assert [type(e).__name__ for e in events][:2] == [
         "RunIndexAdopted",
         "RunIndexCollected",
     ]
+    # Reported successful only once this run's own worker ran them.
+    for own in b.worker_dirs():
+        b.finish(own, {})
+    b.cycle()
+    assert sorted(b.host.kinds("success")) == [1, 2]
     b.close()
     assert str(b.engine.run_id) in ended_runs(b.engine.state)
 
@@ -796,12 +760,14 @@ def test_sbatch_failed_but_job_created(tmp_path: Path, rigs: list[Rig]) -> None:
     b.engine.start()
     assert (worker / "batch.json").exists()
     assert len(b.engine.adopted_names) == 1
-    a.finish(worker, {})
-    make_outputs(a, 1)
+    before = sbatch_count(b)
     b.submit(*jobs(1))
     b.cycle()
+    assert sbatch_count(b) == before  # the adopted worker blocks it
+    a.finish(worker, {})
+    make_outputs(a, 1)
     b.cycle()
-    assert b.host.kinds("success") == [1]
+    runs_again(b, before, n=1)
 
 
 def test_abandoned_skipped_after_scancel(tmp_path: Path, rigs: list[Rig]) -> None:
@@ -1239,8 +1205,8 @@ def test_review_p7_4_unreadable_manifest_is_retried(
     b.submit(*jobs(2))
     b.cycle()
     b.cycle()
-    assert sorted(b.host.kinds("success")) == [1, 2]
-    assert sbatch_count(b) == before
+    assert b.engine.adopted_names == set()
+    runs_again(b, before)
 
 
 def test_review_p7_5_compaction_output_never_blocks(
@@ -1316,10 +1282,6 @@ def test_review_p7_7_forget_looks_only_at_matching_jobs(
     for i in range(n):
         b.engine.entries[("fake", i)] = fake  # type: ignore[assignment]
     orphan = next(iter(rec_r.orphans.values()))
-    orphan.match_keys.append(match_key(["/nonexistent"], "0" * 64))
-    rec_r.matches[orphan.match_keys[0]] = OrphanSuccess(
-        a.engine.run_id, orphan.name, "1-1", 0.0
-    )
     t0 = time.perf_counter()
     rec_r._forget(orphan)
     dt = time.perf_counter() - t0
@@ -1378,7 +1340,8 @@ def test_review_r2_1_no_flock_heartbeat_recovers(
     tmp_path: Path, rigs: list[Rig], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Heartbeat mode because flock does not work at all: recovery relies
-    on the claim files; the live orphan is adopted and not duplicated."""
+    on the claim files; the live orphan is adopted, the new jobs wait for
+    it (no two writers) and run after it."""
     no_flock(monkeypatch)
     a, worker = first_run_with_worker(tmp_path, rigs)
     assert a.engine.index is not None
@@ -1396,7 +1359,7 @@ def test_review_r2_1_no_flock_heartbeat_recovers(
     a.finish(worker, {})
     make_outputs(a, 2)
     b.cycle()
-    assert sorted(b.host.kinds("success")) == [1, 2]
+    runs_again(b, before)
 
 
 def test_review_r2_1_no_flock_heartbeat_compacts(
@@ -1450,7 +1413,7 @@ def test_review_r2_3_transient_index_error_fails_safe(
 ) -> None:
     """An I/O error reading a dead run's index blocks every new job; the
     claim is tried again at the next poll, which adopts the live orphan:
-    nothing runs twice."""
+    nothing runs twice at the same time."""
     import errno
 
     a, worker = first_run_with_worker(tmp_path, rigs)
@@ -1480,9 +1443,7 @@ def test_review_r2_3_transient_index_error_fails_safe(
     a.finish(worker, {})
     make_outputs(a, 2)
     b.cycle()
-    b.cycle()
-    assert sorted(b.host.kinds("success")) == [1, 2]
-    assert sbatch_count(b) == before
+    runs_again(b, before)
 
 
 def test_review_r2_3_persistent_index_error_stops_the_run(
@@ -1590,7 +1551,7 @@ def test_review_r3_1_leaked_own_claim_is_reused(
 ) -> None:
     """A claim whose directory fsync failed is unlinked; the retry claims
     again (an own claim left behind would be reused) and adopts the live
-    orphan: no duplicate."""
+    orphan: no concurrent duplicate."""
     import errno
 
     monkeypatch.setenv("SLS_TEST_LIVENESS", "heartbeat")
@@ -1620,7 +1581,7 @@ def test_review_r3_1_leaked_own_claim_is_reused(
     a.finish(worker, {})
     make_outputs(a, 2)
     b.cycle()
-    assert sorted(b.host.kinds("success")) == [1, 2]
+    runs_again(b, before)
 
 
 def two_dead_runs(tmp_path: Path, rigs: list[Rig]) -> tuple[Rig, Rig, str]:
@@ -1775,8 +1736,7 @@ def test_review_r3_4_retry_adoption_is_quiet(
     a.finish(worker, {})
     make_outputs(a, 2)
     b.cycle()
-    assert 1 in b.host.kinds("success")
-    assert 2 in b.host.kinds("success")
+    runs_again(b, before + 1, n=3)
 
 
 def test_review_r4_2_many_released_jobs_one_unblock_line_each_chunk(
@@ -1908,9 +1868,7 @@ def test_review_r4_1_claim_held_between_retries(
     a.finish(worker, {})
     make_outputs(a, 2)
     b.cycle()
-    b.cycle()
-    assert sorted(b.host.kinds("success")) == [1, 2]
-    assert sbatch_count(b) == before
+    runs_again(b, before)
 
 
 def test_review_r4_1_failed_end_keeps_the_claim(
@@ -2198,7 +2156,7 @@ def test_review_r5_3_brief_probe_flock_keeps_the_block(
 ) -> None:
     """A dead run's index flocked for a moment (a liveness probe) during a
     retry is no proof of life: the block stays and the next retry adopts
-    the live worker; nothing runs twice."""
+    the live worker; nothing runs twice at the same time."""
     import errno
     import fcntl
 
@@ -2231,7 +2189,7 @@ def test_review_r5_3_brief_probe_flock_keeps_the_block(
     a.finish(worker, {})
     make_outputs(a, 2)
     b.cycle()
-    assert sorted(b.host.kinds("success")) == [1, 2]
+    runs_again(b, before)
 
 
 def test_review_r5_4_pending_end_keeps_our_run_open(

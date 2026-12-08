@@ -236,7 +236,6 @@ def _tse_record(i: int) -> Any:
             env_unset=[],
             env_prepend={},
         ),
-        shellcmd_sha256=f"{i:064x}",
         features=Features(
             rule="tsalign",
             version_hash="a1b2c3d4e5f60718",
