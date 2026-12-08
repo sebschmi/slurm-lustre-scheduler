@@ -16,6 +16,7 @@ FAULT_MESSAGES = {
     "sacct": "sacct: error: Problem talking to the database: Connection refused",
     "scancel": "scancel: error: Kill job error: "
     "Socket timed out on send/recv operation",
+    "sinfo": "slurm_load_partitions: Socket timed out on send/recv operation",
 }
 
 

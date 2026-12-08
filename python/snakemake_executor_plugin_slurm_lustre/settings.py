@@ -321,9 +321,11 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
     )
     max_worker_mem_gib: int = _setting(
         500,
-        "Largest worker --mem in GiB. Initial memory limits are clamped to it "
-        "minus the largest worker overhead; only a run whose escalated limit "
-        "exceeds that is reported as an error.",
+        "Largest worker --mem in GiB. Lowered at start-up to the RealMemory of "
+        "the largest node (sinfo) that satisfies the constraint setting, if that "
+        "is less. Initial memory limits are clamped to it minus the largest "
+        "worker overhead; only a run whose escalated limit exceeds that is "
+        "reported as an error.",
         minimum=1,
     )
     worker_overhead_base_mib: int = _setting(

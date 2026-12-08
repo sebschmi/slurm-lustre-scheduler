@@ -65,11 +65,14 @@ class EscalationError(Exception):
 @dataclass(frozen=True)
 class Caps:
     """The task caps (plan §4.2): the task time cap, and the memory cap
-    500 GiB - ``max_worker_overhead`` (whole MiB)."""
+    worker memory cap - ``max_worker_overhead`` (whole MiB). The worker
+    memory cap is ``max_worker_mem_gib`` (500 GiB), or less if no node that
+    satisfies the workers' constraint has that much (``mem_cap_source``)."""
 
     time_cap_s: float
     mem_cap_bytes: int
     max_limit_retries: int
+    mem_cap_source: str = "max_worker_mem_gib"
 
     @property
     def mem_cap_whole_mib(self) -> int:
@@ -125,7 +128,8 @@ class Escalation:
             except EscalationError:
                 raise EscalationError(
                     f"the memory limit was hit at the cap ({cap // MIB} MiB = "
-                    "max_worker_mem_gib minus the largest worker overhead)"
+                    f"the worker memory cap, {caps.mem_cap_source}, minus the "
+                    "largest worker overhead); a run never moves to other nodes"
                 ) from None
             self.limits = dataclasses.replace(
                 self.limits,

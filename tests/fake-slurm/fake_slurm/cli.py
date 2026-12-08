@@ -8,7 +8,7 @@ from collections.abc import Callable
 from .common import ExitError
 from .model import FakeSlurmError
 
-COMMANDS = ("sbatch", "squeue", "sacct", "scancel")
+COMMANDS = ("sbatch", "squeue", "sacct", "scancel", "sinfo")
 
 
 def _load(command: str) -> Callable[[list[str]], int]:
@@ -20,6 +20,8 @@ def _load(command: str) -> Callable[[list[str]], int]:
         from .sacct import main
     elif command == "scancel":
         from .scancel import main
+    elif command == "sinfo":
+        from .sinfo import main
     else:
         raise FakeSlurmError(f"unknown command {command}")
     return main

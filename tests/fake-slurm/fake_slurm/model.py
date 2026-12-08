@@ -171,7 +171,7 @@ class Fault:
     effect: bool = False
 
     def __post_init__(self) -> None:
-        if self.command not in ("sbatch", "squeue", "sacct", "scancel"):
+        if self.command not in ("sbatch", "squeue", "sacct", "scancel", "sinfo"):
             raise FakeSlurmError(f"unknown fault command {self.command!r}")
         if self.result not in ("ok", "fail", "hang"):
             raise FakeSlurmError(f"unknown fault result {self.result!r}")
@@ -197,6 +197,13 @@ class Config:
     partition: str = "turso"
     node_name: str = "fakenode01"
     node_cpus: int = 128
+    # What sinfo shows of that node: RealMemory (MiB) and features (as an
+    # ukko node of turso).
+    node_mem_mib: int = 514000
+    node_features: str = "c,amd,zen2,u8,ukko"
+    # More nodes for sinfo only (jobs always run on node_name): dicts with
+    # name, partition, mem_mib, features.
+    extra_nodes: list[dict[str, Any]] = field(default_factory=list)
     # Slurm configuration (Slurm seconds); defaults are turso's.
     min_job_age: float = 300.0
     kill_wait: float = 30.0

@@ -130,7 +130,7 @@ Every setting is a command-line option `--slurm-lustre-<name>` and a profile key
 | `slurm-lustre-worker-cores` | `16` | Cores of a default worker (more if a task has more threads). |
 | `slurm-lustre-worker-mem-gib` | `64` | Admission memory of a default worker in GiB (more if a task has a larger limit). |
 | `slurm-lustre-max-worker-cores` | `128` | Largest worker; jobs with more threads are refused. |
-| `slurm-lustre-max-worker-mem-gib` | `500` | Largest worker `--mem` in GiB; limits are clamped to it minus the worker overhead, and only an escalated limit beyond it is an error. |
+| `slurm-lustre-max-worker-mem-gib` | `500` | Largest worker `--mem` in GiB. At start-up the plugin also reads the nodes with `sinfo` (once per run) and lowers the cap to the RealMemory of the largest node of the default partition whose features satisfy `slurm-lustre-constraint`, if that is less (turso's `ukko&c` nodes have 514000 MiB, more than 500 GiB, so there it stays 500 GiB). Limits are clamped to the cap minus the worker overhead, and only an escalated limit beyond it is an error. |
 | `slurm-lustre-worker-overhead-base-mib` | `512` | Base memory overhead of a worker; `--mem` = admission memory + this + buffers + 3 %. |
 | `slurm-lustre-max-tasks-per-worker` | `2000` | Maximum number of runs in one worker. |
 | `slurm-lustre-slack` | `1.3` | Factor on a worker's planned makespan for its walltime. |
@@ -193,7 +193,7 @@ All messages go through Snakemake's log, prefixed `slurm-lustre:`.
 | `holding N jobs to pack them into workers (up to S s)` | normal: the plugin collects jobs for a worker |
 | `submitted worker sls-<run>-<seq> (Slurm job ID): N runs (…), C cores, M MiB, time limit …, triggered by …` | one per worker; the trigger is the holding rule |
 | `submitted worker … triggered by calibration` | a new code version (or a rule without history): a sample of `calibration_runs` jobs runs first; the rest of the rule waits for it (at most `calibration_max_wait`). The sample runs as one wave: the worker gets the sum of the sample's threads and memory (20 single-threaded runs: 20 cores), capped by `max_worker_cores` and the memory cap, not the normal shape `worker_cores`/`worker_mem_gib` (by design, Q3 / P5 M12) |
-| `rule R: the new code version V is calibrated; its jobs are packed normally now` | the sample is collected |
+| `rule R: the new code version V is calibrated; its jobs are packed normally now` | the sample is collected and the model is refitted with it (a few seconds after the collection) |
 | `--rerun-incomplete is not set` | add it to the profile (see above) |
 | `jobs that were serialized because of directory conflicts` | the layout serializes jobs; fix the paths |
 | `possible conflicts with local jobs (not preventable)` | a local rule writes where remote jobs read or write |
@@ -221,7 +221,8 @@ Where to look:
 
 - **Snakemake 9.27–9.x only** (internals, checked at start-up; the fork 9.27.2+sls1 recommended, see [Installation](#installation)), Linux, Python ≥ 3.11, Slurm with `squeue --me`, cgroup v2 nodes for kernel-OOM detection.
 - Jobs with GPU resources or more than 128 threads (`max_worker_cores`) are refused. So are jobs whose values the plugin cannot record: fewer than 1 thread (Snakemake accepts `threads: 0` and negative values), memory of 2^64 bytes or more (`mem_mib` ≥ 2^44), a non-finite runtime, NUL bytes in paths, commands or environment values, invalid Unicode (lone surrogates) in wildcards, params, paths, commands or environment values, or a shell rule with an empty command (`shell: ""`). Each is reported as an error of that job; the other jobs run.
-- A worker requests at most 500 GiB (`max_worker_mem_gib`) and 11 h 30 min (`max_walltime`). A run that needs more is reported as an error; it is never moved to other nodes.
+- A worker requests at most 500 GiB (`max_worker_mem_gib`), and never more than the largest node that satisfies the workers' constraint has (`sinfo` RealMemory), and at most 11 h 30 min (`max_walltime`). Runs whose memory does not fit one worker together (for example a calibration sample, which runs as one wave) are split into more, smaller workers. A single run that needs more is reported as an error naming the cap and where it comes from; it is never moved to other nodes.
+  - The constraint is evaluated for feature names joined with `&` and `|`, grouped with `(...)` or `[...]`. For any other syntax (counts `feature*N`, `!`, `,`), when `sinfo` fails, or when no node of the default partition matches, the plugin warns once and uses `max_worker_mem_gib` alone. Memory that Slurm reserves on a node (`MemSpecLimit`) is not visible in `sinfo`; on such a cluster set `max_worker_mem_gib` below it.
 - Fallback jobs (see [How it works](#how-it-works) for the full list, including jobs with `protected()` outputs) cost one Slurm job and one inner Snakemake each; use plain `shell:` or local rules for bulk work.
 - Rules that render `{resources.*}` or `{attempt}` into their command get one warning: their limit hits go to Snakemake's `--retries` instead of the plugin's own escalation.
 - The conflict check sees declared paths only, and not local rules (above). A forbidden layout makes its jobs wait for each other; the plugin's own cost stays small (8000 jobs in one directory take 0.07 s to enter the conflict map, see [benchmarks.md](benchmarks.md)).

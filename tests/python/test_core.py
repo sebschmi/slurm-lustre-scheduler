@@ -106,6 +106,8 @@ class Cluster:
         self.calls: list[tuple[str, ...]] = []
         self.sbatch_hook: Callable[[], None] | None = None
         self.fail: set[str] = set()
+        #: sinfo -N -o '%N|%P|%m|%f' (turso's ukko nodes).
+        self.nodes = "ukko3-801|turso*|514000|c,amd,zen2,u8,ukko\n"
 
     def __call__(
         self, argv: Sequence[str], stdin: str | None, timeout: float
@@ -129,6 +131,8 @@ class Cluster:
             if self.sbatch_hook is not None:
                 self.sbatch_hook()
             return CmdResult(argv, 0, f"{job_id}\n", "")
+        if cmd == "sinfo":
+            return CmdResult(argv, 0, self.nodes, "")
         if cmd == "squeue":
             fmt = argv[argv.index("-o") + 1]
             every = "-t" in argv
@@ -321,9 +325,12 @@ def test_startup_order(tmp_path: Path) -> None:
 
 
 def test_run_jobs_only_enqueues(rig: Rig) -> None:
+    before = list(rig.cluster.calls)
     rig.submit(*jobs(2))
     assert rig.host.events == []
-    assert rig.cluster.calls == []
+    assert rig.cluster.calls == before
+    # The only Slurm call so far is start-up's node memory query.
+    assert [c[0] for c in before] == ["sinfo"]
 
 
 def test_submit_sequence(rig: Rig) -> None:
@@ -1785,3 +1792,90 @@ def test_cancel_wait_zero_keeps_the_old_behaviour(tmp_path: Path) -> None:
     finally:
         if r.engine.plan is not None:
             r.engine.plan.kill()
+
+
+# --- Worker memory cap from the nodes (S6) ---------------------------------
+
+
+def test_node_mem_cap_at_or_above_the_setting_changes_nothing(rig: Rig) -> None:
+    """turso: ukko nodes have 514000 MiB, more than max_worker_mem_gib."""
+    assert rig.engine.plan_settings.max_worker_mem_bytes == 500 << 30
+    assert rig.engine.caps.mem_cap_bytes == (500 - 19) << 30
+    assert rig.host.messages("warning") == ""
+    assert "514000 MiB" in rig.host.messages("debug")
+
+
+def test_node_mem_cap_splits_workers(tmp_path: Path) -> None:
+    """A worker never requests more than the largest node that satisfies
+    the constraint: nodes without the constraint's features do not count,
+    and a calibration sample (one wave: the worker gets the sum of the
+    sample's memory, S6) that does not fit goes into more workers."""
+    r = Rig(tmp_path, calibration_runs=4)
+    r.cluster.nodes = (
+        "small|turso*|16000|c,amd,ukko\n"
+        "big|turso*|3095000|c,intel\n"
+        "gpu|gpu|900000|g,ukko,c\n"
+    )
+    r.engine.start()
+    try:
+        mib = 1 << 20
+        assert r.engine.plan_settings.max_worker_mem_bytes == 16000 * mib
+        r.engine.plan_settings.validate()
+        overhead = core.max_worker_overhead(16000 * mib)
+        assert r.engine.caps.mem_cap_bytes == 16000 * mib - overhead
+        assert "constraint 'ukko&c'" in r.engine.caps.mem_cap_source
+        info = r.host.messages("info")
+        assert "workers request at most 16000 MiB" in info
+        assert "RealMemory 16000 MiB" in info
+        r.submit(
+            *[
+                Job(
+                    jobid=i + 1,
+                    output=[IOFile(f"res/{i}/out.txt")],
+                    wildcards={"i": str(i)},
+                    resources={"mem_mb": 3000},
+                )
+                for i in range(6)
+            ]
+        )
+        for _ in range(5):
+            r.cycle(advance=1)
+        mems = [
+            int(line.split("=", 1)[1].rstrip("M"))
+            for script in r.cluster.scripts
+            for line in script.splitlines()
+            if line.startswith("#SBATCH --mem=")
+        ]
+        sample = r.host.messages("info").count("triggered by calibration")
+        assert sample >= 2, r.host.messages()
+        assert all(m <= 16000 for m in mems), mems
+    finally:
+        r.close()
+
+
+@pytest.mark.parametrize(
+    ("nodes", "fail", "constraint", "warning"),
+    [
+        ("", True, "ukko&c", "cannot read the node memory"),
+        ("n|turso*|8000|c,ukko\n", False, "ukko*2", "unsupported constraint"),
+        ("n|turso*|8000|c,kale\n", False, "ukko&c", "matches the constraint"),
+    ],
+)
+def test_node_mem_cap_falls_back_to_the_setting(
+    tmp_path: Path, nodes: str, fail: bool, constraint: str, warning: str
+) -> None:
+    r = Rig(tmp_path, constraint=constraint)
+    r.cluster.nodes = nodes
+    if fail:
+        r.cluster.fail.add("sinfo")
+    r.engine.start()
+    try:
+        assert r.engine.plan_settings.max_worker_mem_bytes == 500 << 30
+        message = r.host.messages("warning")
+        assert warning in message
+        assert "using max_worker_mem_gib (500 GiB)" in message
+        # Once per run.
+        r.engine.apply_node_mem_cap()
+        assert [c[0] for c in r.cluster.calls].count("sinfo") == 1
+    finally:
+        r.close()

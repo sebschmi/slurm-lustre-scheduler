@@ -10,15 +10,19 @@ import pytest
 from snakemake_executor_plugin_slurm_lustre.slurm import (
     AcctRow,
     CmdResult,
+    ConstraintSyntax,
     Existence,
     ExistenceQuery,
     ParseError,
     QueueRow,
     SlurmCli,
+    constraint_matcher,
     existence_verdict,
     is_terminal,
+    node_mem_cap,
     parse_sacct,
     parse_sbatch_parsable,
+    parse_sinfo_nodes,
     parse_squeue,
     run_command,
     slurm_env,
@@ -294,3 +298,101 @@ def test_parse_squeue_fails_closed_for_every_given_prefix() -> None:
     assert parse_squeue(text, False, "sls-A-") == []
     with pytest.raises(ParseError):
         parse_squeue(text, False, ("sls-A-", "sls-B-"))
+
+
+# ---------------------------------------------------------------------------
+# The node memory cap (sinfo).
+
+#: As turso shows it (tasks/tse-turso-facts): ukko3 nodes are the only ones
+#: with ``ukko&c``; ukko2-pekka has more memory but no ``ukko`` feature.
+TURSO_SINFO = (
+    "ukko3-801|turso*|514000|c,amd,zen2,u8,ukko\n"
+    "ukko3-802|turso*|514000|c,amd,zen2,u8,ukko\n"
+    "kale-601|turso*|384000|c,intel,skylake,k6,kale\n"
+    "ukko2-pekka|turso*|3095000|c,intel,broadwell\n"
+    "dgx1-01|gpu|513000|g,dgx1\n"
+    "garbled line\n"
+    "nomem|turso*|N/A|c\n"
+)
+
+
+def test_sinfo_parsing() -> None:
+    rows = parse_sinfo_nodes(TURSO_SINFO)
+    assert [r.name for r in rows] == [
+        "ukko3-801",
+        "ukko3-802",
+        "kale-601",
+        "ukko2-pekka",
+        "dgx1-01",
+    ]
+    assert rows[0].partition == "turso"
+    assert rows[0].default
+    assert not rows[4].default
+    assert rows[0].mem_mib == 514000
+    assert rows[0].features == frozenset({"c", "amd", "zen2", "u8", "ukko"})
+
+
+@pytest.mark.parametrize(
+    ("expr", "features", "expected"),
+    [
+        ("ukko&c", {"c", "ukko"}, True),
+        ("ukko&c", {"c"}, False),
+        ("ukko & c", {"c", "ukko", "amd"}, True),
+        ("kale|ukko", {"kale"}, True),
+        ("kale|ukko", {"c"}, False),
+        ("c&(kale|ukko)", {"c", "ukko"}, True),
+        ("c&[kale|ukko]", {"c", "kale"}, True),
+        ("c&[kale|ukko]", {"kale"}, False),
+        # & binds tighter than |.
+        ("a|b&c", {"a"}, True),
+        ("a|b&c", {"b"}, False),
+        ("", {"x"}, True),
+    ],
+)
+def test_constraint_matcher(expr: str, features: set[str], expected: bool) -> None:
+    assert constraint_matcher(expr)(frozenset(features)) is expected
+
+
+@pytest.mark.parametrize(
+    "expr", ["ukko*2", "a,b", "!gpu", "(a|b", "a|", "a)", "a&&b", "[a]]"]
+)
+def test_constraint_matcher_refuses_unknown_syntax(expr: str) -> None:
+    with pytest.raises(ConstraintSyntax):
+        constraint_matcher(expr)
+
+
+def test_node_mem_cap_of_the_matching_nodes() -> None:
+    rows = parse_sinfo_nodes(TURSO_SINFO)
+    cap = node_mem_cap(rows, "ukko&c")
+    assert (cap.mem_mib, cap.nodes, cap.partition) == (514000, 2, "turso")
+    # Without the ukko feature the broadwell nodes qualify; GPU nodes are in
+    # another partition (workers get the default one).
+    assert node_mem_cap(rows, "c").mem_mib == 3095000
+    assert node_mem_cap(rows, "kale").mem_mib == 384000
+    assert node_mem_cap(rows, "").mem_mib == 3095000
+    with pytest.raises(ValueError, match="matches the constraint"):
+        node_mem_cap(rows, "dgx1")
+    # No default partition marked: every partition counts.
+    plain = parse_sinfo_nodes(TURSO_SINFO.replace("*", ""))
+    assert node_mem_cap(plain, "dgx1").mem_mib == 513000
+
+
+def test_sinfo_call() -> None:
+    calls: list[tuple[str, ...]] = []
+
+    def runner(argv: Sequence[str], stdin: str | None, timeout: float) -> CmdResult:
+        calls.append(tuple(argv))
+        return CmdResult(tuple(argv), 0, TURSO_SINFO, "")
+
+    rows, result = SlurmCli(5, runner).sinfo_nodes()
+    assert result.ok
+    assert rows is not None
+    assert len(rows) == 5
+    assert calls == [("sinfo", "--noheader", "-N", "-o", "%N|%P|%m|%f")]
+
+    def failing(argv: Sequence[str], stdin: str | None, timeout: float) -> CmdResult:
+        return CmdResult(tuple(argv), 1, "", "sinfo: error")
+
+    rows, result = SlurmCli(5, failing).sinfo_nodes()
+    assert rows is None
+    assert not result.ok

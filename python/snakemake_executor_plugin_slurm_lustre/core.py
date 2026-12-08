@@ -90,7 +90,15 @@ from .formats import (
     to_canonical,
 )
 from .settings import ParsedSettings
-from .slurm import Existence, ExistenceQuery, SlurmCli, is_terminal
+from .slurm import (
+    ConstraintSyntax,
+    Existence,
+    ExistenceQuery,
+    NodeMemCap,
+    SlurmCli,
+    is_terminal,
+    node_mem_cap,
+)
 from .statefiles import (
     ABANDONED,
     BATCH,
@@ -267,17 +275,51 @@ def max_worker_overhead(max_worker_mem_bytes: int) -> int:
     return raw // MIB * MIB
 
 
-def plan_settings(s: ParsedSettings) -> PlanSettings:
+@dataclass(frozen=True)
+class WorkerMemCap:
+    """The largest worker ``--mem`` (bytes, whole MiB) and where it comes
+    from: ``max_worker_mem_gib``, or less if no node that satisfies the
+    workers' constraint has that much memory (sinfo RealMemory)."""
+
+    bytes: int
+    source: str
+
+    @staticmethod
+    def of_setting(s: ParsedSettings) -> WorkerMemCap:
+        gib = s.raw.max_worker_mem_gib
+        return WorkerMemCap(gib << 30, f"max_worker_mem_gib = {gib} GiB")
+
+
+def worker_mem_cap(
+    s: ParsedSettings, node: NodeMemCap | None, constraint: str
+) -> WorkerMemCap:
+    """min(``max_worker_mem_gib``, the largest matching node's RealMemory)."""
+    setting = WorkerMemCap.of_setting(s)
+    if node is None or node.mem_mib * MIB >= setting.bytes:
+        return setting
+    where = f"constraint {constraint!r}" if constraint else "no constraint"
+    return WorkerMemCap(
+        node.mem_mib * MIB,
+        f"RealMemory {node.mem_mib} MiB of the largest node with {where} in "
+        f"partition {node.partition} (sinfo; below max_worker_mem_gib = "
+        f"{s.raw.max_worker_mem_gib} GiB)",
+    )
+
+
+def plan_settings(s: ParsedSettings, cap: WorkerMemCap | None = None) -> PlanSettings:
     raw = s.raw
-    max_mem = raw.max_worker_mem_gib << 30
+    max_mem = (cap or WorkerMemCap.of_setting(s)).bytes
+    # The normal shape never exceeds what the largest task may use.
+    shape_mem = min(
+        raw.worker_mem_gib << 30,
+        max(MIB, (max_mem - max_worker_overhead(max_mem)) // MIB * MIB),
+    )
     return PlanSettings(
         hold_time_s=float(raw.hold_time),
         target_worker_time_s=float(raw.target_worker_time),
         slack=float(raw.slack),
         walltime_extra_s=float(raw.walltime_extra),
-        shapes=[
-            WorkerShape(cores=raw.worker_cores, mem_bytes=raw.worker_mem_gib << 30)
-        ],
+        shapes=[WorkerShape(cores=raw.worker_cores, mem_bytes=shape_mem)],
         max_worker_cores=raw.max_worker_cores,
         max_worker_mem_bytes=max_mem,
         max_walltime_s=float(raw.max_walltime),
@@ -302,12 +344,14 @@ def plan_settings(s: ParsedSettings) -> PlanSettings:
     )
 
 
-def caps_of(s: ParsedSettings) -> outcomes.Caps:
-    max_mem = s.raw.max_worker_mem_gib << 30
+def caps_of(s: ParsedSettings, cap: WorkerMemCap | None = None) -> outcomes.Caps:
+    cap = cap or WorkerMemCap.of_setting(s)
+    max_mem = cap.bytes
     return outcomes.Caps(
         time_cap_s=float(s.task_time_cap),
         mem_cap_bytes=max_mem - max_worker_overhead(max_mem),
         max_limit_retries=s.raw.max_limit_retries,
+        mem_cap_source=cap.source,
     )
 
 
@@ -454,8 +498,11 @@ class Engine:
         self.slurm = slurm or SlurmCli(float(self.raw.slurm_cmd_timeout))
         self.plan_env = plan_env
         self.bash = bash or shutil.which("bash") or "/bin/bash"
+        self.mem_cap = WorkerMemCap.of_setting(settings)
         self.caps = caps_of(settings)
         self.plan_settings = plan_settings(settings)
+        #: Whether sinfo was asked for the node memory (once per run).
+        self.node_mem_checked = False
 
         self.inbox: queue.SimpleQueue[JobRecord] = queue.SimpleQueue()
         self.stop = threading.Event()
@@ -551,11 +598,58 @@ class Engine:
             f"slurm-lustre: run {self.run_id} (state {self.state.root}, "
             f"liveness {self.index.liveness})."
         )
+        self.apply_node_mem_cap()
         self.recover()
         self._ensure_plan()
         self.started = True
         if self.recovery is not None:
             self.recovery.plan_started()
+
+    def apply_node_mem_cap(self) -> None:
+        """Caps the worker memory at the largest node that satisfies the
+        workers' constraint (one ``sinfo`` per run): workers are split
+        rather than sized beyond any node they can get. If sinfo fails or
+        the constraint cannot be evaluated, ``max_worker_mem_gib`` alone
+        caps it (with a warning)."""
+        if self.node_mem_checked:
+            return
+        self.node_mem_checked = True
+        constraint = self.raw.constraint
+        setting = WorkerMemCap.of_setting(self.settings)
+        fallback = (
+            f"; using max_worker_mem_gib ({self.raw.max_worker_mem_gib} GiB) "
+            "as the worker memory cap."
+        )
+        rows, result = self.slurm.sinfo_nodes()
+        if rows is None:
+            self.host.warning(
+                "slurm-lustre: cannot read the node memory "
+                f"({result.describe()})" + fallback
+            )
+            return
+        try:
+            node = node_mem_cap(rows, constraint)
+        except ConstraintSyntax as e:
+            self.host.warning(f"slurm-lustre: {e}" + fallback)
+            return
+        except ValueError as e:
+            self.host.warning(f"slurm-lustre: sinfo: {e}" + fallback)
+            return
+        cap = worker_mem_cap(self.settings, node, constraint)
+        if cap == setting:
+            self.host.debug(
+                f"slurm-lustre: the largest node with constraint {constraint!r} "
+                f"has {node.mem_mib} MiB; the worker memory cap is "
+                f"{setting.source}."
+            )
+            return
+        self.mem_cap = cap
+        self.caps = caps_of(self.settings, cap)
+        self.plan_settings = plan_settings(self.settings, cap)
+        self.host.info(
+            f"slurm-lustre: workers request at most {cap.bytes // MIB} MiB: "
+            f"{cap.source}."
+        )
 
     def recover(self) -> None:
         """Start-up recovery of dead runs (plan §2, :mod:`.recovery`)."""

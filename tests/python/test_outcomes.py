@@ -197,3 +197,25 @@ def test_missing_and_torn_lines_count_as_interrupted() -> None:
     # A finished line with outcome interrupted (2-s window rule) too.
     d = run(finished("interrupted", exit_code=1), counters)
     assert d.action is Action.ERROR
+
+
+def test_memory_hit_at_the_cap_names_the_cap_source() -> None:
+    caps = Caps(
+        time_cap_s=CAPS.time_cap_s,
+        mem_cap_bytes=11424 * MIB,
+        max_limit_retries=5,
+        mem_cap_source="RealMemory 16000 MiB of the largest node with "
+        "constraint 'ukko&c' in partition turso (sinfo)",
+    )
+    esc = Escalation()
+    with pytest.raises(EscalationError) as e:
+        esc.on_limit_hit("mem", 11424 * MIB, 11424 * MIB, caps)
+    message = str(e.value)
+    assert "11424 MiB" in message
+    assert "RealMemory 16000 MiB" in message
+    assert "'ukko&c'" in message
+    assert "never moves to other nodes" in message
+    # Below the cap: escalated up to it.
+    esc = Escalation()
+    esc.on_limit_hit("mem", 8000 * MIB, 8000 * MIB, caps)
+    assert esc.limits.mem_limit_bytes == 11424 * MIB
