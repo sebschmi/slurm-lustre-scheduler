@@ -487,6 +487,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
 
 **Prediction:**
 - An unseen level adds 0 with variance τ².
+- **A never-seen parameter value** [Sebastian, 2026-12-08] adds 0 with variance max(τ²_block, τ²_unseen), with τ²_unseen = 2.5 (log time) and 1.0 (log memory); this also holds for a column the fit dropped as constant or as a duplicate of a kept column (the model keeps their seen values; columns nested in the input are not watched). The values are the mean squared error of predicting one value of a parameter from its other values on matched runs (same other parameters, same input), pooled over the 24 varying (group, column) cases of the evaluation data, weighted by matched runs (2.4 and 0.9). New combinations of seen values (pairs, parameter sets) keep their block's τ². Seen values are unchanged.
 - A seen level adds τ²σ²/(nτ²+σ²).
 - sd² = Σ component variances + σ².
 - Limits: exp(mu + z_q·sd), with q_time 0.99 and q_mem 0.8; floors 60 s / 0.25 GB; caps as in §4.2.

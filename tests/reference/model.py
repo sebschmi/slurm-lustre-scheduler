@@ -47,6 +47,9 @@ YOUNG_VERSION_RUNS = 200
 ALL_CENSORED_CAP = 2.0
 MILLS_ASYMPTOTIC_FROM = 35.0
 TARGETS = ("time", "mem")
+#: Prior variance of a never-seen parameter value, per target (at least the
+#: block's tau2; Sebastian, 2026-12-08; sls-predict TAU2_UNSEEN_VALUE).
+TAU2_UNSEEN_VALUE = {"time": 2.5, "mem": 1.0}
 
 
 # --------------------------------------------------------------------- helpers
@@ -201,17 +204,23 @@ class Model:
         input_codes, _ = encode(inputs)
         kept: list[str] = []
         kept_codes: list[np.ndarray] = []
+        # Not kept but watched for never-seen values: constant and duplicate
+        # columns (not the ones nested in the input).
+        others: dict[str, set[str]] = {}
         for c in names:
             codes, _ = encode(raw[c])
             if len(set(codes.tolist())) <= 1:
+                others[c] = set(raw[c])
                 continue
             if self.has_input and same_partition(codes, input_codes):
                 continue
             if any(same_partition(codes, k) for k in kept_codes):
+                others[c] = set(raw[c])
                 continue
             kept.append(c)
             kept_codes.append(codes)
         self.columns = kept
+        self.other_columns = others
         ps = [tuple(raw[c][i] for c in kept) for i in range(len(recs))]
         blocks = [Block("main:" + c, raw[c]) for c in kept]
         for j in range(len(kept)):
@@ -488,9 +497,19 @@ class Model:
         levels = self._levels(rec)
         key = (rec["version_hash"], rec.get("factor_group") or "")
         out = {}
+        cv = column_values(rec)
+        other_unseen = sum(
+            1 for c, seen in self.other_columns.items() if cv.get(c, "") not in seen
+        )
+        k = len(self.columns)
         for t in TARGETS:
             fit = self.fit[t]
             mu, var = self._without_v(t, levels)
+            floor = TAU2_UNSEEN_VALUE[t]
+            for i in range(k):
+                if levels[i] is None:
+                    var += max(floor - fit["tau2"][i], 0.0)
+            var += other_unseen * floor
             lev = levels[self.vblock]
             if key in self.calibration[t]:
                 d, dv = self.calibration_state(t, key)

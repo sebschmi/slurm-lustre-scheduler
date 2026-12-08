@@ -141,6 +141,11 @@ pub(crate) struct Levels {
     pub(crate) versions: Dict<String>,
     /// (version, factor group) → `v` level.
     pub(crate) v: Dict<(u32, u32)>,
+    /// The parameter columns that are not kept (constant over the fitted
+    /// runs, or duplicates of a kept column) with their values seen, so
+    /// that a never-seen value of them is noticed (Sebastian, 2026-12-08).
+    /// Columns nested in the input are not listed.
+    pub(crate) other_columns: Vec<(String, Vec<String>)>,
 }
 
 impl Levels {
@@ -212,7 +217,29 @@ impl Levels {
         out.push(version.zip(fg).and_then(|k| self.v.get(&k)));
         out
     }
+
+    /// The number of not-kept columns (`other_columns`) whose value the
+    /// fitted runs never had.
+    pub(crate) fn unseen_other_values(&self, f: &FeatureRef<'_>) -> usize {
+        let threads = f.threads.to_string();
+        self.other_columns
+            .iter()
+            .filter(|(c, seen)| {
+                let v = f.column(c, &threads);
+                !seen.iter().any(|s| s == v)
+            })
+            .count()
+    }
 }
+
+/// The prior variance of a parameter value the fit never saw (main effect
+/// of a never-seen level, per target: time, memory), at least the block's
+/// own τ² (Sebastian, 2026-12-08). The numbers are the mean squared error of
+/// predicting one value of a parameter from its other values on matched
+/// runs (same other parameters, same input), pooled over the 24 varying
+/// (group, column) cases of the evaluation data (`sls-predict-eval`):
+/// 2.4 for log time and 0.9 for log memory, weighted by matched runs.
+pub const TAU2_UNSEEN_VALUE: [f64; 2] = [2.5, 1.0];
 
 /// One block of one target. The runs per level are shared by both targets
 /// (`RuleModel::block_n`).
@@ -494,8 +521,19 @@ impl RuleModel {
         let levels = self.levels.query(&f);
         let fg = f.factor_group.unwrap_or("");
         let v_block = self.levels.v_block();
-        let one = |t: &TargetFit, block_n: &[Vec<f64>]| {
+        let k = self.levels.columns.len();
+        let other_unseen = self.levels.unseen_other_values(&f) as f64;
+        let one = |t: &TargetFit, block_n: &[Vec<f64>], target: usize| {
             let (mut mu, mut var) = t.without_v(block_n, &levels, v_block);
+            // Never-seen values: a wide prior instead of the block's τ²,
+            // which is estimated from the seen values only.
+            let floor = TAU2_UNSEEN_VALUE[target];
+            for (block, level) in t.blocks[..k].iter().zip(&levels[..k]) {
+                if level.is_none() {
+                    var += (floor - block.tau2).max(0.0);
+                }
+            }
+            var += other_unseen * floor;
             if let Some(c) = t.calibration(f.version_hash, fg) {
                 let (d, dv) = c.state.unwrap_or_else(|| t.calibration_state(c));
                 mu += d;
@@ -520,8 +558,8 @@ impl RuleModel {
             .zip(levels[v_block])
             .and_then(|((p, i), v)| self.censored_cells.get(&(p, i, v)));
         ModelPrediction {
-            time: one(&self.targets[0], &self.block_n[0]),
-            mem: one(&self.targets[1], &self.block_n[1]),
+            time: one(&self.targets[0], &self.block_n[0], 0),
+            mem: one(&self.targets[1], &self.block_n[1], 1),
             time_floor: cell.and_then(|c| c.time).map(|t| t * CENSORED_FLOOR_FACTOR),
             mem_floor: cell.and_then(|c| c.mem).map(|m| m * CENSORED_FLOOR_FACTOR),
             time_unobserved: self.targets[0].empty,
@@ -703,6 +741,9 @@ struct Wire {
     d: Vec<(u32, u32)>,
     versions: Vec<String>,
     v: Vec<(u32, u32)>,
+    /// Absent in snapshots written before 2026-12-08.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    other_columns: Vec<(String, Vec<String>)>,
     first_seen: Vec<(String, f64)>,
     overhead_sum: f64,
     overhead_n: u64,
@@ -750,6 +791,7 @@ impl RuleModel {
             d: l.d.keys.clone(),
             versions: l.versions.keys.clone(),
             v: l.v.keys.clone(),
+            other_columns: l.other_columns.clone(),
             first_seen,
             overhead_sum: self.overhead_sum,
             overhead_n: self.overhead_n,
@@ -798,6 +840,7 @@ impl RuleModel {
             d: Dict::from_keys(wire.d),
             versions: Dict::from_keys(wire.versions),
             v: Dict::from_keys(wire.v),
+            other_columns: wire.other_columns,
         };
         let mut model = RuleModel {
             block_n: {
