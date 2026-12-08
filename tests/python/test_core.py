@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import os
 import threading
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -1927,3 +1928,58 @@ def test_abnormal_worker_end_is_warned_and_its_dir_kept(
     else:
         assert "held again" not in warning
         assert not worker.exists()
+
+
+def test_crashed_calibration_worker_resamples_its_unended_runs(
+    tmp_path: Path,
+) -> None:
+    """Sebastian (2026-12-08): runs of a calibration worker that ended
+    abnormally count as collected only if they ran to an end. The unended
+    ones are re-sampled: the group keeps waiting and their re-held tasks go
+    out as calibration again."""
+    r = Rig(tmp_path, calibration_runs=2)
+    # Refits at once (the calibration completes only after a refit).
+    r.engine.plan_env = {**os.environ, "SLS_PLAN_MIN_REFIT_S": "0"}
+    r.engine.start()
+    try:
+        r.submit(*jobs(5))
+        for _ in range(3):
+            r.cycle(advance=1)
+        info = r.host.messages("info")
+        assert info.count("triggered by calibration") == 1, info
+        (worker,) = r.worker_dirs()
+        batch = (worker / "batch.json").read_text()
+        ok_id, lost_id = sorted(t for t in r.engine.by_task if f'"{t}"' in batch)
+        job_id = r.cluster.by_name(f"sls-{r.engine.run_id}-1")
+        r.cluster.acct_states[job_id] = ("FAILED", "0:7")
+        r.finish(worker, {str(ok_id): "ok", str(lost_id): "interrupted"})
+        r.cycle()
+        assert "ended FAILED in Slurm" in r.host.messages("warning")
+        (group,) = r.engine.mirror.groups.values()
+        assert group.state == "sampling"
+        (again,) = group.outstanding
+        assert again != lost_id
+        assert again.jobid == lost_id.jobid
+        assert again in group.sample
+        assert ok_id in group.sample
+        assert len(r.host.kinds("success")) == 1
+        # The re-held run goes out as calibration again; the rest waits.
+        for _ in range(3):
+            r.cycle(advance=1)
+        info = r.host.messages("info")
+        assert info.count("triggered by calibration") == 2, info
+        assert "is calibrated" not in info
+        second = r.engine.state.worker_dir(r.engine.run_id, 2)
+        assert f'"{again}"' in (second / "batch.json").read_text()
+        r.finish(second, {})
+        r.cycle()
+        for _ in range(100):  # the refit runs in plan --serve's thread
+            if "is calibrated" in r.host.messages("info"):
+                break
+            time.sleep(0.05)
+            r.cycle(advance=1)
+        assert "is calibrated" in r.host.messages("info")
+        drain(r, cap=100)
+        assert len(r.host.kinds("success")) == 5
+    finally:
+        r.close()

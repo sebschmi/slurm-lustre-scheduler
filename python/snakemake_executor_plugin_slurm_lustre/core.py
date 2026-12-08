@@ -52,6 +52,7 @@ from .formats import (
     Features,
     FormatError,
     HistoryRecord,
+    ManifestFinished,
     ManifestHeader,
     ManifestLine,
     ManifestNotStarted,
@@ -1347,6 +1348,9 @@ class Engine:
         assert self.history is not None
         any_failed = False
         rehold: list[Entry] = []
+        #: Re-held runs that did not run to an end (no result, not started,
+        #: interrupted).
+        unended: set[TaskId] = set()
         collected_ids: list[TaskId] = []
         released: list[Any] = []
         records: list[HistoryRecord] = []
@@ -1421,6 +1425,8 @@ class Engine:
                 self._log_rehold(entry, decision, where)
                 entry.own_worker = entry.own_worker or decision.own_worker
                 rehold.append(entry)
+                if not isinstance(line, ManifestFinished):
+                    unended.add(task_id)
         with contextlib.suppress(OSError):
             self.history.flush()
         # B12: every state change of this collection happens before any
@@ -1430,15 +1436,21 @@ class Engine:
         del self.workers[w.seq]
         self.collected_workers += 1
         collected_written = self._index(RunIndexCollected(at=self.now(), seq=w.seq))
-        request = self.mirror.collected(collected_ids)
         new_tasks = []
+        abnormal = self._abnormal_end(w, acct, problem)
+        #: (old, new) task ids of unended runs of an abnormally ended
+        #: worker: not collected for calibration (Sebastian, 2026-12-08).
+        resample: list[tuple[TaskId, TaskId]] = []
         stop = self.stopping or (
             "submission stopped" if self.index_failed or self.cancelled else None
         )
         for entry in rehold:
             self.by_task.pop(entry.task_id, None)
+            old_id = entry.task_id
             entry.task_id = self._next_task_id(entry.jobid)
             self.by_task[entry.task_id] = entry
+            if abnormal is not None and stop is None and old_id in unended:
+                resample.append((old_id, entry.task_id))
             entry.state = "held"
             entry.worker = None
             entry.info = None
@@ -1448,7 +1460,7 @@ class Engine:
                 released += self._finish_error(entry, f"Not retried: {stop}.", [])
             else:
                 new_tasks.append(self._plan_task(entry))
-        abnormal = self._abnormal_end(w, acct, problem)
+        request = self.mirror.collected(collected_ids, resample)
         if abnormal is not None and rehold:
             jobs = ", ".join(str(e.rec.jobid) for e in rehold)
             self.host.warning(
@@ -1471,9 +1483,12 @@ class Engine:
             )
         if request is not None:
             ids = request.task_ids
+            resampled = request.resampled
             self._soft(
                 "collected",
-                lambda: self._ack(lambda i: CollectedRequest(id=i, task_ids=ids)),
+                lambda: self._ack(
+                    lambda i: CollectedRequest(id=i, task_ids=ids, resampled=resampled)
+                ),
             )
         if new_tasks:
             self._add_soft([e for e in rehold if self.entries.get(e.rec.job) is e])

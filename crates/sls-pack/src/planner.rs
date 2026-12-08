@@ -52,7 +52,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use sls_schema::protocol::{
     CalibrationGroup, CalibrationState, HeldState, Limits, PackReason, PackedTask, PackedWorker,
-    PlanSettings, PlanTask, Prediction, RunningSummary, StateChange, TaskFlags, TaskPrediction,
+    PlanSettings, PlanTask, Prediction, Resampled, RunningSummary, StateChange, TaskFlags,
+    TaskPrediction,
 };
 use sls_schema::{TaskId, Validate};
 
@@ -122,6 +123,12 @@ enum Group {
         sample: Vec<TaskId>,
         outstanding: BTreeSet<TaskId>,
         started_at: f64,
+        /// Re-sampled tasks (`collected` with `resampled`): while one is
+        /// outstanding, the history's run count does not end the
+        /// calibration (the crashed worker's interrupted runs are in the
+        /// history as censored runs). Not replayed: after a co-process
+        /// restart the history rule applies again.
+        resampled: BTreeSet<TaskId>,
     },
     Done,
 }
@@ -368,9 +375,39 @@ impl Planner {
         }
     }
 
-    /// `collected`: rule 5 counts collected sample tasks, whatever their
-    /// outcome.
+    /// `collected` without resampled tasks.
     pub fn collected(&mut self, ids: &[TaskId]) {
+        self.collected_resampled(ids, &[]);
+    }
+
+    /// `collected`: rule 5 counts collected sample tasks, whatever their
+    /// outcome, except the `resampled` ones (their worker ended abnormally
+    /// before they ran to an end; Sebastian, 2026-12-08): an outstanding
+    /// one is replaced by its re-held task in the sample, so the group
+    /// keeps waiting (up to `calibration_max_wait`) and the re-held task is
+    /// packed as a sample task again.
+    pub fn collected_resampled(&mut self, ids: &[TaskId], resampled: &[Resampled]) {
+        for r in resampled {
+            for g in self.groups.values_mut() {
+                if let Group::Sampling {
+                    sample,
+                    outstanding,
+                    resampled,
+                    ..
+                } = g
+                {
+                    if outstanding.remove(&r.old_task_id) {
+                        outstanding.insert(r.task_id.clone());
+                        resampled.insert(r.task_id.clone());
+                        for s in sample.iter_mut() {
+                            if *s == r.old_task_id {
+                                *s = r.task_id.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.forget_outstanding(ids);
     }
 
@@ -406,6 +443,7 @@ impl Planner {
                     sample: g.sample.clone(),
                     outstanding: g.outstanding.iter().cloned().collect(),
                     started_at: g.started_at,
+                    resampled: BTreeSet::new(),
                 },
                 CalibrationState::Done => Group::Done,
             };
@@ -668,6 +706,7 @@ impl Planner {
                 outstanding,
                 started_at,
                 sample,
+                resampled,
             } = g
             {
                 let timed_out = now >= *started_at + hold.calibration_max_wait_s;
@@ -676,8 +715,10 @@ impl Planner {
                 // The history shows enough runs (e.g. it was read only after
                 // the need was assumed): done; a pure function of the
                 // replayed state, so a restarted co-process agrees.
-                let not_needed =
-                    oracle.needs_calibration(&key, hold.calibration_runs) == Some(false);
+                // ... unless a re-sampled task is still outstanding (its
+                // crashed attempt is in the history, Sebastian 2026-12-08).
+                let not_needed = outstanding.is_disjoint(resampled)
+                    && oracle.needs_calibration(&key, hold.calibration_runs) == Some(false);
                 // Collected, but the sample is not in the predictions yet:
                 // wait for the refit (bounded by the max wait).
                 let collected = (left == 0 || not_needed) && !oracle.awaits_fit(&key);
@@ -922,6 +963,7 @@ impl Planner {
                     outstanding: sample.iter().cloned().collect(),
                     sample,
                     started_at: now,
+                    resampled: BTreeSet::new(),
                 },
             );
         }

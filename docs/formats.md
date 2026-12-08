@@ -99,7 +99,7 @@ JSON lines; every request has an `id` and gets exactly one reply with the same `
 | `calibration` | `groups[] {rule, version_hash, factor_group?, state, sample, outstanding, started_at}` (replay; `outstanding` ⊆ `sample` are the sample tasks not collected yet) | `ack` |
 | `pack` | `now`, `running {pending, running}`, `inbox_quiet` | `pack {workers[] {cores, mem_bytes, admission_cores, admission_mem_bytes, walltime_s, reason, tasks[] {task_id, time_limit_s, mem_limit_bytes, admission_mem_bytes, planned_time_s, order}}, changed_predictions[], model_token, state_changes[]}` |
 | `submitted` | `task_ids` | `ack` |
-| `collected` | `task_ids`: collected tasks, whatever their outcome; sent for every collected task of **this run** (rule 5 counts collected sample tasks). Orphans of dead runs are reported only through `observe`, because task ids are not unique across runs | `ack` |
+| `collected` | `task_ids`: collected tasks, whatever their outcome; sent for every collected task of **this run** (rule 5 counts collected sample tasks). Orphans of dead runs are reported only through `observe`, because task ids are not unique across runs. Optional `resampled[] {old_task_id, task_id}` (Sebastian, 2026-12-08): sample tasks among `task_ids` whose worker ended abnormally before they ran to an end; they are not collected, their re-held task (`task_id`, sent with `add` next) takes their place in the sample and `outstanding` | `ack` |
 | `release` | `task_ids`, `not_before?` | `release {unknown}` |
 | `predict` | `features`, `escalated?` | `predict {prediction}` |
 | `shutdown` | | `ack` |

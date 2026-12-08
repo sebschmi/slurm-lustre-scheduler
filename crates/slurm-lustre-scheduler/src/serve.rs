@@ -524,8 +524,13 @@ impl<W: Write> Server<W> {
                 self.planner.submitted(&task_ids);
                 ack
             }
-            PlanRequest::Collected { task_ids, .. } => {
-                self.planner.collected(&task_ids);
+            PlanRequest::Collected {
+                task_ids,
+                resampled,
+                ..
+            } => {
+                self.planner
+                    .collected_resampled(&task_ids, resampled.as_ref().map_or(&[], Vec::as_slice));
                 ack
             }
             PlanRequest::Release {

@@ -12,3 +12,4 @@
 {"op":"shutdown","id":11}
 {"op":"unblock","id":12,"task_ids":["7-2","13-1"]}
 {"op":"pack","id":13,"now":1764599441.25,"running":{"pending":3,"running":5},"inbox_quiet":true,"max_new_workers":2}
+{"op":"collected","id":14,"task_ids":["20-1","21-1"],"resampled":[{"old_task_id":"21-1","task_id":"21-2"}]}

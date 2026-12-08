@@ -458,6 +458,23 @@
       ],
       "type": "object"
     },
+    "Resampled": {
+      "additionalProperties": false,
+      "description": "A sample task of an abnormally ended worker that did not run to an end,\nand the id of its re-held task (`collected`, Sebastian 2026-12-08).",
+      "properties": {
+        "old_task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        }
+      },
+      "required": [
+        "old_task_id",
+        "task_id"
+      ],
+      "type": "object"
+    },
     "RunId": {
       "description": "run id (UTC timestamp YYYYMMDDTHHMMSSZ, '-', 16 lower-case hex digits)",
       "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}$",
@@ -802,6 +819,16 @@
         "op": {
           "const": "collected",
           "type": "string"
+        },
+        "resampled": {
+          "description": "Sample tasks among `task_ids` that did not run to an end\nbecause their worker ended abnormally (Sebastian, 2026-12-08):\nthey are not collected for rule 5; their re-held task (the new\nid, sent with `add` afterwards) takes their place in the sample.",
+          "items": {
+            "$ref": "#/$defs/Resampled"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "task_ids": {
           "items": {
