@@ -240,6 +240,28 @@ impl Predictor {
             .map_or(0, |s| s.data.version_runs(version, factor_group))
     }
 
+    /// Whether runs of a (rule, version, factor group) that are in the data
+    /// are not yet in the predictions: the rule has data but no model, or
+    /// a usable record observed since the installed model's fit belongs to
+    /// a version the model does not calibrate (a version in the fit, which
+    /// only a refit takes in). A calibration is complete only once its
+    /// sample is in the predictions (pilot S6: the rest of a new version
+    /// was packed with a model fitted on half of its sample).
+    pub fn awaits_refit(&self, rule: &str, version: &str, factor_group: Option<&str>) -> bool {
+        let Some(st) = self.rules.get(rule) else {
+            return false;
+        };
+        let Some(model) = st.model.as_deref() else {
+            return !st.data.is_empty();
+        };
+        st.recent.iter().any(|r| {
+            r.version_hash == version
+                && r.factor_group.as_deref() == factor_group
+                && crate::data::record_observations(r).is_some()
+                && !model.calibrates(version, factor_group)
+        })
+    }
+
     /// The current model of a rule.
     pub fn model(&self, rule: &str) -> Option<&RuleModel> {
         self.rules.get(rule)?.model.as_deref()

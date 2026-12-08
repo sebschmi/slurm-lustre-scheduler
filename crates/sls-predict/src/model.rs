@@ -529,6 +529,16 @@ impl RuleModel {
         }
     }
 
+    /// Whether observations of this (version, factor group) between fits
+    /// reach the predictions at once, through its version calibration. If
+    /// not (the version is in the fit), only a refit takes them in.
+    pub fn calibrates(&self, version: &str, factor_group: Option<&str>) -> bool {
+        let fg = factor_group.unwrap_or("");
+        self.targets
+            .iter()
+            .any(|t| t.calibration(version, fg).is_some())
+    }
+
     /// Records observed after the fit: each one of a version that is
     /// calibrated or not in the fit updates that version's calibration
     /// (eval §6) without a refit. Returns the number used. A censored

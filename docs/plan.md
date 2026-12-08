@@ -379,6 +379,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
 - When a (rule, factor group) of the current version has fewer than `calibration_runs` observations, the plugin draws one sample of `calibration_runs` packable jobs of the group, once per run, after its first `hold_time`.
 - The sample goes into **one** short worker (Q3 answer), split only if it cannot fit into one worker's capacity.
 - The rest of the group waits until the sample is collected (censored, failed or interrupted results count as collected) or until `calibration_max_wait` (20 min) has passed.
+- A collected sample completes the calibration only once it is in the predictions: while a refit of the rule that takes in the sample runs is due (a version in the fit takes new runs in only through a refit, not through `observe`), the rest keeps waiting (pilot S6: the rest of tsalign was packed with a model fitted on 9 of the 20 sample runs, all with `no_ts=yes`, and got the 256 MiB / 60 s floors). `calibration_max_wait` still bounds the wait.
 - When calibration completes, the plugin logs one info message.
 
 **What is packed** [I1 confirmed 2026-12-01]: rules 1–3 pack all packable jobs; rule 4 submits the long run only; rule 5 submits the sample only. Rule 1 is judged per pool (shell tasks and fallback tasks separately) [plan choice, #16].

@@ -148,6 +148,17 @@ impl CalibrationOracle for Oracle<'_> {
             .version_runs(&key.0, &key.1, key.2.as_deref());
         Some(runs < calibration_runs as usize)
     }
+
+    fn awaits_fit(&self, key: &GroupKey) -> bool {
+        !self.no_history
+            && self
+                .rules
+                .get(&key.0)
+                .is_some_and(|r| r.history && (r.want_fit || r.fitting))
+            && self
+                .predictor
+                .awaits_refit(&key.0, &key.1, key.2.as_deref())
+    }
 }
 
 fn unix_now() -> f64 {

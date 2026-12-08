@@ -23,7 +23,9 @@
 //!    the rest of the group *waits* (not packable) until the calibration
 //!    is done: the sample is collected, `calibration_max_wait` passed, or
 //!    the history shows the group needs no calibration (any sampling
-//!    group; the sample tasks keep running);
+//!    group; the sample tasks keep running). Except at the max wait, it is
+//!    done only once the collected runs are in the predictions (no fit
+//!    the oracle's `awaits_fit` names is due);
 //! 3. draws the sample of a pending group when its oldest packable age
 //!    reaches `hold_time`, or when rule 3 holds (`calibration_sampled`). A
 //!    group whose need is still unknown (its history is being read) is
@@ -64,6 +66,15 @@ pub type GroupKey = (String, String, Option<String>);
 /// the rule is still being read); the group's tasks then stay pending.
 pub trait CalibrationOracle {
     fn needs_calibration(&self, key: &GroupKey, calibration_runs: u32) -> Option<bool>;
+
+    /// Whether the group's collected runs are not yet in the predictions
+    /// and a fit that takes them in is due. A collected calibration then
+    /// completes only after that fit (until `calibration_max_wait`), so the
+    /// rest of the group is packed with limits learned from the whole
+    /// sample (pilot S6).
+    fn awaits_fit(&self, _key: &GroupKey) -> bool {
+        false
+    }
 }
 
 /// An oracle for tests and for `--no-history`: a fixed answer.
@@ -667,7 +678,10 @@ impl Planner {
                 // replayed state, so a restarted co-process agrees.
                 let not_needed =
                     oracle.needs_calibration(&key, hold.calibration_runs) == Some(false);
-                if left == 0 || timed_out || not_needed {
+                // Collected, but the sample is not in the predictions yet:
+                // wait for the refit (bounded by the max wait).
+                let collected = (left == 0 || not_needed) && !oracle.awaits_fit(&key);
+                if collected || timed_out {
                     out.messages.push((
                         Level::Info,
                         format!(
@@ -675,9 +689,9 @@ impl Planner {
                             factor_group.as_deref().map(|f| format!(" group {f}")).unwrap_or_default(),
                             sample.len() - outstanding.len(),
                             sample.len(),
-                            if left == 0 {
+                            if collected && left == 0 {
                                 ""
-                            } else if not_needed {
+                            } else if collected {
                                 " (the history shows enough runs)"
                             } else {
                                 " (max wait reached)"

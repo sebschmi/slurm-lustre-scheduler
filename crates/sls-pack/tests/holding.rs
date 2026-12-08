@@ -332,6 +332,60 @@ fn calibration_rest_waits_until_collected_or_timeout() {
     assert_eq!(packed_ids(&out).len(), 2);
 }
 
+/// Pilot S6: a collected sample completes the calibration only once a
+/// fit has taken it in; the max wait still bounds that.
+#[test]
+fn collected_calibration_waits_for_the_refit() {
+    struct Stale(std::cell::Cell<bool>);
+    impl CalibrationOracle for Stale {
+        fn needs_calibration(&self, _: &GroupKey, _: u32) -> Option<bool> {
+            // The collected sample reached the history.
+            Some(false)
+        }
+        fn awaits_fit(&self, _: &GroupKey) -> bool {
+            self.0.get()
+        }
+    }
+    let done = |out: &PackOutcome| {
+        out.state_changes
+            .iter()
+            .any(|c| matches!(c, StateChange::CalibrationDone { .. }))
+    };
+    let mut p = planner_with(|s| s.calibration_runs = 3);
+    for n in 0..6 {
+        add(&mut p, n, 1, 60.0);
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    let sample: Vec<TaskId> = packed_ids(&p.pack(T0 + 30.0, &BUSY, false, &CAL))
+        .into_iter()
+        .collect();
+    p.submitted(&sample);
+    p.collected(&sample);
+    let oracle = Stale(std::cell::Cell::new(true));
+    let out = p.pack(T0 + 100.0, &IDLE, true, &oracle);
+    assert!(!done(&out));
+    assert!(out.workers.is_empty(), "the rest waits for the refit");
+    oracle.0.set(false);
+    let out = p.pack(T0 + 110.0, &IDLE, true, &oracle);
+    assert!(done(&out));
+    assert_eq!(packed_ids(&out).len(), 3);
+
+    // A refit that never comes: the max wait ends it.
+    let mut p = planner_with(|s| s.calibration_runs = 2);
+    for n in 0..4 {
+        add(&mut p, n, 1, 60.0);
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    let sample: Vec<TaskId> = packed_ids(&p.pack(T0 + 30.0, &BUSY, false, &CAL))
+        .into_iter()
+        .collect();
+    p.submitted(&sample);
+    p.collected(&sample);
+    let oracle = Stale(std::cell::Cell::new(true));
+    assert!(!done(&p.pack(T0 + 1229.0, &BUSY, false, &oracle)));
+    assert!(done(&p.pack(T0 + 1230.0, &BUSY, false, &oracle)));
+}
+
 #[test]
 fn calibration_once_per_run_and_disabled_with_zero() {
     let mut p = planner_with(|s| s.calibration_runs = 2);
