@@ -108,6 +108,8 @@ class Cluster:
         self.fail: set[str] = set()
         #: sinfo -N -o '%N|%P|%m|%f' (turso's ukko nodes).
         self.nodes = "ukko3-801|turso*|514000|c,amd,zen2,u8,ukko\n"
+        #: sacct --jobs answers: job id -> (state, exit code).
+        self.acct_states: dict[str, tuple[str, str]] = {}
 
     def __call__(
         self, argv: Sequence[str], stdin: str | None, timeout: float
@@ -133,6 +135,14 @@ class Cluster:
             return CmdResult(argv, 0, f"{job_id}\n", "")
         if cmd == "sinfo":
             return CmdResult(argv, 0, self.nodes, "")
+        if cmd == "sacct" and argv[1].startswith("--jobs="):
+            ids = argv[1].split("=", 1)[1].split(",")
+            rows = [
+                f"{i}|{self.jobs[i]['name']}|{st}|{code}|None"
+                for i, (st, code) in self.acct_states.items()
+                if i in ids
+            ]
+            return CmdResult(argv, 0, "\n".join(rows) + "\n", "")
         if cmd == "squeue":
             fmt = argv[argv.index("-o") + 1]
             every = "-t" in argv
@@ -1879,3 +1889,41 @@ def test_node_mem_cap_falls_back_to_the_setting(
         assert [c[0] for c in r.cluster.calls].count("sinfo") == 1
     finally:
         r.close()
+
+
+# --- Workers that end abnormally (S6b) --------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("state", "manifest", "warned"),
+    [
+        ("FAILED", False, True),  # S6b: FAILED 0:7 (SIGBUS), no results
+        ("NODE_FAIL", True, True),
+        ("COMPLETED", False, True),  # no manifest at all
+        ("TIMEOUT", True, False),  # walltime: interruptions are by design
+    ],
+)
+def test_abnormal_worker_end_is_warned_and_its_dir_kept(
+    rig: Rig, state: str, manifest: bool, warned: bool
+) -> None:
+    rig.submit(*jobs(2))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    job_id = rig.cluster.by_name(f"sls-{rig.engine.run_id}-1")
+    rig.cluster.acct_states[job_id] = (state, "0:7" if state == "FAILED" else "0:0")
+    if manifest:
+        rig.finish(worker, {"1-1": "interrupted", "2-1": "interrupted"})
+    else:
+        rig.cluster.jobs[job_id]["state"] = "DONE"
+    rig.cycle()
+    assert rig.host.kinds("error") == []
+    warning = rig.host.messages("warning")
+    if warned:
+        assert f"Slurm job {job_id}, {state}" in warning
+        assert "2 unfinished run(s) are held again (jobs 1, 2)" in warning
+        assert str(worker) in warning
+        assert worker.exists(), "kept for diagnosis (keep_worker_dirs failed)"
+    else:
+        assert "held again" not in warning
+        assert not worker.exists()

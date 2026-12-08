@@ -129,6 +129,11 @@ MANIFEST_RETRIES = 3
 #: A pending reason that persists this long is logged once (plan §1.1).
 LONG_PENDING_S = 3600.0
 #: Worker overhead cap: 4 GiB + 3 % of the largest worker (plan §4.2).
+#: Slurm end states of a worker that point to a problem outside its runs
+#: (node, batch step, preemption): warned about, and the dir is kept.
+ABNORMAL_END_STATES = frozenset(
+    {"FAILED", "CANCELLED", "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED"}
+)
 OVERHEAD_FIXED = 4 << 30
 OVERHEAD_FRACTION = 0.03
 TIME_FLOOR_S = 60.0
@@ -1443,10 +1448,20 @@ class Engine:
                 released += self._finish_error(entry, f"Not retried: {stop}.", [])
             else:
                 new_tasks.append(self._plan_task(entry))
+        abnormal = self._abnormal_end(w, acct, problem)
+        if abnormal is not None and rehold:
+            jobs = ", ".join(str(e.rec.jobid) for e in rehold)
+            self.host.warning(
+                f"slurm-lustre: {where}: the worker {abnormal}; its "
+                f"{len(rehold)} unfinished run(s) are held again (jobs {jobs}). "
+                f"Its directory is kept for diagnosis: {w.dir}"
+            )
         # Retention last of the state changes (it never raises, R2-3), then
         # the requests to plan --serve.
         if collected_written:
-            self._retention(w, any_failed or w.manifest_unreadable)
+            self._retention(
+                w, any_failed or w.manifest_unreadable or abnormal is not None
+            )
         if records:
             from .formats import ObserveRequest
 
@@ -1463,6 +1478,27 @@ class Engine:
         if new_tasks:
             self._add_soft([e for e in rehold if self.entries.get(e.rec.job) is e])
         self._unblock(released)
+
+    def _abnormal_end(self, w: Worker, acct: str | None, problem: str) -> str | None:
+        """Why a worker ended abnormally (pilot S6b: FAILED 0:7, SIGBUS),
+        or None. Normal ends: COMPLETED, OUT_OF_MEMORY (a task's kernel OOM
+        marks the whole job, K2), TIMEOUT (walltime: runs are interrupted
+        and held again by design), and every end the plugin caused itself
+        (scancel at a cancel, shutdown or fatal pending reason)."""
+        if (
+            self.cancelled
+            or self.draining
+            or w.last_scancel > 0
+            or w.fatal_reason is not None
+            or w.ever_tombstoned
+        ):
+            return None
+        state = acct.split()[0].rstrip("+") if acct else ""
+        if state in ABNORMAL_END_STATES:
+            return f"ended {state} in Slurm"
+        if problem == "the worker wrote no manifest":
+            return "wrote no manifest"
+        return None
 
     def _log_rehold(self, entry: Entry, d: outcomes.Decision, where: str) -> None:
         if d.limit_hit is not None and d.escalated is not None:

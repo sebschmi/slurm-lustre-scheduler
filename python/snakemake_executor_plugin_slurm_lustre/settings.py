@@ -130,7 +130,8 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
     keep_worker_dirs: str = _setting(
         "failed",
         "Which worker directories to keep after collection: never, failed "
-        "(those with a failed task, for the error logs) or always.",
+        "(those with a failed task, for the error logs, and those of workers "
+        "that ended abnormally in Slurm, e.g. FAILED or NODE_FAIL) or always.",
         choices=("never", "failed", "always"),
     )
     per_task_tmpdir: bool = _setting(
