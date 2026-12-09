@@ -1597,7 +1597,7 @@ class Recovery:
                 outcomes.TaskLimits(task.time_limit_s, task.mem_limit_bytes),
                 outcomes.TaskCounters(),
                 outcomes.Escalation(),
-                engine.caps,
+                engine.pool(t.constraint).caps,
                 1 << 30,
             )
             if (
@@ -1630,6 +1630,7 @@ class Recovery:
                         mem_limit_bytes=task.mem_limit_bytes,
                         slurm_job_id=SlurmJobId(o.job_id) if o.job_id else None,
                         host=host,
+                        constraint=t.constraint,
                     )
                 )
         if records and engine.history is not None:

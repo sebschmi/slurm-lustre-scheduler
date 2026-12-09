@@ -61,6 +61,7 @@ fn task(rng: &mut Rng, n: u64) -> (PlanTask, Prediction) {
             threads,
             input_key: None,
             resources: ColdStartResources::default(),
+            constraint: None,
         },
         flags: TaskFlags::default(),
         not_before: None,

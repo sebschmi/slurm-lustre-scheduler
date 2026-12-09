@@ -58,6 +58,7 @@ pub fn task(n: u64, rule: &str, threads: u32) -> PlanTask {
             threads,
             input_key: None,
             resources: ColdStartResources::default(),
+            constraint: None,
         },
         flags: TaskFlags::default(),
         not_before: None,

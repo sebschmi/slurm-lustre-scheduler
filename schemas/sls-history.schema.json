@@ -49,6 +49,13 @@
       "minimum": 0,
       "type": "integer"
     },
+    "constraint": {
+      "description": "The run's Slurm `--constraint` (its `constraint` resource); absent:\nnone (or written before constraints were recorded). Not a factor of\nthe model.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "factor_group": {
       "description": "`version_factor_by`; absent: one group per version.",
       "type": [

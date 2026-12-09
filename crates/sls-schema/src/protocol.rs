@@ -11,9 +11,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
-    check_absolute_path, check_nonempty, check_opt_seconds, check_pairs, check_positive_seconds,
-    check_seconds, check_unique, check_whole_mib, check_whole_minutes, check_whole_seconds,
-    format_tag, Enveloped, Error, ErrorKind, Format, Line, RunId, TaskId, Validate, V1,
+    check_absolute_path, check_constraint, check_nonempty, check_opt_seconds, check_pairs,
+    check_positive_seconds, check_seconds, check_unique, check_whole_mib, check_whole_minutes,
+    check_whole_seconds, format_tag, Enveloped, Error, ErrorKind, Format, Line, RunId, TaskId,
+    Validate, V1,
 };
 use crate::history::HistoryRecord;
 
@@ -50,6 +51,12 @@ pub struct Features {
     pub input_key: Option<String>,
     /// Snakemake's resources of the job, used for cold-start predictions.
     pub resources: ColdStartResources,
+    /// The job's Slurm `--constraint` (its `constraint` resource); absent:
+    /// none. Tasks with different constraints never share a worker, and a
+    /// task's limits are capped by its constraint's [`Pool`]. Recorded in
+    /// the history; not a factor of the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<String>,
 }
 
 /// The job's own resources (`runtime`, `mem_mb`), if it declares them.
@@ -127,6 +134,32 @@ pub struct PlanTask {
 pub struct WorkerShape {
     pub cores: u32,
     pub mem_bytes: u64,
+}
+
+/// The worker memory caps of the tasks of one Slurm constraint (`pools`):
+/// they replace the settings' `max_worker_mem_bytes`,
+/// `max_worker_overhead_bytes` and `shapes` for the tasks whose
+/// `features.constraint` is `constraint`. Tasks of a constraint without a
+/// pool, and tasks without a constraint, use the settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Pool {
+    pub constraint: String,
+    pub max_worker_mem_bytes: u64,
+    pub max_worker_overhead_bytes: u64,
+    pub shapes: Vec<WorkerShape>,
+}
+
+impl PlanSettings {
+    /// The settings of the tasks of `pool`'s constraint.
+    pub fn with_pool(&self, pool: &Pool) -> PlanSettings {
+        PlanSettings {
+            max_worker_mem_bytes: pool.max_worker_mem_bytes,
+            max_worker_overhead_bytes: pool.max_worker_overhead_bytes,
+            shapes: pool.shapes.clone(),
+            ..self.clone()
+        }
+    }
 }
 
 /// The statistic of the predicted runtime used to fill workers (Q4).
@@ -294,6 +327,10 @@ pub struct PackedWorker {
     pub walltime_s: f64,
     pub reason: PackReason,
     pub tasks: Vec<PackedTask>,
+    /// The Slurm `--constraint` of the worker: that of all its tasks;
+    /// absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<String>,
 }
 
 /// A change of the co-process's state, reported by `pack` so that the
@@ -481,6 +518,13 @@ pub enum PlanRequest {
         id: u64,
         records: Vec<HistoryRecord>,
     },
+    /// The worker memory caps per Slurm constraint (sent before the first
+    /// task of a constraint, and again after a co-process restart). A pool
+    /// replaces an earlier one of the same constraint.
+    Pools {
+        id: u64,
+        pools: Vec<Pool>,
+    },
     /// Replays the calibration state after a co-process restart.
     Calibration {
         id: u64,
@@ -546,6 +590,7 @@ impl PlanRequest {
             | PlanRequest::Remove { id, .. }
             | PlanRequest::Unblock { id, .. }
             | PlanRequest::Observe { id, .. }
+            | PlanRequest::Pools { id, .. }
             | PlanRequest::Calibration { id, .. }
             | PlanRequest::Pack { id, .. }
             | PlanRequest::Submitted { id, .. }
@@ -667,6 +712,9 @@ impl Validate for Features {
         }
         if let Some(runtime) = self.resources.runtime_s {
             check_positive_seconds("resources.runtime_s", runtime)?;
+        }
+        if let Some(constraint) = &self.constraint {
+            check_constraint("constraint", constraint)?;
         }
         Ok(())
     }
@@ -823,7 +871,33 @@ impl Validate for PackedWorker {
             }
         }
         check_unique("task_id", self.tasks.iter().map(|t| &t.task_id))?;
-        check_unique("order", self.tasks.iter().map(|t| &t.order))
+        check_unique("order", self.tasks.iter().map(|t| &t.order))?;
+        if let Some(constraint) = &self.constraint {
+            check_constraint("constraint", constraint)?;
+        }
+        Ok(())
+    }
+}
+
+impl Validate for Pool {
+    fn validate(&self) -> Result<(), String> {
+        check_constraint("constraint", &self.constraint)?;
+        if self.shapes.is_empty() {
+            return Err("at least one worker shape".into());
+        }
+        for shape in &self.shapes {
+            if shape.cores == 0 {
+                return Err("shape cores must be >= 1".into());
+            }
+            if shape.mem_bytes > self.max_worker_mem_bytes {
+                return Err(format!(
+                    "shape memory {} exceeds max_worker_mem_bytes",
+                    shape.mem_bytes
+                ));
+            }
+            check_whole_mib("shapes.mem_bytes", shape.mem_bytes)?;
+        }
+        check_whole_mib("max_worker_mem_bytes", self.max_worker_mem_bytes)
     }
 }
 
@@ -871,6 +945,10 @@ impl Validate for PlanRequest {
                 check_unique("resampled task_id", resampled.iter().map(|r| &r.task_id))
             }
             PlanRequest::Observe { records, .. } => records.iter().try_for_each(Validate::validate),
+            PlanRequest::Pools { pools, .. } => {
+                pools.iter().try_for_each(Validate::validate)?;
+                check_unique("constraint", pools.iter().map(|p| &p.constraint))
+            }
             PlanRequest::Calibration { groups, .. } => {
                 groups.iter().try_for_each(Validate::validate)
             }

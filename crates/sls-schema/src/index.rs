@@ -6,8 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::batch::{Output, TaskKind};
 use crate::common::{
-    check_absolute_path, check_nonempty, check_pairs, check_seconds, check_unique, format_tag,
-    Enveloped, Format, Line, RunId, Sha256Hex, SlurmJobId, TaskId, Validate, WorkerName, V1,
+    check_absolute_path, check_constraint, check_nonempty, check_pairs, check_seconds,
+    check_unique, format_tag, Enveloped, Format, Line, RunId, Sha256Hex, SlurmJobId, TaskId,
+    Validate, WorkerName, V1,
 };
 
 format_tag!(
@@ -323,6 +324,9 @@ pub struct TaskPaths {
     /// Snakemake's attempt (≥ 1).
     pub attempt: u32,
     pub threads: u32,
+    /// The Slurm `--constraint` (as in `HistoryRecord`); absent: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<String>,
 }
 
 impl Enveloped for WorkerTasks {
@@ -363,6 +367,9 @@ impl Validate for WorkerTasks {
             }
             if task.threads == 0 {
                 return Err(ctx("threads must be >= 1".into()));
+            }
+            if let Some(constraint) = &task.constraint {
+                check_constraint("constraint", constraint).map_err(ctx)?;
             }
         }
         Ok(())

@@ -10,13 +10,19 @@
 # the comments below say where the profile works around them.
 #
 # Not used any more, because the plugin ignores them (with one warning):
-# slurm_extra, slurm-requeue, constraint, clusters, slurm_partition. Workers
-# always get --constraint="ukko&c" (setting slurm-lustre-constraint),
+# slurm_extra, slurm-requeue, clusters, slurm_partition. Workers always get
 # --no-requeue and their own --signal.
+#
+# This profile only sets defaults; what is specific to a rule is written in
+# the rule in TSE's Snakefile (Sebastian, 2026-12-09): the benchmarked rules
+# (tsalign, tsalign_preprocess, fpa_scan) declare constraint="ukko&c", and
+# every local rule declares local_slots=1, and the rules the plugin learns
+# from declare the model's choices (sls_input_wildcards, sls_version_inputs,
+# sls_version_factor_by).
 #
 # compare_ts (Q6) is a local rule since TSE 824a316 (7,513 jobs; before, as a
 # `run:` rule, each of its jobs ran an inner Snakemake in its own Slurm job),
-# so it is capped with local_slots below like TSE's other local rules.
+# so it is capped with local_slots like TSE's other local rules.
 
 executor: slurm-lustre
 software-deployment-method: "conda"
@@ -60,36 +66,12 @@ cores: 100000
 # ~10/s, which also slows the remote jobs (status thread starved); the
 # fork's scheduler returns early when no ready job fits, which avoids it. TSE's tsalign_statistics_files (~48,000 per build) makes
 # such a backlog. Sebastian's decision (2026-12-03): keep the local_slots cap
-# and TSE's rules as they are (docs/user-guide.md, "Cap the local jobs").
-# A rule made local later must be added here too (as compare_ts was).
+# (docs/user-guide.md, "Cap the local jobs").
 local-cores: 2
 resources:
   - local_slots=2
-set-resources:
-  - report_all:local_slots=1
-  - report_ari_email:local_slots=1
-  - report_heli_email:local_slots=1
-  - report_preliminary_bench:local_slots=1
-  - report_bench:local_slots=1
-  - report_test:local_slots=1
-  - test_tschainalign:local_slots=1
-  - copy_show_svg:local_slots=1
-  - copy_show_png:local_slots=1
-  - tsalign_ari_window:local_slots=1
-  - tsalign_heli_window:local_slots=1
-  - tsalign_statistics_files:local_slots=1
-  - fpa_filter:local_slots=1
-  - fpa_extract_ts:local_slots=1
-  - fpa_combine_statistics:local_slots=1
-  - generate_named_sequence_pair:local_slots=1
-  - create_human_ngram_model:local_slots=1
-  - download_reference_genome:local_slots=1
-  - download_tsalign:local_slots=1
-  - download_tsgen:local_slots=1
-  - download_tsstat:local_slots=1
-  - download_tsverify:local_slots=1
-  - download_fpa:local_slots=1
-  - compare_ts:local_slots=1
+# Each local rule of TSE takes one local_slots: `resources: local_slots=1` in
+# the rule in TSE's Snakefile (a rule made local later declares it too).
 # Lustre is coherent across nodes, and outputs are checked only after the
 # worker left squeue: a short wait suffices (a missing output fails after it).
 latency-wait: 30
@@ -99,9 +81,15 @@ latency-wait: 30
 
 # Cold-start resources for rules that declare none (the plugin learns the
 # real ones; the declared values are the first kill limits).
+# constraint: the Slurm --constraint of a job's worker (jobs with different
+# constraints never share a worker). The default "c" keeps jobs off the GPU
+# nodes; TSE's benchmarked rules declare constraint="ukko&c" in the Snakefile
+# (identical ukko nodes, so their runtime and memory stay comparable).
+# Snakemake evaluates the value as Python (here the string "c").
 default-resources:
   - runtime=60
   - mem_mb=100
+  - constraint="c"
 
 printshellcmds: false
 keep-going: false
@@ -117,17 +105,14 @@ config: "datadir=/home/sebschmi/git/tsalign/data"
 shadow-prefix: "/home/sebschmi/git/tsalign/shadow"
 
 # --- slurm-lustre settings (see docs/user-guide.md for all of them) --------
-# Per-rule settings are ONE quoted string 'rule:a,b;rule2:c' (never a YAML
-# mapping, which Snakemake drops), an empty value is `none`.
+# Rule-specific choices of the prediction model are not settings: TSE's
+# Snakefile declares them in the rules' resources (2026-12-09):
+# sls_input_wildcards (the input of a run: its test sequence pair) for
+# tsalign, fpa_scan, tsverify and tsshow; sls_version_inputs="binary" (the
+# code version is the hash of the binary it runs) for tsalign,
+# tsalign_preprocess, fpa_scan, tsverify, tsshow and generate_sequence_pair;
+# sls_version_factor_by="alignment_method" for tsalign.
 #
-# The input of a run: the test sequence pair it aligns.
-slurm-lustre-input-wildcards: "tsalign:test_sequence_name,length,seed;fpa_scan:test_sequence_name,length,seed;tsverify:test_sequence_name,length,seed;tsshow:test_sequence_name,length,seed"
-# The code version of a run: the hash of the binary it runs (TSE rebuilds the
-# binaries as rule outputs; the shell templates rarely change).
-slurm-lustre-version-inputs: "tsalign:binary;tsalign_preprocess:binary;fpa_scan:binary;tsverify:binary;tsshow:binary;generate_sequence_pair:binary"
-# A new tsalign version changes runtimes differently per alignment method
-# (as in the evaluation).
-slurm-lustre-version-factor-by: "tsalign:alignment_method"
 # At most 150 of this run's Slurm jobs (workers, fallback jobs, long runs,
 # calibration samples) queued or running at once. turso's ukko nodes (16 x
 # 128 cores, `ukko&c`) hold 128 default workers of 16 cores; 150 keeps ~20 %

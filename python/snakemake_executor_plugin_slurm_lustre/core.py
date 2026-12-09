@@ -62,6 +62,8 @@ from .formats import (
     PackRequest,
     PlanSettings,
     PlanTask,
+    Pool,
+    PoolsRequest,
     Prediction,
     ReleaseReply,
     ReleaseRequest,
@@ -96,6 +98,7 @@ from .slurm import (
     Existence,
     ExistenceQuery,
     NodeMemCap,
+    NodeRow,
     SlurmCli,
     is_terminal,
     node_mem_cap,
@@ -361,6 +364,34 @@ def caps_of(s: ParsedSettings, cap: WorkerMemCap | None = None) -> outcomes.Caps
     )
 
 
+@dataclass(frozen=True)
+class ConstraintPool:
+    """The worker memory cap of the jobs with one Slurm constraint (None:
+    no constraint, all nodes of the default partition), and what follows
+    from it: the task caps and, for a constraint, the ``pools`` entry of
+    plan --serve."""
+
+    constraint: str | None
+    mem_cap: WorkerMemCap
+    caps: outcomes.Caps
+    plan: Pool | None
+
+    @staticmethod
+    def of(
+        s: ParsedSettings, constraint: str | None, cap: WorkerMemCap
+    ) -> ConstraintPool:
+        plan = None
+        if constraint is not None:
+            settings = plan_settings(s, cap)
+            plan = Pool(
+                constraint=constraint,
+                max_worker_mem_bytes=settings.max_worker_mem_bytes,
+                max_worker_overhead_bytes=settings.max_worker_overhead_bytes,
+                shapes=list(settings.shapes),
+            )
+        return ConstraintPool(constraint, cap, caps_of(s, cap), plan)
+
+
 def slurm_output(worker_dir: Path, name: str) -> Path:
     """The worker's Slurm output file: named after the worker, not the job
     id, so retention knows it even when the id never became known (B11)."""
@@ -372,7 +403,7 @@ def job_options(
     cores: int,
     mem_bytes: int,
     walltime_s: float,
-    constraint: str,
+    constraint: str | None,
     grace_s: int,
     worker_dir: Path,
     name: str,
@@ -509,6 +540,15 @@ class Engine:
         self.plan_settings = plan_settings(settings)
         #: Whether sinfo was asked for the node memory (once per run).
         self.node_mem_checked = False
+        #: The nodes from that sinfo (None: it failed; then
+        #: ``node_rows_error`` says why).
+        self.node_rows: list[NodeRow] | None = None
+        self.node_rows_error = ""
+        #: The worker memory cap per job constraint (None: no constraint),
+        #: computed once each from the cached sinfo.
+        self.pools: dict[str | None, ConstraintPool] = {}
+        #: The constraints whose pool the running plan --serve knows.
+        self.pools_sent: set[str] = set()
 
         self.inbox: queue.SimpleQueue[JobRecord] = queue.SimpleQueue()
         self.stop = threading.Event()
@@ -612,50 +652,76 @@ class Engine:
             self.recovery.plan_started()
 
     def apply_node_mem_cap(self) -> None:
-        """Caps the worker memory at the largest node that satisfies the
-        workers' constraint (one ``sinfo`` per run): workers are split
-        rather than sized beyond any node they can get. If sinfo fails or
-        the constraint cannot be evaluated, ``max_worker_mem_gib`` alone
-        caps it (with a warning)."""
+        """Reads the nodes with one ``sinfo`` per run and caps the memory of
+        workers without a constraint at the largest node of the default
+        partition. Workers of a constraint are capped by :meth:`pool`, from
+        the same cached nodes: workers are split rather than sized beyond
+        any node they can get. If sinfo fails or a constraint cannot be
+        evaluated, ``max_worker_mem_gib`` alone caps it (with a warning)."""
         if self.node_mem_checked:
             return
         self.node_mem_checked = True
-        constraint = self.raw.constraint
-        setting = WorkerMemCap.of_setting(self.settings)
-        fallback = (
-            f"; using max_worker_mem_gib ({self.raw.max_worker_mem_gib} GiB) "
-            "as the worker memory cap."
-        )
         rows, result = self.slurm.sinfo_nodes()
         if rows is None:
+            self.node_rows_error = result.describe()
             self.host.warning(
                 "slurm-lustre: cannot read the node memory "
-                f"({result.describe()})" + fallback
+                f"({self.node_rows_error}); using max_worker_mem_gib "
+                f"({self.raw.max_worker_mem_gib} GiB) as the worker memory cap."
             )
-            return
+        else:
+            self.node_rows = list(rows)
+        default = self.pool(None)
+        self.mem_cap = default.mem_cap
+        self.caps = default.caps
+        self.plan_settings = plan_settings(self.settings, default.mem_cap)
+
+    def pool(self, constraint: str | None) -> ConstraintPool:
+        """The worker memory cap of the jobs with this constraint (None:
+        none), computed once from the cached sinfo nodes."""
+        known = self.pools.get(constraint)
+        if known is not None:
+            return known
+        self.apply_node_mem_cap()
+        known = self.pools.get(constraint)
+        if known is not None:
+            return known
+        cap = self._node_cap(constraint)
+        pool = self.pools[constraint] = ConstraintPool.of(
+            self.settings, constraint, cap
+        )
+        return pool
+
+    def _node_cap(self, constraint: str | None) -> WorkerMemCap:
+        setting = WorkerMemCap.of_setting(self.settings)
+        if self.node_rows is None:
+            # Warned once, at the sinfo.
+            return setting
+        what = f"constraint {constraint!r}" if constraint else "no constraint"
+        fallback = (
+            f"; workers with {what} use max_worker_mem_gib "
+            f"({self.raw.max_worker_mem_gib} GiB) as the memory cap."
+        )
         try:
-            node = node_mem_cap(rows, constraint)
+            node = node_mem_cap(self.node_rows, constraint or "")
         except ConstraintSyntax as e:
             self.host.warning(f"slurm-lustre: {e}" + fallback)
-            return
+            return setting
         except ValueError as e:
             self.host.warning(f"slurm-lustre: sinfo: {e}" + fallback)
-            return
-        cap = worker_mem_cap(self.settings, node, constraint)
+            return setting
+        cap = worker_mem_cap(self.settings, node, constraint or "")
         if cap == setting:
             self.host.debug(
-                f"slurm-lustre: the largest node with constraint {constraint!r} "
-                f"has {node.mem_mib} MiB; the worker memory cap is "
-                f"{setting.source}."
+                f"slurm-lustre: the largest node with {what} has "
+                f"{node.mem_mib} MiB; the worker memory cap is {setting.source}."
             )
-            return
-        self.mem_cap = cap
-        self.caps = caps_of(self.settings, cap)
-        self.plan_settings = plan_settings(self.settings, cap)
-        self.host.info(
-            f"slurm-lustre: workers request at most {cap.bytes // MIB} MiB: "
-            f"{cap.source}."
-        )
+        else:
+            self.host.info(
+                f"slurm-lustre: workers with {what} request at most "
+                f"{cap.bytes // MIB} MiB: {cap.source}."
+            )
+        return cap
 
     def recover(self) -> None:
         """Start-up recovery of dead runs (plan §2, :mod:`.recovery`)."""
@@ -832,6 +898,7 @@ class Engine:
             raise
         assert plan is not None
         self.plan = plan
+        self.pools_sent = set()
         if replay:
             self._replay()
         self.plan_restarts += 1
@@ -1044,6 +1111,7 @@ class Engine:
         line is joined from those bytes (P7R7-1). A task that alone exceeds
         :func:`plan_task_bytes` is reported as a job error after the chunks
         are sent (P7R7-3: the jobs it releases are then known to plan)."""
+        self._send_pools(entries)
         limit = plan_chunk_bytes()
         tasks: list[PlanTask] = []
         parts: list[bytes] = []
@@ -1086,6 +1154,27 @@ class Engine:
                     "plan --serve accepts.",
                     [],
                 )
+
+    def _send_pools(self, entries: list[Entry]) -> None:
+        """``pools`` for the constraints of these jobs that the running plan
+        --serve does not know yet (before their ``add``)."""
+        new = sorted(
+            {
+                e.features.constraint
+                for e in entries
+                if e.features.constraint is not None
+                and e.features.constraint not in self.pools_sent
+            }
+        )
+        if not new:
+            return
+        pools = []
+        for c in new:
+            plan = self.pool(c).plan
+            assert plan is not None
+            pools.append(plan)
+        self._ack(lambda i: PoolsRequest(id=i, pools=pools))
+        self.pools_sent.update(new)
 
     def _add_chunk(self, tasks: list[PlanTask], parts: list[bytes]) -> None:
         def line(request_id: int) -> bytes:
@@ -1390,7 +1479,7 @@ class Engine:
                     entry.limits,
                     entry.counters,
                     escalation,
-                    self.caps,
+                    self.pool(entry.features.constraint).caps,
                     self.raw.max_interruptions,
                 )
                 w.decisions[task_id] = decision
@@ -1595,6 +1684,7 @@ class Engine:
             mem_limit_bytes=entry.limits.mem_limit_bytes,
             slurm_job_id=SlurmJobId(w.job_id) if w.job_id else None,
             host=w.host,
+            constraint=f.constraint,
         )
         try:
             self.history.append(record)
@@ -2138,7 +2228,7 @@ class Engine:
             cores=packed.cores,
             mem_bytes=packed.mem_bytes,
             walltime_s=packed.walltime_s,
-            constraint=self.raw.constraint,
+            constraint=packed.constraint,
             grace_s=self.raw.signal_grace,
             worker_dir=wdir,
             name=name,
@@ -2171,7 +2261,9 @@ class Engine:
             f"slurm-lustre: submitted worker {name} (Slurm job {job_id}): "
             f"{len(entries)} runs ({_counts(rules)}), "
             f"{packed.cores} cores, {packed.mem_bytes // MIB} MiB, time limit "
-            f"{_hms(packed.walltime_s)}, triggered by {packed.reason}."
+            f"{_hms(packed.walltime_s)}"
+            + (f", constraint {packed.constraint}" if packed.constraint else "")
+            + f", triggered by {packed.reason}."
         )
         return worker
 
@@ -2281,6 +2373,7 @@ class Engine:
             input_key=f.input_key,
             attempt=max(1, rec.attempt),
             threads=rec.threads,
+            constraint=f.constraint,
         )
 
     def _note_cap(self, active: int, slots: int, now: float, held: int) -> None:

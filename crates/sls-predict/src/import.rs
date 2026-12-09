@@ -17,6 +17,7 @@
 //! | `overhead_s` | no | default 0 |
 //! | `time_limit_s`, `mem_limit_bytes` | no | the limits the run had (default: the measurement, at least 1) |
 //! | `host` | no | default `imported` |
+//! | `constraint` | no | the Slurm `--constraint` the run had; empty: none |
 //! | `wildcard:<name>` | no | a (non-input) wildcard, in rule order |
 //! | `param:<name>` | no | a param |
 
@@ -53,7 +54,7 @@ enum Column {
     Param(String),
 }
 
-const FIELDS: [&str; 15] = [
+const FIELDS: [&str; 16] = [
     "rule",
     "version_hash",
     "wall_s",
@@ -68,6 +69,7 @@ const FIELDS: [&str; 15] = [
     "time_limit_s",
     "mem_limit_bytes",
     "host",
+    "constraint",
     "attempt",
 ];
 
@@ -257,6 +259,7 @@ pub fn read_csv(
             mem_limit_bytes: integer("mem_limit_bytes")?.unwrap_or(peak.max(1)),
             slurm_job_id: None,
             host: optional("host").unwrap_or_else(|| "imported".into()),
+            constraint: optional("constraint"),
         };
         record.validate().map_err(err)?;
         if !is_rule_dir_name(&record.rule) {

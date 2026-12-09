@@ -53,6 +53,7 @@ pub fn record(
         mem_limit_bytes: 1 << 40,
         slurm_job_id: None,
         host: "h".into(),
+        constraint: None,
     }
 }
 

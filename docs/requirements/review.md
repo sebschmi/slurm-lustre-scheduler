@@ -122,7 +122,7 @@ Also checked in P8: every test named in a requirements file exists (`test_requir
 | 68 | Per-task limits below the job limit (cgroup v2, `memory.oom.group=0`) | P2 D5 | met; `memory.oom.group` on the workers' cgroups is checked in pilot S1 |
 | 69 | sacct's OUT_OF_MEMORY is ignored; status from the manifest | P6 K2; P8 K2e: `test_e2e_sacct_out_of_memory_does_not_fail_ok_tasks` (every worker ends OUT_OF_MEMORY in sacct, all tasks succeed) | met |
 | 70 | `/tmp` and `/dev/shm` avoided | P2 W4 | met |
-| 71 | `--constraint="ukko&c"` always | P6 K3, W7 | met |
+| 71 | `--constraint="ukko&c"` always | P6 K3, W7 | met; since 2026-12-09 the jobs' resource `constraint` (P13), `ukko&c` for TSE's benchmarked rules |
 | 72 | ≤ 500 GB per worker; larger runs are reported, never moved | P5 S3, S4, T4; P6 D20 | met |
 | 73 | Fill workers to ~1 h because queue wait depends on walltime | P5 H5, S20 | met |
 | 74 | Medium workers (16 cores / 64 GiB default) | P5 K6 | met |

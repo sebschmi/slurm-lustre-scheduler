@@ -13,18 +13,10 @@ Adding or changing a setting means editing its field here; everything else
 * ``sls_question``: the open design question (``Q1`` ... ``Q9`` of the design
   review) whose recommended answer is the provisional default.
 
-Per-rule settings are strings in the *rule map* format::
-
-    rule_a:name1,name2;rule_b:name3
-
-i.e. ``;``-separated entries of ``<rule>:<comma-separated names>``. Whitespace
-around names is ignored, and an entry with no names (``rule_a:``) maps the rule
-to an empty list. Pattern lists (``fatal_pending_reasons``) are
-comma-separated.
-
-In a profile they must be quoted YAML strings::
-
-    slurm-lustre-input-wildcards: "tsalign:pair_a,pair_b;fpa_scan:pair_a,pair_b"
+Pattern lists (``fatal_pending_reasons``) are comma-separated strings. Rule
+specific choices are not settings: a rule declares them in its own
+``resources:`` (``constraint``, ``sls_input_wildcards``, ...; see
+:mod:`.taskbuild`).
 
 Snakemake's profile loader silently drops a YAML mapping for a plugin key and
 replaces an empty string by the profile directory's path. So an empty value is
@@ -38,7 +30,6 @@ and only understands plain types and ``typing.Optional``.
 
 import fnmatch
 import re
-from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any, Optional, TypeVar
@@ -55,14 +46,10 @@ T = TypeVar("T")
 # survive Snakemake's profile loader).
 NONE_SENTINEL = "none"
 _PROFILE_HINT = (
-    " In a profile, write the value as a quoted string such as "
-    "'rule:a,b;rule2:c', and an empty value as none."
+    " In a profile, write the value as a quoted string such as 'a,b', and an "
+    "empty value as none."
 )
 
-_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-# Rule names can be anything Snakemake accepts (unnamed rules are "1", "2",
-# ...; `name:` takes any string), except the separators of the formats.
-_RULE_NAME_RE = re.compile(r"^[^\s:,;]+$")
 _PATTERN_RE = re.compile(r"^[A-Za-z0-9_*?\[\]-]+$")
 
 # Slurm may deliver the --signal warning up to 60 s early (plan §1.3, R6).
@@ -204,10 +191,6 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "cancelled (Slurm may show such reasons only temporarily).",
         minimum=0,
     )
-    constraint: str = _setting(
-        "ukko&c",
-        "Slurm --constraint of every worker.",
-    )
     signal_grace: int = _setting(
         300,
         "Seconds before the walltime at which Slurm signals a worker "
@@ -322,11 +305,11 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
     )
     max_worker_mem_gib: int = _setting(
         500,
-        "Largest worker --mem in GiB. Lowered at start-up to the RealMemory of "
-        "the largest node (sinfo) that satisfies the constraint setting, if that "
-        "is less. Initial memory limits are clamped to it minus the largest "
-        "worker overhead; only a run whose escalated limit exceeds that is "
-        "reported as an error.",
+        "Largest worker --mem in GiB. Lowered per constraint (the resource "
+        "`constraint`) to the RealMemory of the largest node (sinfo) that "
+        "satisfies it, if that is less. Initial memory limits are clamped to "
+        "it minus the largest worker overhead; only a run whose escalated "
+        "limit exceeds that is reported as an error.",
         minimum=1,
     )
     worker_overhead_base_mib: int = _setting(
@@ -389,25 +372,6 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "history and without a declared runtime resource.",
         minimum=60,
     )
-    input_wildcards: Optional[str] = _setting(
-        None,
-        "Per rule, the wildcards that identify the input of a run, as one "
-        "string 'rule:wc1,wc2;rule2:wc3' (in a profile: a quoted string, not a "
-        "YAML mapping). none or unset: no input part.",
-    )
-    version_inputs: Optional[str] = _setting(
-        None,
-        "Per rule, the named inputs whose file content hash is the code "
-        "version, as one string 'rule:input1,input2;rule2:input3' (in a "
-        "profile: a quoted string, not a YAML mapping). none or unset: hash of "
-        "the shell template and the conda env file.",
-    )
-    version_factor_by: Optional[str] = _setting(
-        None,
-        "Per rule, the wildcards that split the code-version factor, as one "
-        "string 'rule:wc1;rule2:wc2,wc3' (in a profile: a quoted string, not a "
-        "YAML mapping). none or unset: one factor per rule.",
-    )
     max_limit_retries: int = _setting(
         5,
         "Limit hits (time or memory) of a job after which it is reported as an error.",
@@ -421,17 +385,11 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
     )
 
 
-RuleMap = Mapping[str, tuple[str, ...]]
-
-
 @dataclass(frozen=True)
 class ParsedSettings:
     """The validated settings, with the string-encoded settings parsed."""
 
     raw: ExecutorSettings
-    input_wildcards: RuleMap
-    version_inputs: RuleMap
-    version_factor_by: RuleMap
     fatal_pending_reasons: tuple[str, ...]
 
     def state_dir(self, workdir: Path) -> Path:
@@ -445,49 +403,12 @@ class ParsedSettings:
         raw = self.raw
         return raw.max_walltime - raw.signal_grace - USR1_EARLY_MARGIN_S - raw.term_lead
 
-    def check_rule_names(self, workflow_rules: Iterable[str]) -> None:
-        """Reject rule names in per-rule settings that the workflow lacks."""
-        known = set(workflow_rules)
-        problems = []
-        for setting, names in (
-            ("input_wildcards", self.input_wildcards.keys()),
-            ("version_inputs", self.version_inputs.keys()),
-            ("version_factor_by", self.version_factor_by.keys()),
-        ):
-            unknown = sorted(set(names) - known)
-            if unknown:
-                problems.append(f"{setting}: {', '.join(unknown)}")
-        if problems:
-            raise WorkflowError(
-                "Settings of the slurm-lustre executor name rules that are not "
-                "in the workflow (" + "; ".join(problems) + ")." + _PROFILE_HINT
-            )
-
     def is_fatal_pending_reason(self, reason: str) -> bool:
         """Whether a Slurm pending reason can never resolve (plan §1.1)."""
         return any(
             fnmatch.fnmatchcase(reason, pattern)
             for pattern in self.fatal_pending_reasons
         )
-
-
-def _check_name(name: str, setting: str, what: str) -> str:
-    if not _NAME_RE.match(name):
-        raise WorkflowError(
-            f"Invalid {what} {name!r} in setting slurm-lustre {setting}: "
-            "expected a Python identifier." + _PROFILE_HINT
-        )
-    return name
-
-
-def _check_rule_name(name: str, setting: str) -> str:
-    if not _RULE_NAME_RE.match(name):
-        raise WorkflowError(
-            f"Invalid rule name {name!r} in setting slurm-lustre {setting}: "
-            "it must not be empty or contain whitespace, ':', ',' or ';'."
-            + _PROFILE_HINT
-        )
-    return name
 
 
 def _is_none(value: Optional[str]) -> bool:
@@ -506,39 +427,6 @@ def parse_pattern_list(value: str, setting: str) -> tuple[str, ...]:
                 + _PROFILE_HINT
             )
     return patterns
-
-
-def parse_rule_map(value: Optional[str], setting: str) -> dict[str, tuple[str, ...]]:
-    """Parse a rule map ``rule:a,b;rule2:c`` into ``{rule: (a, b), ...}``."""
-    result: dict[str, tuple[str, ...]] = {}
-    if value is None or _is_none(value):
-        return result
-    for raw_entry in value.split(";"):
-        entry = raw_entry.strip()
-        if not entry:
-            continue
-        rule, sep, names = entry.partition(":")
-        if not sep:
-            raise WorkflowError(
-                f"Invalid entry {entry!r} in setting slurm-lustre {setting}: "
-                "expected '<rule>:<name>,<name>,...'." + _PROFILE_HINT
-            )
-        rule = _check_rule_name(rule.strip(), setting)
-        if rule in result:
-            raise WorkflowError(
-                f"Rule {rule!r} appears twice in setting slurm-lustre {setting}."
-            )
-        parsed = tuple(
-            _check_name(name.strip(), setting, "name")
-            for name in names.split(",")
-            if name.strip()
-        )
-        if len(set(parsed)) != len(parsed):
-            raise WorkflowError(
-                f"Duplicate name for rule {rule!r} in setting slurm-lustre {setting}."
-            )
-        result[rule] = parsed
-    return result
 
 
 def _check_bounds(settings: ExecutorSettings) -> None:
@@ -612,11 +500,6 @@ def parse_settings(settings: ExecutorSettings) -> ParsedSettings:
         )
     return ParsedSettings(
         raw=settings,
-        input_wildcards=parse_rule_map(settings.input_wildcards, "input_wildcards"),
-        version_inputs=parse_rule_map(settings.version_inputs, "version_inputs"),
-        version_factor_by=parse_rule_map(
-            settings.version_factor_by, "version_factor_by"
-        ),
         fatal_pending_reasons=parse_pattern_list(
             settings.fatal_pending_reasons, "fatal_pending_reasons"
         ),

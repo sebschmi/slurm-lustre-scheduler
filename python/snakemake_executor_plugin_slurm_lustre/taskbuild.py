@@ -177,6 +177,106 @@ def cold_start_resources(resources: dict[str, Any]) -> ColdStartResources:
     )
 
 
+#: The resource that names a job's Slurm ``--constraint`` (the stock Slurm
+#: plugin's name, so profiles stay portable).
+CONSTRAINT_RESOURCE = "constraint"
+
+
+def slurm_constraint(resources: dict[str, Any]) -> str | None:
+    """The job's ``constraint`` resource: None if absent or empty. Raises
+    ValueError for a value that is not a usable constraint (not a string,
+    or with spaces or non-ASCII characters)."""
+    value = resources.get(CONSTRAINT_RESOURCE)
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            f"its resource constraint={value!r} is not a string; write it as "
+            'constraint="<features>" (quoted)'
+        )
+    value = value.strip()
+    if not value:
+        return None
+    bad = next((c for c in value if not ("!" <= c <= "~")), None)
+    if bad is not None:
+        raise ValueError(
+            f"its resource constraint={value!r} contains {bad!r}; a Slurm "
+            "constraint is printable ASCII without spaces"
+        )
+    return value
+
+
+#: The rule's choices for the prediction model, declared as string resources
+#: (comma-separated names; Sebastian, 2026-12-09): the wildcards that
+#: identify a run's input, the named inputs whose content hash is the code
+#: version, and the wildcards that split the code-version factor. They are
+#: read here only: they never become model features, and Snakemake does not
+#: schedule by string resources.
+INPUT_WILDCARDS_RESOURCE = "sls_input_wildcards"
+VERSION_INPUTS_RESOURCE = "sls_version_inputs"
+VERSION_FACTOR_BY_RESOURCE = "sls_version_factor_by"
+MODEL_RESOURCES = (
+    INPUT_WILDCARDS_RESOURCE,
+    VERSION_INPUTS_RESOURCE,
+    VERSION_FACTOR_BY_RESOURCE,
+)
+_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+@dataclass(frozen=True)
+class ModelResources:
+    """A job's ``sls_*`` resources, parsed (empty: not declared)."""
+
+    input_wildcards: tuple[str, ...] = ()
+    version_inputs: tuple[str, ...] = ()
+    version_factor_by: tuple[str, ...] = ()
+
+    def describe(self) -> str:
+        return (
+            ", ".join(
+                f'{name}="{",".join(names)}"'
+                for name, names in zip(
+                    MODEL_RESOURCES,
+                    (self.input_wildcards, self.version_inputs, self.version_factor_by),
+                    strict=True,
+                )
+                if names
+            )
+            or "none of them"
+        )
+
+
+def _names(resources: dict[str, Any], name: str) -> tuple[str, ...]:
+    value = resources.get(name)
+    if value is None or value == "":
+        return ()
+    if not isinstance(value, str):
+        raise ValueError(
+            f"its resource {name}={value!r} is not a string; write it as "
+            f'{name}="a,b" (quoted, comma-separated names)'
+        )
+    names = tuple(part.strip() for part in value.split(",") if part.strip())
+    for part in names:
+        if not _NAME_RE.match(part):
+            raise ValueError(
+                f"its resource {name}={value!r} names {part!r}, which is not "
+                "a wildcard or input name (comma-separated identifiers)"
+            )
+    if len(set(names)) != len(names):
+        raise ValueError(f"its resource {name}={value!r} names a value twice")
+    return names
+
+
+def model_resources(resources: dict[str, Any]) -> ModelResources:
+    """The job's ``sls_*`` resources. Raises ValueError for a value that is
+    not a comma-separated list of identifiers."""
+    return ModelResources(
+        input_wildcards=_names(resources, INPUT_WILDCARDS_RESOURCE),
+        version_inputs=_names(resources, VERSION_INPUTS_RESOURCE),
+        version_factor_by=_names(resources, VERSION_FACTOR_BY_RESOURCE),
+    )
+
+
 def unrepresentable_resources(resources: dict[str, Any]) -> str | None:
     """Why the declared runtime or memory cannot be written to the formats
     (memory beyond u64 bytes, a non-finite runtime), else None. Such a job
@@ -192,6 +292,10 @@ def unrepresentable_resources(resources: dict[str, Any]) -> str | None:
         )
     if cold.runtime_s is not None and not math.isfinite(cold.runtime_s):
         return f"its declared runtime is not finite ({cold.runtime_s})"
+    try:
+        slurm_constraint(resources)
+    except ValueError as e:
+        return str(e)
     return None
 
 
@@ -340,6 +444,9 @@ class Evaluator:
         self._conda: dict[str, tuple[str, str] | None] = {}
         self._fallback_rules: set[str] = set()
         self._resource_rules: set[str] = set()
+        #: The ``sls_*`` resources of each rule, from its first job: the
+        #: model is per rule, so every job of a rule must declare the same.
+        self._model_resources: dict[str, ModelResources] = {}
         self._bash = "/bin/bash"
 
     # --- entry point -------------------------------------------------------
@@ -413,9 +520,11 @@ class Evaluator:
             inputs=inputs,
             dirs=dirs,
         )
+        if refused is None:
+            declared, refused = self._rule_model_resources(rule, resources)
         if refused is not None:
-            return base
-        features = self._features(job, rule, threads, resources)
+            return _replace(base, refused=refused)
+        features = self._features(job, rule, threads, resources, declared)
         reason = self._fallback_reason(job)
         shellcmd = None if job.is_group() else job.shellcmd
         if reason is None and not shellcmd:
@@ -562,13 +671,37 @@ class Evaluator:
             )
         return reason
 
+    def _rule_model_resources(
+        self, rule: str, resources: dict[str, Any]
+    ) -> tuple[ModelResources, str | None]:
+        """The job's ``sls_*`` resources, and why the job is refused: a
+        value that does not parse, or one that differs from the first job of
+        its rule (the model is per rule; refused rather than guessed)."""
+        try:
+            declared = model_resources(resources)
+        except ValueError as e:
+            return ModelResources(), str(e)
+        first = self._model_resources.setdefault(rule, declared)
+        if declared != first:
+            return declared, (
+                f"its resources {declared.describe()} differ from those of the "
+                f"first job of rule {rule} ({first.describe()}); "
+                f"{', '.join(MODEL_RESOURCES)} must be the same for every job "
+                "of a rule (the prediction model is per rule)"
+            )
+        return declared, None
+
     def _features(
-        self, job: Any, rule: str, threads: int, resources: dict[str, Any]
+        self,
+        job: Any,
+        rule: str,
+        threads: int,
+        resources: dict[str, Any],
+        declared: ModelResources,
     ) -> Features:
-        settings = self.settings
         wildcards = [(k, str(v)) for k, v in _items(getattr(job, "wildcards", None))]
-        input_wc = settings.input_wildcards.get(rule, ())
-        factor_wc = settings.version_factor_by.get(rule)
+        input_wc = declared.input_wildcards
+        factor_wc = declared.version_factor_by
         lookup = dict(wildcards)
         input_key = (
             ",".join(f"{w}={lookup.get(w, '')}" for w in input_wc) if input_wc else None
@@ -581,7 +714,7 @@ class Evaluator:
         params = [] if job.is_group() else [(k, str(v)) for k, v in _items(job.params)]
         return Features(
             rule=rule,
-            version_hash=self._version_hash(job, rule),
+            version_hash=self._version_hash(job, rule, declared.version_inputs),
             # Set by the status thread (FirstSeen) before the job is added.
             version_first_seen=0.0,
             factor_group=factor_group,
@@ -590,20 +723,20 @@ class Evaluator:
             threads=threads,
             input_key=input_key,
             resources=cold_start_resources(resources),
+            constraint=slurm_constraint(resources),
         )
 
-    def _version_hash(self, job: Any, rule: str) -> str:
-        """``version_inputs[rule]``: the content hash of those named inputs;
+    def _version_hash(self, job: Any, rule: str, names: tuple[str, ...]) -> str:
+        """``sls_version_inputs``: the content hash of those named inputs;
         default: the shell template plus the conda env file (plan §5.2)."""
         h = hashlib.sha256()
-        names = self.settings.version_inputs.get(rule)
         if names:
             for name in names:
                 value = job.input.get(name) if hasattr(job.input, "get") else None
                 if value is None:
                     raise ValueError(
                         f"rule {rule} has no input named {name!r} "
-                        "(setting version_inputs)"
+                        f"(resource {VERSION_INPUTS_RESOURCE})"
                     )
                 files = (
                     [value] if isinstance(value, (str, os.PathLike)) else list(value)

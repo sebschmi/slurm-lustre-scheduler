@@ -158,7 +158,7 @@ Only then is the inbox drained.
   ```
   #!/bin/bash
   #SBATCH --cpus-per-task --mem --time        (time rounded up to whole minutes)
-  #SBATCH --constraint=<constraint, default "ukko&c">
+  #SBATCH --constraint=<the jobs' resource constraint; left out without one>
   #SBATCH --no-requeue
   #SBATCH --signal=B:USR1@<grace>             (grace default 300 s)
   #SBATCH --output=<dir>/slurm-%j.out
@@ -167,7 +167,7 @@ Only then is the inbox drained.
   ```
   With `exec`, the worker is the batch shell and receives `B:USR1`.
 - No `srun`, and no `/tmp` or `/dev/shm`.
-- The profile settings `slurm_extra`, `slurm-requeue`, `constraint`, `clusters` and `slurm_partition` are ignored, with one warning.
+- The profile settings `slurm_extra`, `slurm-requeue`, `clusters` and `slurm_partition` are ignored, with one warning. The resource `constraint` is used: jobs with different constraints are never packed together, and each worker gets its jobs' `--constraint` (2026-12-09; it replaced the setting `constraint`, default `ukko&c`).
 
 ## 2. Directories, run index, recovery
 **Plugin root:** `<workdir>/.snakemake/slurm-lustre/` (setting `state_dir`). It holds:
@@ -516,6 +516,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
 - **Params:** all other wildcards, plus params, plus threads.
 - `version_inputs[rule]` (file hash, cached by path/size/mtime). Default: a hash of the shell template plus the conda env file.
 - `version_factor_by[rule]`.
+- (2026-12-09: these three are the rule's string resources `sls_input_wildcards`, `sls_version_inputs`, `sls_version_factor_by`, no longer plugin settings; P13.)
 - The TSE example profile is in the docs.
 
 ### 5.3 History store

@@ -4,7 +4,7 @@ Snakemake's profile loader (``snakemake/profiles.py``) expands YAML mappings
 only for its own keys (``resources``, ``set-resources``, ...). A mapping given
 for a plugin key is silently dropped, a YAML null is dropped too, and an empty
 string is replaced by the profile directory's path (it "exists in the profile
-dir"). For this plugin that would silently lose per-rule settings, so at
+dir"). For this plugin that would silently lose list settings, so at
 start-up the plugin reads the profiles Snakemake used and reports such values.
 
 This is best effort: it re-resolves the profiles the way ``snakemake.cli``
@@ -43,7 +43,7 @@ def _problem(key: str, value: Any) -> str | None:
     if isinstance(value, dict):
         return (
             f"{key} is a YAML mapping, which Snakemake ignores for plugin "
-            "settings; write it as one quoted string such as 'rule:a,b;rule2:c'"
+            "settings; write it as one quoted string such as 'a,b'"
         )
     if value is None:
         return (

@@ -27,15 +27,18 @@ All settings with their defaults and meaning: [docs/user-guide.md](docs/user-gui
 
 `snakemake --executor slurm-lustre --help` lists every plugin setting (`--slurm-lustre-<name>`, or `slurm-lustre-<name>` in a profile). Memory settings are in GiB/MiB.
 
-Per-rule settings are **one string** in the form `rule:name,name;rule2:name`, and list settings are comma-separated. In a profile, write them as quoted strings, and write an empty value as `none`:
+A profile only sets defaults. What is specific to a rule goes into the rule's own `resources:` (strings, comma-separated names; see [Resources a rule declares](docs/user-guide.md#resources-a-rule-declares)):
 
-```yaml
-executor: slurm-lustre
-rerun-incomplete: true
-slurm-lustre-input-wildcards: "tsalign:pair_a,pair_b;fpa_scan:pair_a,pair_b"
-slurm-lustre-version-factor-by: "tsalign:alignment_method"
-slurm-lustre-version-inputs: none
+```python
+rule tsalign:
+    resources:
+        constraint="ukko&c",                       # Slurm --constraint of its worker
+        sls_input_wildcards="pair_a,pair_b",       # what identifies a run's input
+        sls_version_inputs="binary",               # the code version: hash of input `binary`
+        sls_version_factor_by="alignment_method",  # splits the code-version factor
 ```
+
+List settings (`slurm-lustre-fatal-pending-reasons`) are comma-separated strings; in a profile, write them quoted, and an empty value as `none`.
 
 Snakemake's profile loader silently drops a YAML mapping or an empty (null) value given for a plugin setting, and turns an empty string into the profile directory's path. As a best-effort check, the plugin re-reads the profiles Snakemake used (`--profile`, `$SNAKEMAKE_PROFILE`, the workflow profile) and stops with an error if it finds such a value, unless the same setting is also given on the command line or in a later profile. The check may miss unusual setups (for example Snakemake called through its Python API), so always use the string form.
 

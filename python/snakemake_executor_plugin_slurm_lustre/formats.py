@@ -317,6 +317,18 @@ def _no_nul(name: str, value: str) -> None:
         raise ValueError(f"{name} must not contain NUL bytes")
 
 
+def _constraint(name: str, value: str) -> None:
+    """A Slurm ``--constraint``: not empty, printable ASCII without spaces
+    (one ``#SBATCH`` option, one command-line argument)."""
+    _nonempty(name, value)
+    for c in value:
+        if not ("!" <= c <= "~"):
+            raise ValueError(
+                f"{name} {value!r} contains {c!r}; a constraint is printable "
+                "ASCII without spaces"
+            )
+
+
 def _path(name: str, value: str) -> None:
     _nonempty(name, value)
     _no_nul(name, value)
@@ -916,6 +928,7 @@ class TaskPaths(_Record):
     input_key: str | None = None
     attempt: U32
     threads: U32
+    constraint: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -954,6 +967,8 @@ class WorkerTasks(_Record):
                     raise ValueError("attempt must be >= 1")
                 if task.threads == 0:
                     raise ValueError("threads must be >= 1")
+                if task.constraint is not None:
+                    _constraint("constraint", task.constraint)
             except ValueError as e:
                 raise ValueError(f"task {task.task_id}: {e}") from None
 
@@ -992,6 +1007,7 @@ class HistoryRecord(_Record):
     mem_limit_bytes: U64
     slurm_job_id: SlurmJobId | None = None
     host: str
+    constraint: str | None = None
 
     def key(self) -> tuple[RunId, WorkerName, TaskId]:
         return (self.run_id, self.worker, self.task_id)
@@ -1015,6 +1031,8 @@ class HistoryRecord(_Record):
         _seconds("overhead_s", self.overhead_s)
         _positive_seconds("time_limit_s", self.time_limit_s)
         _nonempty("host", self.host)
+        if self.constraint is not None:
+            _constraint("constraint", self.constraint)
 
 
 def dedup_history(records: Iterable[HistoryRecord]) -> list[HistoryRecord]:
@@ -1128,6 +1146,8 @@ class Features(_Record):
     threads: U32
     input_key: str | None = None
     resources: ColdStartResources
+    #: The Slurm ``--constraint`` (the ``constraint`` resource); None: none.
+    constraint: str | None = None
 
     def validate(self) -> None:
         _nonempty("rule", self.rule)
@@ -1139,6 +1159,8 @@ class Features(_Record):
             raise ValueError("threads must be >= 1")
         if self.resources.runtime_s is not None:
             _positive_seconds("resources.runtime_s", self.resources.runtime_s)
+        if self.constraint is not None:
+            _constraint("constraint", self.constraint)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1190,6 +1212,30 @@ class PlanTask(_Record):
 class WorkerShape(_Record):
     cores: U32
     mem_bytes: U64
+
+
+@dataclass(frozen=True, kw_only=True)
+class Pool(_Record):
+    """The worker memory caps of the tasks of one Slurm constraint."""
+
+    constraint: str
+    max_worker_mem_bytes: U64
+    max_worker_overhead_bytes: U64
+    shapes: list[WorkerShape]
+
+    def validate(self) -> None:
+        _constraint("constraint", self.constraint)
+        if not self.shapes:
+            raise ValueError("at least one worker shape")
+        for shape in self.shapes:
+            if shape.cores == 0:
+                raise ValueError("shape cores must be >= 1")
+            if shape.mem_bytes > self.max_worker_mem_bytes:
+                raise ValueError(
+                    f"shape memory {shape.mem_bytes} exceeds max_worker_mem_bytes"
+                )
+            _whole_mib("shapes.mem_bytes", shape.mem_bytes)
+        _whole_mib("max_worker_mem_bytes", self.max_worker_mem_bytes)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -1346,6 +1392,8 @@ class PackedWorker(_Record):
     walltime_s: float
     reason: PackReason
     tasks: list[PackedTask]
+    #: The Slurm ``--constraint`` of all its tasks; None: none.
+    constraint: str | None = None
 
     def validate(self) -> None:
         if (
@@ -1379,6 +1427,8 @@ class PackedWorker(_Record):
                 )
         _unique("task_id", (t.task_id for t in self.tasks))
         _unique("order", (t.order for t in self.tasks))
+        if self.constraint is not None:
+            _constraint("constraint", self.constraint)
 
 
 def _validate_predictions(predictions: Iterable[TaskPrediction]) -> None:
@@ -1627,6 +1677,20 @@ class ObserveRequest(_Request):
 
 
 @dataclass(frozen=True, kw_only=True)
+class PoolsRequest(_Request):
+    """The worker memory caps per constraint; a pool replaces an earlier
+    one of the same constraint."""
+
+    TAG = "pools"
+    pools: list[Pool]
+
+    def validate(self) -> None:
+        for pool in self.pools:
+            pool.validate()
+        _unique("constraint", (p.constraint for p in self.pools))
+
+
+@dataclass(frozen=True, kw_only=True)
 class CalibrationRequest(_Request):
     TAG = "calibration"
     groups: list[CalibrationGroup]
@@ -1728,6 +1792,7 @@ PlanRequest = Union[  # noqa: UP007
     RemoveRequest,
     UnblockRequest,
     ObserveRequest,
+    PoolsRequest,
     CalibrationRequest,
     PackRequest,
     SubmittedRequest,

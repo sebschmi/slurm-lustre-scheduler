@@ -177,7 +177,11 @@ pub struct PoolSizes {
 /// The held set.
 #[derive(Clone, Debug)]
 pub struct Planner {
+    /// The packing settings of tasks without a constraint, or of a
+    /// constraint without a pool.
     pub pack: PackConfig,
+    /// The packing settings per Slurm constraint (`pools`).
+    pools: BTreeMap<String, PackConfig>,
     pub hold: HoldConfig,
     tasks: BTreeMap<TaskId, Held>,
     groups: BTreeMap<GroupKey, Group>,
@@ -243,6 +247,7 @@ impl Planner {
     pub fn new(settings: &PlanSettings) -> Self {
         Planner {
             pack: PackConfig::from(settings),
+            pools: BTreeMap::new(),
             hold: HoldConfig::from(settings),
             tasks: BTreeMap::new(),
             groups: BTreeMap::new(),
@@ -253,6 +258,22 @@ impl Planner {
 
     pub fn len(&self) -> usize {
         self.tasks.len()
+    }
+
+    /// `pools`: the packing settings of the tasks with this constraint.
+    pub fn set_pool(&mut self, constraint: &str, config: PackConfig) {
+        self.pools.insert(constraint.to_owned(), config);
+    }
+
+    /// The packing settings of a task with this constraint.
+    pub fn config(&self, constraint: Option<&str>) -> &PackConfig {
+        constraint
+            .and_then(|c| self.pools.get(c))
+            .unwrap_or(&self.pack)
+    }
+
+    fn config_of(&self, id: &TaskId) -> &PackConfig {
+        self.config(self.tasks[id].task.features.constraint.as_deref())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -504,6 +525,11 @@ impl Planner {
     }
 
     fn worker(&self, planned: Planned, ids: &[&TaskId], reason: PackReason) -> PackedWorker {
+        // All tasks of a worker have the same constraint (`pack_pool`).
+        let constraint = planned
+            .tasks
+            .first()
+            .and_then(|&i| self.tasks[ids[i]].task.features.constraint.clone());
         let tasks = planned
             .tasks
             .iter()
@@ -529,15 +555,46 @@ impl Planner {
             walltime_s: planned.walltime_s,
             reason,
             tasks,
+            constraint,
         }
     }
 
     /// Packs `ids` (shell tasks into normal workers, fallback tasks into
-    /// their own or sequential batches). Returns each worker with its task
-    /// ids in admission order (its `tasks` are then 0..n).
+    /// their own or sequential batches); tasks with different constraints
+    /// never share a worker, and each constraint is packed with its pool's
+    /// settings. Returns each worker with its task ids in admission order
+    /// (its `tasks` are then 0..n).
     fn pack_pool<'a>(
         &self,
         ids: &[&'a TaskId],
+        shell_cores: Cores,
+        fallback_per_worker: usize,
+    ) -> Vec<(Planned, Vec<&'a TaskId>)> {
+        let constraint = |id: &TaskId| self.tasks[id].task.features.constraint.as_deref();
+        let Some(first) = ids.first() else {
+            return Vec::new();
+        };
+        let first = constraint(first);
+        if ids.iter().all(|id| constraint(id) == first) {
+            return self.pack_constraint(ids, self.config(first), shell_cores, fallback_per_worker);
+        }
+        let mut by_constraint: BTreeMap<Option<&str>, Vec<&'a TaskId>> = BTreeMap::new();
+        for &id in ids {
+            by_constraint.entry(constraint(id)).or_default().push(id);
+        }
+        by_constraint
+            .into_iter()
+            .flat_map(|(c, group)| {
+                self.pack_constraint(&group, self.config(c), shell_cores, fallback_per_worker)
+            })
+            .collect()
+    }
+
+    /// [`Planner::pack_pool`] for tasks of one constraint.
+    fn pack_constraint<'a>(
+        &self,
+        ids: &[&'a TaskId],
+        cfg: &PackConfig,
         shell_cores: Cores,
         fallback_per_worker: usize,
     ) -> Vec<(Planned, Vec<&'a TaskId>)> {
@@ -555,8 +612,8 @@ impl Planner {
                 .iter()
                 .map(|id| Self::item(&self.tasks[*id]))
                 .collect();
-            let max = self.pack.max_tasks_per_worker;
-            let planned = self.pack.pack(&items, shell_cores, max);
+            let max = cfg.max_tasks_per_worker;
+            let planned = cfg.pack(&items, shell_cores, max);
             for w in planned {
                 out.push(split(w, &shell));
             }
@@ -575,7 +632,7 @@ impl Planner {
                     .iter()
                     .map(|id| Self::item(&self.tasks[*id]))
                     .collect();
-                let planned = self.pack.pack(&items, Cores::Largest, fallback_per_worker);
+                let planned = cfg.pack(&items, Cores::Largest, fallback_per_worker);
                 for w in planned {
                     out.push(split(w, &group));
                 }
@@ -995,14 +1052,18 @@ impl Planner {
         let long = oldest_of(packable_aged(Class::Long), slots);
         pool_sizes.long = long.len();
         for (_, id) in long {
-            let w = self.pack.single(&Self::item(&self.tasks[id]), false);
+            let w = self
+                .config_of(id)
+                .single(&Self::item(&self.tasks[id]), false);
             workers.push(self.worker(w, &[id], PackReason::LongRun));
             full.push(true);
         }
         let own = oldest_of(packable_aged(Class::Own), slots);
         pool_sizes.own = own.len();
         for (_, id) in own {
-            let w = self.pack.single(&Self::item(&self.tasks[id]), true);
+            let w = self
+                .config_of(id)
+                .single(&Self::item(&self.tasks[id]), true);
             workers.push(self.worker(w, &[id], PackReason::LongRun));
             full.push(true);
         }

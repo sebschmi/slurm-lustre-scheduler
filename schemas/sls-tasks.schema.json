@@ -60,6 +60,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "constraint": {
+          "description": "The Slurm `--constraint` (as in `HistoryRecord`); absent: none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "factor_group": {
           "type": [
             "string",

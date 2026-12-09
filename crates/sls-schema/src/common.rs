@@ -780,6 +780,19 @@ pub(crate) fn check_nonempty(name: &str, value: &str) -> Result<(), String> {
     }
 }
 
+/// A Slurm `--constraint` (the `constraint` resource): not empty, and
+/// printable ASCII without spaces, so that it stays one `#SBATCH` option
+/// and one command-line argument.
+pub(crate) fn check_constraint(name: &str, value: &str) -> Result<(), String> {
+    check_nonempty(name, value)?;
+    match value.chars().find(|c| !c.is_ascii_graphic()) {
+        Some(c) => Err(format!(
+            "{name} {value:?} contains {c:?}; a constraint is printable ASCII without spaces"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Strings passed to `exec`, used as paths or environment entries cannot
 /// contain NUL bytes.
 pub(crate) fn check_no_nul(name: &str, value: &str) -> Result<(), String> {

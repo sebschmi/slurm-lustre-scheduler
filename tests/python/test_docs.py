@@ -39,7 +39,8 @@ TSE_RULES = (
 )
 
 #: The local rules of template-switch-experiments (``localrules:`` in its
-#: Snakefile at commit b1b60c8): the profile caps each with ``local_slots``.
+#: Snakefile at commit b1b60c8): each declares ``local_slots=1`` in TSE's
+#: Snakefile, under the profile's global ``local_slots=2``.
 TSE_LOCAL_RULES = (
     "report_all",
     "report_ari_email",
@@ -157,11 +158,11 @@ def test_tse_profile_plugin_settings_are_valid() -> None:
         name = key[len(PREFIX) :].replace("-", "_")
         assert name in known, key
         values[name] = value
-    assert {"input_wildcards", "version_inputs", "version_factor_by"} <= set(values)
-    parsed = parse_settings(ExecutorSettings(**values))
-    parsed.check_rule_names(TSE_RULES)
-    assert parsed.version_factor_by == {"tsalign": ("alignment_method",)}
-    assert parsed.input_wildcards["tsalign"] == ("test_sequence_name", "length", "seed")
+    parse_settings(ExecutorSettings(**values))
+    # Only defaults: rule-specific choices are in TSE's Snakefile.
+    for key in ("set-resources", "slurm-lustre-input-wildcards"):
+        assert key not in profile
+    assert not any(str(r).startswith("sls_") for r in profile["default-resources"])
 
 
 RERUN_WARNING = "slurm-lustre: --rerun-incomplete is not set"
@@ -232,18 +233,22 @@ def test_rerun_incomplete_warning_without_the_key(
 
 
 def test_tse_profile_caps_every_local_rule() -> None:
-    """P8R3-1: every TSE local rule takes one of the login node's
-    ``local_slots``, and no remote rule does (it would be throttled)."""
+    """P8R3-1: the login node has 2 ``local_slots``; every TSE local rule
+    takes one in its own ``resources:`` in TSE's Snakefile. The profile only
+    sets defaults (Sebastian, 2026-12-09): no ``set-resources``."""
     profile = load_profile()
     # local-cores: the fork's cap (stock 9.27 ignores it); local_slots: stock's.
     assert profile["local-cores"] == 2
     assert profile["resources"] == ["local_slots=2"]
-    capped = {}
-    for entry in profile["set-resources"]:
-        rule, _, value = entry.partition(":")
-        capped[rule] = value
-    assert capped == {r: "local_slots=1" for r in TSE_LOCAL_RULES}
-    assert not set(capped) & set(TSE_RULES)
+    assert "set-resources" not in profile
+
+
+def test_tse_profile_default_constraint() -> None:
+    """The default Slurm constraint of TSE's jobs is ``c`` (a Python string
+    expression, as Snakemake evaluates resources); the benchmarked rules
+    declare ``ukko&c`` themselves."""
+    profile = load_profile()
+    assert 'constraint="c"' in profile["default-resources"]
 
 
 LOCAL_RULE = "tsalign_statistics_files"
@@ -260,6 +265,8 @@ def max_concurrent_local_jobs(tmp_path: Path, fake_binary: Path, profile: Path) 
         'rule all:\n    input: expand("o/{i}.txt", i=range(6))\n'
         f"rule {LOCAL_RULE}:\n"
         '    output: "o/{i}.txt"\n'
+        # As in TSE's Snakefile: each local rule takes one slot.
+        "    resources: local_slots=1\n"
         '    shell: "date +%s.%N > {output}; sleep 1; date +%s.%N >> {output}"\n'
         # TSE's remote rule names, which the profile's settings name (unused).
         + "".join(

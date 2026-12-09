@@ -12,7 +12,6 @@ from snakemake_interface_executor_plugins.registry import ExecutorPluginRegistry
 from snakemake_executor_plugin_slurm_lustre.executor import effective_status_interval
 from snakemake_executor_plugin_slurm_lustre.settings import (
     ExecutorSettings,
-    parse_rule_map,
     parse_settings,
 )
 
@@ -31,7 +30,6 @@ PLAN_DEFAULTS = {
     "max_cycle_error_time": 1800,
     "fatal_pending_reasons": "BadConstraints,PartitionConfig,QOSMax*PerJob*",
     "fatal_pending_min_s": 300,
-    "constraint": "ukko&c",
     "signal_grace": 300,
     "term_lead": 45,
     "mem_watchdog_interval": 0.5,
@@ -57,9 +55,6 @@ PLAN_DEFAULTS = {
     "time_quantile": 0.99,
     "mem_quantile": 0.8,
     "cold_start_runtime": 3600,
-    "input_wildcards": None,
-    "version_inputs": None,
-    "version_factor_by": None,
     "max_limit_retries": 5,
     "max_interruptions": 3,
 }
@@ -149,63 +144,15 @@ def test_answered_questions_state_their_decision() -> None:
 
 
 def test_defaults_are_valid() -> None:
-    parsed = parse_settings(ExecutorSettings())
-    assert parsed.input_wildcards == {}
-    assert parsed.version_inputs == {}
-    assert parsed.version_factor_by == {}
-
-
-def test_parse_rule_map() -> None:
-    assert parse_rule_map(None, "x") == {}
-    assert parse_rule_map("", "x") == {}
-    assert parse_rule_map(
-        " tsalign : seed_a, seed_b ; fpa_scan:seed_a,seed_b;empty:;", "x"
-    ) == {
-        "tsalign": ("seed_a", "seed_b"),
-        "fpa_scan": ("seed_a", "seed_b"),
-        "empty": (),
-    }
+    parse_settings(ExecutorSettings())
 
 
 @pytest.mark.parametrize(
-    "value",
-    [
-        "tsalign",
-        "tsalign:a;tsalign:b",
-        "tsalign:a,a",
-        "tsalign:a b",
-        "tsalign:a-b",
-        "ts align:a",
-        ":a",
-    ],
+    "removed", ["input_wildcards", "version_inputs", "version_factor_by", "constraint"]
 )
-def test_parse_rule_map_rejects(value: str) -> None:
-    with pytest.raises(WorkflowError, match="input_wildcards"):
-        parse_rule_map(value, "input_wildcards")
-
-
-def test_rule_names_need_not_be_identifiers() -> None:
-    # Snakemake names unnamed rules 1, 2, ...; `name:` accepts any string.
-    assert parse_rule_map("1:a;ts-align:b;rule.x:c", "x") == {
-        "1": ("a",),
-        "ts-align": ("b",),
-        "rule.x": ("c",),
-    }
-    # Wildcard and input names stay identifiers.
-    with pytest.raises(WorkflowError, match="expected a Python identifier"):
-        parse_rule_map("1:a-b", "x")
-
-
-def test_parse_settings_parses_rule_maps() -> None:
-    settings = ExecutorSettings(
-        input_wildcards="tsalign:a,b",
-        version_inputs="tsalign:binary",
-        version_factor_by="tsalign:alignment_method",
-    )
-    parsed = parse_settings(settings)
-    assert parsed.input_wildcards == {"tsalign": ("a", "b")}
-    assert parsed.version_inputs == {"tsalign": ("binary",)}
-    assert parsed.version_factor_by == {"tsalign": ("alignment_method",)}
+def test_per_rule_settings_are_gone(removed: str) -> None:
+    """Rule-specific choices are the rules' resources now (2026-12-09)."""
+    assert removed not in {f.name for f in fields(ExecutorSettings)}
 
 
 @pytest.mark.parametrize(
@@ -317,8 +264,8 @@ def test_cli_arguments_round_trip() -> None:
             "1.5",
             "--slurm-lustre-keep-worker-dirs",
             "always",
-            "--slurm-lustre-input-wildcards",
-            "tsalign:a,b",
+            "--slurm-lustre-fatal-pending-reasons",
+            "BadConstraints,X*",
             "--slurm-lustre-binary",
             "/opt/bin/slurm-lustre-scheduler",
         ]
@@ -330,7 +277,7 @@ def test_cli_arguments_round_trip() -> None:
     assert settings.keep_worker_dirs == "always"
     assert settings.binary is not None
     assert str(settings.binary) == "/opt/bin/slurm-lustre-scheduler"
-    assert parse_settings(settings).input_wildcards == {"tsalign": ("a", "b")}
+    assert parse_settings(settings).fatal_pending_reasons == ("BadConstraints", "X*")
     # Unset options keep their defaults.
     assert settings.max_walltime == 41400
 
@@ -344,19 +291,6 @@ def test_cross_checks_accept_the_boundaries() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    "setting",
-    ["input_wildcards", "version_inputs", "version_factor_by"],
-)
-def test_none_sentinel_means_empty(setting: str) -> None:
-    changes: dict[str, Any] = {setting: "none"}
-    parsed = parse_settings(replace(ExecutorSettings(), **changes))
-    assert not getattr(parsed, setting)
-    changes = {setting: " none "}
-    parsed = parse_settings(replace(ExecutorSettings(), **changes))
-    assert not getattr(parsed, setting)
-
-
 def test_none_sentinel_for_fatal_pending_reasons() -> None:
     parsed = parse_settings(ExecutorSettings(fatal_pending_reasons="none"))
     assert parsed.fatal_pending_reasons == ()
@@ -365,23 +299,7 @@ def test_none_sentinel_for_fatal_pending_reasons() -> None:
 def test_profile_directory_path_gives_a_hint() -> None:
     # Snakemake turns "" in a profile into the profile directory's path.
     with pytest.raises(WorkflowError, match="an empty value as none"):
-        parse_settings(ExecutorSettings(input_wildcards="/home/user/profile"))
-
-
-def test_rule_names_are_checked_against_the_workflow() -> None:
-    parsed = parse_settings(
-        ExecutorSettings(
-            input_wildcards="tsalign:a",
-            version_inputs="build:binary",
-            version_factor_by="tsalign:m",
-        )
-    )
-    parsed.check_rule_names(["tsalign", "build", "other"])
-    with pytest.raises(WorkflowError) as excinfo:
-        parsed.check_rule_names(["tsalign"])
-    message = str(excinfo.value)
-    assert "version_inputs: build" in message
-    assert "input_wildcards" not in message
+        parse_settings(ExecutorSettings(fatal_pending_reasons="/home/user/profile"))
 
 
 @pytest.mark.parametrize("value", [0, -1, 100_001, 2**32])
