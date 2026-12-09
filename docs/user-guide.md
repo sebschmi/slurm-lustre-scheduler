@@ -86,7 +86,14 @@ The profile settings `slurm_extra`, `slurm-requeue`, `clusters` and `slurm_parti
 | `threads` | Cores of the run (workers admit runs by their threads). |
 | `runtime` (minutes), `mem_mb` / `mem_mib` | The cold start: the first time and memory kill limits of a rule without history (the plugin learns the real ones). |
 | `constraint` | The Slurm `--constraint` of the worker that runs the job, e.g. `constraint="ukko&c"` (the same resource as in the stock Slurm plugin). Jobs with different constraints never share a worker (nor a fallback, long-run or calibration job); a job without it gets no `--constraint` (Slurm's default). A worker's memory is capped by the largest node that satisfies its constraint (see [Limits](#limits)). The history records each run's constraint. |
+| `sls_input_wildcards` | The wildcards that identify a run's **input**, comma-separated (e.g. `"test_sequence_name,length,seed"`): the model's input effect. Absent: no input part. |
+| `sls_version_inputs` | The named inputs whose file content hash is the rule's **code version** (e.g. `"binary"`). Absent: a hash of the shell template and the conda env file. |
+| `sls_version_factor_by` | The wildcards that split the code-version factor (e.g. `"alignment_method"`: a new version changes runtimes differently per method). Absent: one factor per version. |
 | `local_slots` (or any other) | Snakemake's own resources; the plugin ignores them. |
+
+The three `sls_*` resources replace the former per-rule settings `slurm-lustre-input-wildcards`, `-version-inputs` and `-version-factor-by` (removed 2026-12-09; a profile that still sets them fails with Snakemake's "unrecognized arguments"). They are strings of comma-separated names (wildcard or input names: Python identifiers), quoted in a rule: `resources: sls_input_wildcards="seed,length"`. They configure the model; they are never model features themselves, and Snakemake does not schedule by string resources (they take no part in `--resources` limits). The model is per rule, so **every job of a rule must declare the same values**: a job whose `sls_*` resources differ from the first job of its rule is refused with an error that names both (so a callable that varies per job is caught at once, not mixed into the history). A profile could give defaults through `default-resources`, but a default that does not fit a rule (e.g. a `sls_version_inputs` input the rule lacks) fails that rule's jobs, so declaring them in the rules is clearer. Adding or changing resources does not make Snakemake rerun existing outputs (resources are no rerun trigger).
+
+Choosing them: a run's **parameters** are its wildcards (except the input wildcards), its params and its threads. The **input** should name what makes one input harder than another (for an aligner: the sequence pair). The **version** must change whenever the program changes: if the binary is an input of the rule, name it in `sls_version_inputs`.
 
 `constraint` is a string resource. In a rule the value is Python, so quote it: `resources: constraint="ukko&c"`. In a profile (`default-resources`, `set-resources`) Snakemake evaluates the value and keeps the plain text when that fails, so `- constraint="c"` and `- constraint=c` both give `c` (checked with Snakemake 9.27.2+sls1; the TSE profile writes the quotes). A value that is not a string (e.g. `constraint=3`), or that has spaces or non-ASCII characters, refuses the job with a message. Set a default in the profile's `default-resources` and override it in the rules that need other nodes: the TSE profile sets `constraint="c"` (no GPU nodes), and TSE's benchmarked rules declare `constraint="ukko&c"` (identical ukko nodes, so measured runtimes stay comparable).
 
@@ -96,7 +103,7 @@ The constraint is not a factor of the prediction model: a rule normally has one 
 
 Every setting is a command-line option `--slurm-lustre-<name>` and a profile key `slurm-lustre-<name>` (`snakemake --executor slurm-lustre --help` prints the same list). Durations are in seconds, memory in GiB/MiB as the name says.
 
-**Per-rule settings** are one string `rule:name,name;rule2:name`; list settings are comma-separated. In a profile write them as **quoted strings**, and an empty value as `none`: Snakemake's profile loader silently drops a YAML mapping or an empty (null) value for a plugin key and turns an empty string into the profile directory's path. The plugin re-reads the profiles Snakemake used and stops with an error when it finds such a value (best effort). Rule names must exist in the workflow.
+There are no per-rule settings: what is specific to a rule is declared in the rule (see [Resources a rule declares](#resources-a-rule-declares)). List settings are comma-separated. In a profile write them as **quoted strings**, and an empty value as `none`: Snakemake's profile loader silently drops a YAML mapping or an empty (null) value for a plugin key and turns an empty string into the profile directory's path. The plugin re-reads the profiles Snakemake used and stops with an error when it finds such a value (best effort).
 
 ### Files, binary and recovery
 
@@ -157,13 +164,8 @@ Every setting is a command-line option `--slurm-lustre-<name>` and a profile key
 | `slurm-lustre-time-quantile` | `0.99` | Quantile of the predicted runtime used as the time kill limit. |
 | `slurm-lustre-mem-quantile` | `0.8` | Quantile of the predicted peak memory used as the memory kill limit. |
 | `slurm-lustre-cold-start-runtime` | `3600` | Time kill limit of a rule without history and without a declared `runtime`. |
-| `slurm-lustre-input-wildcards` | `none` | Per rule, the wildcards that identify a run's input (`rule:wc1,wc2;…`). Unset: no input part in the model. |
-| `slurm-lustre-version-inputs` | `none` | Per rule, the named inputs whose content hash is the code version (`rule:binary;…`). Unset: a hash of the shell template and the conda env file. |
-| `slurm-lustre-version-factor-by` | `none` | Per rule, the wildcards that split the code-version factor (`rule:wc;…`). Unset: one factor per rule. |
 | `slurm-lustre-max-limit-retries` | `5` | Limit hits of a job after which it is reported as an error. |
 | `slurm-lustre-max-interruptions` | `3` | Interruptions (walltime, preemption, node failure) of a job after which it is an error; after 2 it gets its own worker. |
-
-Choosing the per-rule settings: a run's **parameters** are its wildcards (except the input wildcards), its params and its threads. The **input** should name what makes one input harder than another (for an aligner: the sequence pair). The **version** must change whenever the program changes: if the binary is an input of the rule, name it in `version_inputs`.
 
 ## Directory layout on Lustre
 
@@ -269,9 +271,6 @@ scheduler-subsample: 4000
 config: "datadir=/home/sebschmi/git/tsalign/data"
 shadow-prefix: "/home/sebschmi/git/tsalign/shadow"
 
-slurm-lustre-input-wildcards: "tsalign:test_sequence_name,length,seed;fpa_scan:test_sequence_name,length,seed;tsverify:test_sequence_name,length,seed;tsshow:test_sequence_name,length,seed"
-slurm-lustre-version-inputs: "tsalign:binary;tsalign_preprocess:binary;fpa_scan:binary;tsverify:binary;tsshow:binary;generate_sequence_pair:binary"
-slurm-lustre-version-factor-by: "tsalign:alignment_method"
 slurm-lustre-max-workers: 150
 slurm-lustre-hold-time: 30
 slurm-lustre-target-worker-time: 3600
@@ -285,12 +284,12 @@ Compared with TSE's own turso profile (`config/turso/config.v8+.yaml`):
 
 - **Dropped:** `default-resources` entries `clusters`, `slurm_partition`, `slurm_extra` (`--signal=SIGINT@300`), and `slurm-requeue: true`. The plugin ignores them; workers always get `--no-requeue` and their own signal.
 - **`constraint`:** the default is `constraint="c"` (`default-resources`); the benchmarked rules (`tsalign`, `tsalign_preprocess`, `fpa_scan`: their runtime and memory are measured) declare `constraint="ukko&c"` in their `resources:` in TSE's Snakefile.
-- **Only defaults in the profile** (Sebastian, 2026-12-09): what is specific to a rule is written in the rule in TSE's Snakefile (`constraint`, `local_slots`), not in `set-resources`. The per-rule `slurm-lustre-*` settings (input wildcards, version inputs, version factor) are still per-rule strings in the profile; how a rule could declare them itself is not decided yet.
+- **Only defaults in the profile** (Sebastian, 2026-12-09): what is specific to a rule is written in the rule in TSE's Snakefile (`constraint`, `local_slots`, `sls_input_wildcards`, `sls_version_inputs`, `sls_version_factor_by`), not in `set-resources` or per-rule plugin settings.
 - **`jobs: 200` → 10000000, and `slurm-lustre-max-workers: 150`** (P10), with `max-jobs-per-timespan` raised: Snakemake hands over every ready job (it never reaches `jobs`, so its loop never spins at the limit), and the plugin caps its Slurm jobs at 150 (turso's 16 ukko nodes hold 128 default workers of 16 cores; 150 keeps ~20 % queued so that a freed node is filled at once, and stays below the 200 Slurm jobs that TSE's `jobs: 200` allowed with one Slurm job per job). TSE's `jobs: 200` also capped the local jobs, which the `local_slots` resource now does.
 - **`scheduler-subsample: 4000` added** (TSE's profile already uses `scheduler: "greedy"`): bounds the greedy selector's cost per hand-over cycle (see [Running a workflow](#running-a-workflow)).
 - **`local-cores: 8` → `local-cores: 2`, plus `resources: local_slots=2`**, with each of TSE's 24 local rules declaring `local_slots=1` in its `resources:` in the Snakefile: at most 2 local jobs at a time on the login node (4 cores and 31 GB, shared with Snakemake and `plan --serve`), with the fork through `local-cores`, with stock 9.27 (which ignores `local-cores`) through `local_slots`. Measured with stock 9.27.1 and with the fork: 6 local jobs of 1 s run 2 at a time with the profile and all at once without both caps; `local-cores` alone caps them only with the fork (`test_tse_profile_caps_local_jobs`).
 - **`latency-wait: 60` → 30** (see above); **`printshellcmds`** off (one line per job in the main process's log; turn it on for debugging).
-- **Per-rule settings:** the input of a tsalign or fpa run is its test sequence pair (`test_sequence_name`, `length`, `seed`); the code version is the hash of the `binary` input (TSE rebuilds the binaries as rule outputs); the version factor of tsalign is split by `alignment_method`, as in the prediction evaluation.
+- **The model's choices, in TSE's rules:** the input of a `tsalign`, `fpa_scan`, `tsverify` or `tsshow` run is its test sequence pair (`sls_input_wildcards="test_sequence_name,length,seed"`); the code version of `tsalign`, `tsalign_preprocess`, `fpa_scan`, `tsverify`, `tsshow` and `generate_sequence_pair` is the hash of their `binary` input (`sls_version_inputs="binary"`; TSE rebuilds the binaries as rule outputs); the version factor of `tsalign` is split by `alignment_method` (`sls_version_factor_by`), as in the prediction evaluation.
 - **Changes TSE needed (recommendations for TSE; this repository does not change it; both are done):**
   - **`compare_ts` (Q6): done** (TSE 824a316): it is now a local rule (7,513 jobs; before, as a `run:` rule, each job would have been its own Slurm job with an inner Snakemake). It declares `local_slots=1` like TSE's other local rules, so its jobs share the 2 local slots on the login node.
   - **`tsverify`: done** (TSE 7e6dd78): it now writes its marker into a directory of its own (`…/verify/verified.marker`); a check of the full TSE DAG (TSE 1bc9710) found no unordered conflicting pair of remote jobs. The problem it had: it wrote `verified.marker` into the tsalign leaf directory X, while `tsshow` (remote, unordered with it) reads `statistics-raw.toml` from the same X, and the `tsverify` jobs of the other three strategy variants read `statistics.toml` from the ground-truth leaf G (anti-diagonal/none/none), into which G's own `tsverify` writes. These are read–write conflicts, so the plugin serializes these jobs: each such pair costs a full worker round trip. Fix (Sebastian's decision): make `tsverify` a local rule (it only compares two small files; then it also declares `local_slots=1`, and its jobs share the 2 local slots), or let it write its marker into a directory of its own (e.g. `…/verify/verified.marker`, with the parent created by the plugin).

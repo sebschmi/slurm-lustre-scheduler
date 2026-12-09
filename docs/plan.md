@@ -516,6 +516,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
 - **Params:** all other wildcards, plus params, plus threads.
 - `version_inputs[rule]` (file hash, cached by path/size/mtime). Default: a hash of the shell template plus the conda env file.
 - `version_factor_by[rule]`.
+- (2026-12-09: these three are the rule's string resources `sls_input_wildcards`, `sls_version_inputs`, `sls_version_factor_by`, no longer plugin settings; P13.)
 - The TSE example profile is in the docs.
 
 ### 5.3 History store

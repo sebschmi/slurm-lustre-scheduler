@@ -166,7 +166,6 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
             )
         check_profiles(sys.argv[1:], self.workflow.main_snakefile)
         self.settings = parse_settings(settings)
-        self.settings.check_rule_names(rule.name for rule in self.workflow.rules)
         check_refusals(
             self.workflow.remote_execution_settings, self.workflow.storage_settings
         )

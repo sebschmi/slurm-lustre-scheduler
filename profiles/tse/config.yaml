@@ -16,8 +16,9 @@
 # This profile only sets defaults; what is specific to a rule is written in
 # the rule in TSE's Snakefile (Sebastian, 2026-12-09): the benchmarked rules
 # (tsalign, tsalign_preprocess, fpa_scan) declare constraint="ukko&c", and
-# every local rule declares local_slots=1. (Exception for now: the per-rule
-# slurm-lustre-* settings at the end; how rules could declare them is open.)
+# every local rule declares local_slots=1, and the rules the plugin learns
+# from declare the model's choices (sls_input_wildcards, sls_version_inputs,
+# sls_version_factor_by).
 #
 # compare_ts (Q6) is a local rule since TSE 824a316 (7,513 jobs; before, as a
 # `run:` rule, each of its jobs ran an inner Snakemake in its own Slurm job),
@@ -104,17 +105,14 @@ config: "datadir=/home/sebschmi/git/tsalign/data"
 shadow-prefix: "/home/sebschmi/git/tsalign/shadow"
 
 # --- slurm-lustre settings (see docs/user-guide.md for all of them) --------
-# Per-rule settings are ONE quoted string 'rule:a,b;rule2:c' (never a YAML
-# mapping, which Snakemake drops), an empty value is `none`.
+# Rule-specific choices of the prediction model are not settings: TSE's
+# Snakefile declares them in the rules' resources (2026-12-09):
+# sls_input_wildcards (the input of a run: its test sequence pair) for
+# tsalign, fpa_scan, tsverify and tsshow; sls_version_inputs="binary" (the
+# code version is the hash of the binary it runs) for tsalign,
+# tsalign_preprocess, fpa_scan, tsverify, tsshow and generate_sequence_pair;
+# sls_version_factor_by="alignment_method" for tsalign.
 #
-# The input of a run: the test sequence pair it aligns.
-slurm-lustre-input-wildcards: "tsalign:test_sequence_name,length,seed;fpa_scan:test_sequence_name,length,seed;tsverify:test_sequence_name,length,seed;tsshow:test_sequence_name,length,seed"
-# The code version of a run: the hash of the binary it runs (TSE rebuilds the
-# binaries as rule outputs; the shell templates rarely change).
-slurm-lustre-version-inputs: "tsalign:binary;tsalign_preprocess:binary;fpa_scan:binary;tsverify:binary;tsshow:binary;generate_sequence_pair:binary"
-# A new tsalign version changes runtimes differently per alignment method
-# (as in the evaluation).
-slurm-lustre-version-factor-by: "tsalign:alignment_method"
 # At most 150 of this run's Slurm jobs (workers, fallback jobs, long runs,
 # calibration samples) queued or running at once. turso's ukko nodes (16 x
 # 128 cores, `ukko&c`) hold 128 default workers of 16 cores; 150 keeps ~20 %

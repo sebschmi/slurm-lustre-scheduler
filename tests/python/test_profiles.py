@@ -1,7 +1,7 @@
 """Plugin settings given in Snakemake profiles (review C1).
 
 Snakemake's profile loader drops YAML mappings for plugin keys and turns an
-empty string into the profile directory's path. Per-rule settings are
+empty string into the profile directory's path. List settings are
 therefore quoted strings, empty values are written as ``none``, and the plugin
 reports mappings and empty strings it finds in the profiles.
 """
@@ -53,22 +53,19 @@ def run_with_profile(
 
 
 def test_string_form_reaches_the_plugin(tmp_path: Path, fake_binary: Path) -> None:
-    # The rule name check (C2) proves that the value arrived.
+    # The pattern check proves that the value arrived.
     output = run_with_profile(
         tmp_path,
-        'slurm-lustre-input-wildcards: "nosuchrule:x,y;a:z"\n',
+        'slurm-lustre-fatal-pending-reasons: "Bad Reason,X"\n',
         fake_binary,
     )
-    assert "input_wildcards: nosuchrule" in output, output
+    assert "Invalid pattern 'Bad Reason'" in output, output
 
 
 def test_valid_string_form_and_none_sentinel(tmp_path: Path, fake_binary: Path) -> None:
     output = run_with_profile(
         tmp_path,
-        'slurm-lustre-input-wildcards: "a:x"\n'
-        "slurm-lustre-version-factor-by: none\n"
-        "slurm-lustre-version-inputs: none\n"
-        "slurm-lustre-fatal-pending-reasons: none\n",
+        'slurm-lustre-fatal-pending-reasons: "BadConstraints,X*"\n',
         fake_binary,
     )
     assert plugin_ran(output), output
@@ -77,32 +74,32 @@ def test_valid_string_form_and_none_sentinel(tmp_path: Path, fake_binary: Path) 
 def test_mapping_is_reported(tmp_path: Path, fake_binary: Path) -> None:
     output = run_with_profile(
         tmp_path,
-        "slurm-lustre-input-wildcards:\n  a: [x, y]\n",
+        "slurm-lustre-fatal-pending-reasons:\n  a: [x, y]\n",
         fake_binary,
     )
-    assert "slurm-lustre-input-wildcards is a YAML mapping" in output, output
+    assert "slurm-lustre-fatal-pending-reasons is a YAML mapping" in output, output
     assert not plugin_ran(output)
 
 
 def test_empty_string_is_reported(tmp_path: Path, fake_binary: Path) -> None:
     output = run_with_profile(
-        tmp_path, 'slurm-lustre-version-factor-by: ""\n', fake_binary
+        tmp_path, 'slurm-lustre-fatal-pending-reasons: ""\n', fake_binary
     )
-    assert "slurm-lustre-version-factor-by is an empty string" in output, output
+    assert "slurm-lustre-fatal-pending-reasons is an empty string" in output, output
 
 
 def test_problems_in_profile() -> None:
     parsed = {
         "jobs": 1,
         "resources": {"mem_mb": 1},
-        "slurm-lustre-input-wildcards": {"a": "x"},
+        "slurm-lustre-a": {"a": "x"},
         "slurm-lustre-fatal-pending-reasons": "",
-        "slurm-lustre-version-inputs": "a:b",
-        "slurm-lustre-version-factor-by": None,
+        "slurm-lustre-b": "a,b",
+        "slurm-lustre-c": None,
     }
     problems = problems_in_profile(parsed, "p.yaml")
     assert len(problems) == 3
-    assert any("version-factor-by has no value (YAML null)" in p for p in problems)
+    assert any("slurm-lustre-c has no value (YAML null)" in p for p in problems)
     assert problems_in_profile(["not", "a", "mapping"], "p.yaml") == []
 
 
@@ -126,16 +123,18 @@ def test_workflow_profile_mapping_is_reported(tmp_path: Path) -> None:
 
     (tmp_path / "profiles" / "default").mkdir(parents=True)
     (tmp_path / "profiles" / "default" / "config.yaml").write_text(
-        "slurm-lustre-version-factor-by:\n  a: m\n"
+        "slurm-lustre-fatal-pending-reasons:\n  a: m\n"
     )
     (tmp_path / "Snakefile").write_text(SNAKEFILE)
-    with pytest.raises(WorkflowError, match="version-factor-by is a YAML mapping"):
+    with pytest.raises(WorkflowError, match="pending-reasons is a YAML mapping"):
         check_profiles([], str(tmp_path / "Snakefile"))
 
 
 def test_null_is_reported(tmp_path: Path, fake_binary: Path) -> None:
-    output = run_with_profile(tmp_path, "slurm-lustre-version-inputs:\n", fake_binary)
-    assert "version-inputs has no value (YAML null)" in output, output
+    output = run_with_profile(
+        tmp_path, "slurm-lustre-fatal-pending-reasons:\n", fake_binary
+    )
+    assert "pending-reasons has no value (YAML null)" in output, output
 
 
 def test_cli_value_overrides_a_profile_mapping(
@@ -143,17 +142,17 @@ def test_cli_value_overrides_a_profile_mapping(
 ) -> None:
     output = run_with_profile(
         tmp_path,
-        "slurm-lustre-input-wildcards:\n  a: [x, y]\n",
+        "slurm-lustre-fatal-pending-reasons:\n  a: [x, y]\n",
         fake_binary,
-        ("--slurm-lustre-input-wildcards", "a:x"),
+        ("--slurm-lustre-fatal-pending-reasons", "X"),
     )
     assert "YAML mapping" not in output, output
     assert plugin_ran(output), output
 
 
 def test_later_profile_overrides_an_earlier_mapping() -> None:
-    earlier = {"slurm-lustre-input-wildcards": {"a": "x"}, "slurm-lustre-x": ""}
-    later = {"slurm-lustre-input-wildcards": "a:x", "slurm-lustre-x": None}
+    earlier = {"slurm-lustre-fatal-pending-reasons": {"a": "x"}, "slurm-lustre-x": ""}
+    later = {"slurm-lustre-fatal-pending-reasons": "X", "slurm-lustre-x": None}
     problems = problems_in_profiles([("1.yaml", earlier), ("2.yaml", later)], set())
     # The mapping is overridden; the empty string is not (null does not count),
     # and the later null is reported itself.
@@ -165,7 +164,7 @@ def test_later_profile_overrides_an_earlier_mapping() -> None:
     ]
     assert problems_in_profiles([("2.yaml", later), ("1.yaml", earlier)], set())
     assert problems_in_profiles(
-        [("1.yaml", earlier)], {"slurm-lustre-input-wildcards"}
+        [("1.yaml", earlier)], {"slurm-lustre-fatal-pending-reasons"}
     ) == [problems[0]]
 
 
@@ -245,10 +244,10 @@ def test_directory_option_profile_in_launch_dir(
 ) -> None:
     launch, target = make_directory_case(tmp_path, fake_binary)
     with open(launch / "profile" / "config.yaml", "a") as f:
-        f.write("slurm-lustre-input-wildcards:\n  a: [x]\n")
+        f.write("slurm-lustre-fatal-pending-reasons:\n  a: [x]\n")
     result = run_snakemake(["--profile", "profile", "--directory", str(target)], launch)
     output = result.stdout + result.stderr
-    assert "slurm-lustre-input-wildcards is a YAML mapping" in output, output
+    assert "slurm-lustre-fatal-pending-reasons is a YAML mapping" in output, output
 
 
 def test_directory_option_ignores_target_profiles(
@@ -259,7 +258,7 @@ def test_directory_option_ignores_target_profiles(
     # trigger an error.
     launch, target = make_directory_case(tmp_path, fake_binary)
     (target / "profiles" / "default" / "config.yaml").write_text(
-        "slurm-lustre-input-wildcards:\n  a: [x]\n"
+        "slurm-lustre-fatal-pending-reasons:\n  a: [x]\n"
     )
     result = run_snakemake(["--profile", "profile", "--directory", str(target)], launch)
     output = result.stdout + result.stderr

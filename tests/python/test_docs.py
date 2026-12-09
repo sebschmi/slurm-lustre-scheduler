@@ -158,11 +158,11 @@ def test_tse_profile_plugin_settings_are_valid() -> None:
         name = key[len(PREFIX) :].replace("-", "_")
         assert name in known, key
         values[name] = value
-    assert {"input_wildcards", "version_inputs", "version_factor_by"} <= set(values)
-    parsed = parse_settings(ExecutorSettings(**values))
-    parsed.check_rule_names(TSE_RULES)
-    assert parsed.version_factor_by == {"tsalign": ("alignment_method",)}
-    assert parsed.input_wildcards["tsalign"] == ("test_sequence_name", "length", "seed")
+    parse_settings(ExecutorSettings(**values))
+    # Only defaults: rule-specific choices are in TSE's Snakefile.
+    for key in ("set-resources", "slurm-lustre-input-wildcards"):
+        assert key not in profile
+    assert not any(str(r).startswith("sls_") for r in profile["default-resources"])
 
 
 RERUN_WARNING = "slurm-lustre: --rerun-incomplete is not set"

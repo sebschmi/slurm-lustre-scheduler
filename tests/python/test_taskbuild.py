@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from snakemake_executor_plugin_slurm_lustre.formats import to_canonical
 from snakemake_executor_plugin_slurm_lustre.settings import (
     ExecutorSettings,
     parse_settings,
@@ -361,28 +362,35 @@ def test_long_command_to_script_file() -> None:
     assert build_args("x" * 70000) == (None, True)
 
 
+MODEL_RESOURCES = {
+    "sls_input_wildcards": "seed",
+    "sls_version_factor_by": "method",
+    "sls_version_inputs": "binary",
+}
+
+
 def test_features_and_version(tmp_path: Path) -> None:
+    """The rule's model choices come from its string resources; they never
+    become features (the cold start reads runtime/memory only)."""
     (tmp_path / "bin").write_text("v1")
-    ev, _ = evaluator(
-        tmp_path,
-        input_wildcards="r:seed",
-        version_factor_by="r:method",
-        version_inputs="r:binary",
-    )
+    ev, _ = evaluator(tmp_path)
     job = Job(
         shellcmd="echo {wildcards.k}",
         wildcards={"seed": "3", "method": "astar", "k": "5"},
         params={"size_mb": 12},
         input={"binary": IOFile("bin")},
+        resources={"tmpdir": TBD, **MODEL_RESOURCES},
     )
     rec = ev.evaluate(job)
     assert rec.error is None, rec.error
+    assert rec.refused is None, rec.refused
     f = rec.features
     assert f is not None
     assert f.input_key == "seed=3"
     assert f.factor_group == "method=astar"
     assert f.wildcards == [("method", "astar"), ("k", "5")]
     assert f.params == [("size_mb", "12")]
+    assert "sls_" not in to_canonical(f)
     first = f.version_hash
     (tmp_path / "bin").write_text("v2 changed")
     f2 = ev.evaluate(job).features
@@ -390,10 +398,64 @@ def test_features_and_version(tmp_path: Path) -> None:
     assert f2.version_hash != first
 
 
+def test_no_model_resources_no_input_or_factor(tmp_path: Path) -> None:
+    ev, _ = evaluator(tmp_path)
+    f = ev.evaluate(Job(wildcards={"i": "1", "seed": "3"})).features
+    assert f is not None
+    assert f.input_key is None
+    assert f.factor_group is None
+    assert f.wildcards == [("i", "1"), ("seed", "3")]
+
+
 @pytest.mark.parametrize("missing", ["nosuch"])
 def test_version_input_missing_is_an_error(tmp_path: Path, missing: str) -> None:
-    ev, _ = evaluator(tmp_path, version_inputs=f"r:{missing}")
-    assert ev.evaluate(Job()).error is not None
+    ev, _ = evaluator(tmp_path)
+    rec = ev.evaluate(Job(resources={"tmpdir": TBD, "sls_version_inputs": missing}))
+    assert rec.error is not None
+    assert "sls_version_inputs" in str(rec.error)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (3, "is not a string"),
+        ("a b", "not a wildcard or input name"),
+        ("a,a", "twice"),
+        ("rule:a", "not a wildcard or input name"),
+    ],
+)
+def test_model_resources_must_be_name_lists(
+    tmp_path: Path, value: Any, message: str
+) -> None:
+    ev, _ = evaluator(tmp_path)
+    rec = ev.evaluate(Job(resources={"tmpdir": TBD, "sls_input_wildcards": value}))
+    assert rec.refused is not None
+    assert message in rec.refused
+    assert "sls_input_wildcards" in rec.refused
+
+
+def test_model_resources_must_agree_within_a_rule(tmp_path: Path) -> None:
+    """The model is per rule: a job whose sls_* resources differ from the
+    first job of its rule is refused, naming both values."""
+    ev, _ = evaluator(tmp_path)
+    first = ev.evaluate(
+        Job(jobid=1, resources={"tmpdir": TBD, "sls_input_wildcards": "seed"})
+    )
+    assert first.refused is None
+    same = ev.evaluate(
+        Job(jobid=2, resources={"tmpdir": TBD, "sls_input_wildcards": " seed "})
+    )
+    assert same.refused is None
+    other = ev.evaluate(
+        Job(jobid=3, resources={"tmpdir": TBD, "sls_input_wildcards": "length"})
+    )
+    assert other.refused is not None
+    assert 'sls_input_wildcards="length"' in other.refused
+    assert 'sls_input_wildcards="seed"' in other.refused
+    assert "same for every job of a rule" in other.refused
+    none = ev.evaluate(Job(jobid=4))
+    assert none.refused is not None
+    assert "none of them" in none.refused
 
 
 def test_conda_path_drops_the_inherited_env() -> None:
