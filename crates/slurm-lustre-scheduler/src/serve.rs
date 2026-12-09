@@ -48,8 +48,8 @@ use sls_schema::history::{HistoryRecord, ModelSnapshot};
 use sls_schema::index::{ActiveEvent, ActiveLine};
 use sls_schema::jsonl::{read_self_describing, to_line};
 use sls_schema::protocol::{
-    Features, HelloOp, HelloReply, HelloRequest, Limits, PlanReply, PlanRequest, Prediction,
-    TaskPrediction,
+    Features, HelloOp, HelloReply, HelloRequest, Limits, PlanReply, PlanRequest, PlanSettings,
+    Pool, Prediction, TaskPrediction,
 };
 use sls_schema::{parse_enveloped, parse_line, to_canonical, RunId, Validate};
 
@@ -181,6 +181,8 @@ pub fn clamp_escalated(e: &Limits, s: &PredictSettings) -> Limits {
 
 struct Server<W: Write> {
     out: W,
+    /// The settings of `hello` (the base of every pool's settings).
+    settings: PlanSettings,
     planner: Planner,
     predictor: Predictor,
     no_history: bool,
@@ -234,8 +236,48 @@ impl<W: Write> Server<W> {
     }
 
     fn predict(&self, features: &Features, escalated: Option<&Limits>) -> Prediction {
-        let clamped = escalated.map(|e| clamp_escalated(e, &self.predictor.settings));
+        let settings = self.predictor.settings_for(features);
+        let clamped = escalated.map(|e| clamp_escalated(e, settings));
         self.predictor.predict_escalated(features, clamped.as_ref())
+    }
+
+    /// `pools`: each pool's settings are the `hello` settings with its
+    /// memory caps and shapes, checked as `hello` checks them. A pool that
+    /// changes re-predicts the held tasks of its constraint.
+    fn set_pools(&mut self, pools: &[Pool]) -> Result<(), String> {
+        let mut checked = Vec::with_capacity(pools.len());
+        for pool in pools {
+            let settings = self.settings.with_pool(pool);
+            settings
+                .validate()
+                .and_then(|()| sls_pack::pack::check_settings(&settings))
+                .map_err(|e| format!("pool {:?}: {e}", pool.constraint))?;
+            checked.push((pool.constraint.as_str(), settings));
+        }
+        let mut changed = BTreeSet::new();
+        for (constraint, settings) in checked {
+            let pack = sls_pack::PackConfig::from(&settings);
+            if self.planner.config(Some(constraint)) != &pack {
+                changed.insert(constraint.to_owned());
+            }
+            self.planner.set_pool(constraint, pack);
+            self.predictor
+                .set_pool(constraint, PredictSettings::from(&settings));
+        }
+        if !changed.is_empty() {
+            let predictor = &self.predictor;
+            self.planner.repredict(|t| {
+                let c = t.features.constraint.as_ref()?;
+                if !changed.contains(c) {
+                    return None;
+                }
+                let settings = predictor.settings_for(&t.features);
+                let clamped = t.escalated.as_ref().map(|e| clamp_escalated(e, settings));
+                let p = predictor.predict_escalated(&t.features, clamped.as_ref());
+                p.validate().is_ok().then_some(p)
+            });
+        }
+        Ok(())
     }
 
     fn want_fit(&mut self, rule: &str) {
@@ -461,6 +503,10 @@ impl<W: Write> Server<W> {
                 }
                 ack
             }
+            PlanRequest::Pools { pools, .. } => match self.set_pools(&pools) {
+                Ok(()) => ack,
+                Err(e) => Err(error(e)),
+            },
             PlanRequest::Calibration { groups, .. } => {
                 self.planner.calibration(&groups);
                 ack
@@ -475,11 +521,11 @@ impl<W: Write> Server<W> {
                 if !self.dirty.is_empty() {
                     let dirty = std::mem::take(&mut self.dirty);
                     let predictor = &self.predictor;
-                    let settings = &predictor.settings;
                     self.planner.repredict(|t| {
                         if !dirty.contains(&t.features.rule) {
                             return None;
                         }
+                        let settings = predictor.settings_for(&t.features);
                         let clamped = t.escalated.as_ref().map(|e| clamp_escalated(e, settings));
                         let p = predictor.predict_escalated(&t.features, clamped.as_ref());
                         // Keep the old prediction rather than an invalid one.
@@ -929,6 +975,7 @@ where
         .unwrap_or(MIN_REFIT_INTERVAL_S);
     let mut server = Server {
         out,
+        settings: hello.settings.clone(),
         planner: Planner::new(&hello.settings),
         predictor: Predictor::new(PredictSettings::from(&hello.settings)),
         no_history,

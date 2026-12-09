@@ -90,6 +90,13 @@
       "additionalProperties": false,
       "description": "What the model predicts from (plan §5.1, §5.2).",
       "properties": {
+        "constraint": {
+          "description": "The job's Slurm `--constraint` (its `constraint` resource); absent:\nnone. Tasks with different constraints never share a worker, and a\ntask's limits are capped by its constraint's [`Pool`]. Recorded in\nthe history; not a factor of the model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "factor_group": {
           "type": [
             "string",
@@ -212,6 +219,13 @@
           "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
+        },
+        "constraint": {
+          "description": "The run's Slurm `--constraint` (its `constraint` resource); absent:\nnone (or written before constraints were recorded). Not a factor of\nthe model.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "factor_group": {
           "description": "`version_factor_by`; absent: one group per version.",
@@ -458,6 +472,40 @@
       ],
       "type": "object"
     },
+    "Pool": {
+      "additionalProperties": false,
+      "description": "The worker memory caps of the tasks of one Slurm constraint (`pools`):\nthey replace the settings' `max_worker_mem_bytes`,\n`max_worker_overhead_bytes` and `shapes` for the tasks whose\n`features.constraint` is `constraint`. Tasks of a constraint without a\npool, and tasks without a constraint, use the settings.",
+      "properties": {
+        "constraint": {
+          "type": "string"
+        },
+        "max_worker_mem_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "max_worker_overhead_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "shapes": {
+          "items": {
+            "$ref": "#/$defs/WorkerShape"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "constraint",
+        "max_worker_mem_bytes",
+        "max_worker_overhead_bytes",
+        "shapes"
+      ],
+      "type": "object"
+    },
     "Resampled": {
       "additionalProperties": false,
       "description": "A sample task of an abnormally ended worker that did not run to an end,\nand the id of its re-held task (`collected`, Sebastian 2026-12-08).",
@@ -542,6 +590,29 @@
       "description": "worker name (sls-<run-id>-<seq>)",
       "pattern": "^sls-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}-(0|[1-9][0-9]*)$",
       "type": "string"
+    },
+    "WorkerShape": {
+      "additionalProperties": false,
+      "description": "A worker shape: the default size of a full worker.",
+      "properties": {
+        "cores": {
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mem_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cores",
+        "mem_bytes"
+      ],
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -702,6 +773,34 @@
         "op",
         "id",
         "records"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "description": "The worker memory caps per Slurm constraint (sent before the first\ntask of a constraint, and again after a co-process restart). A pool\nreplaces an earlier one of the same constraint.",
+      "properties": {
+        "id": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "op": {
+          "const": "pools",
+          "type": "string"
+        },
+        "pools": {
+          "items": {
+            "$ref": "#/$defs/Pool"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "op",
+        "id",
+        "pools"
       ],
       "type": "object"
     },

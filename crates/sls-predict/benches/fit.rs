@@ -81,6 +81,7 @@ fn record(rng: &mut Rng, run: &RunId, worker: &WorkerName, i: u64) -> HistoryRec
         mem_limit_bytes: 1 << 40,
         slurm_job_id: None,
         host: "node".into(),
+        constraint: None,
     };
     if rng.next() % 20 == 0 {
         r.outcome = HistoryOutcome::TimeLimit;

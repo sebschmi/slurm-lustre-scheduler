@@ -151,6 +151,7 @@ fn record(i: u64, rule: &str) -> HistoryRecord {
         mem_limit_bytes: 1 << 40,
         slurm_job_id: None,
         host: "h".into(),
+        constraint: None,
     }
 }
 
@@ -578,4 +579,65 @@ fn loader_and_fitter_failures_do_not_block() {
             assert!(stderr.contains("panic"), "{fault}: {stderr}");
         }
     }
+}
+
+#[test]
+fn pools_cap_the_tasks_of_their_constraint() {
+    let dir = tempfile::tempdir().unwrap();
+    // No history: no calibration, cold-start predictions.
+    let mut p = Plan::start(dir.path(), &["--no-history"], &[]);
+    let small: u64 = 16_000 << 20;
+    let overhead: u64 = 4 << 30;
+    // A pool whose nodes have 16000 MiB; an invalid pool is an error.
+    let pool = json!({"constraint": "ukko&c", "max_worker_mem_bytes": small,
+        "max_worker_overhead_bytes": overhead,
+        "shapes": [{"cores": 16, "mem_bytes": small - overhead}]});
+    assert!(matches!(
+        p.request(json!({"op": "pools", "pools": [pool]})),
+        PlanReply::Ack { .. }
+    ));
+    let bad = json!({"constraint": "ukko&c", "max_worker_mem_bytes": 1u64 << 30,
+        "max_worker_overhead_bytes": overhead,
+        "shapes": [{"cores": 16, "mem_bytes": 1u64 << 30}]});
+    assert!(matches!(
+        p.request(json!({"op": "pools", "pools": [bad]})),
+        PlanReply::Error { .. }
+    ));
+    // Tasks that declare 100 GiB: capped by their constraint's pool.
+    let big = json!({"runtime_s": 600.0, "mem_bytes": 100u64 << 30});
+    let mut a = task(1, "a", json!({}));
+    a["features"]["resources"] = big.clone();
+    a["features"]["constraint"] = json!("ukko&c");
+    let mut b = task(2, "a", json!({}));
+    b["features"]["resources"] = big;
+    let reply = p.request(json!({"op": "add", "tasks": [a, b]}));
+    let PlanReply::Add { predictions, .. } = &reply else {
+        panic!("{reply:?}")
+    };
+    let limit = |id: &str| {
+        predictions
+            .iter()
+            .find(|t| t.task_id.to_string() == id)
+            .unwrap()
+            .prediction
+            .mem_limit_bytes
+    };
+    assert!(limit("1-1") <= small - overhead, "{}", limit("1-1"));
+    assert_eq!(limit("2-1"), 100 << 30);
+    let reply = p.request(pack(1.8e9, true));
+    let PlanReply::Pack { workers, .. } = &reply else {
+        panic!("{reply:?}")
+    };
+    assert_eq!(workers.len(), 2);
+    for w in workers {
+        let id = w.tasks[0].task_id.to_string();
+        if id == "1-1" {
+            assert_eq!(w.constraint.as_deref(), Some("ukko&c"));
+            assert!(w.mem_bytes <= small);
+        } else {
+            assert_eq!(w.constraint, None);
+        }
+    }
+    let (code, stderr) = p.close();
+    assert_eq!(code, Some(0), "{stderr}");
 }

@@ -17,6 +17,7 @@ The requirements of slurm-lustre-scheduler, one file per part of the plan (`docs
 | P10 | #32 | [P10.md](P10.md) | the worker cap (`max_workers`) instead of Snakemake's `jobs:` limit |
 | P11 | #34 | [P11.md](P11.md) | the plugin uses Sebastian's Snakemake fork (pinned), stock 9.27.x still supported |
 | P12 | #28 | [P12.md](P12.md) | fixes from the turso pilot: retry limits, interpreter check, Ctrl-C end record, node memory cap, calibration waits for the refit |
+| P13 | — | [P13.md](P13.md) | the Slurm constraint is a per-rule resource (`constraint`), not a setting |
 
 Each part's issue holds its checklist, its review findings and their resolutions. The tracking issue is #2.
 

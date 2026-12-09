@@ -158,7 +158,7 @@ Only then is the inbox drained.
   ```
   #!/bin/bash
   #SBATCH --cpus-per-task --mem --time        (time rounded up to whole minutes)
-  #SBATCH --constraint=<constraint, default "ukko&c">
+  #SBATCH --constraint=<the jobs' resource constraint; left out without one>
   #SBATCH --no-requeue
   #SBATCH --signal=B:USR1@<grace>             (grace default 300 s)
   #SBATCH --output=<dir>/slurm-%j.out
@@ -167,7 +167,7 @@ Only then is the inbox drained.
   ```
   With `exec`, the worker is the batch shell and receives `B:USR1`.
 - No `srun`, and no `/tmp` or `/dev/shm`.
-- The profile settings `slurm_extra`, `slurm-requeue`, `constraint`, `clusters` and `slurm_partition` are ignored, with one warning.
+- The profile settings `slurm_extra`, `slurm-requeue`, `clusters` and `slurm_partition` are ignored, with one warning. The resource `constraint` is used: jobs with different constraints are never packed together, and each worker gets its jobs' `--constraint` (2026-12-09; it replaced the setting `constraint`, default `ukko&c`).
 
 ## 2. Directories, run index, recovery
 **Plugin root:** `<workdir>/.snakemake/slurm-lustre/` (setting `state_dir`). It holds:

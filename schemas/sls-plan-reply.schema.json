@@ -95,6 +95,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "constraint": {
+          "description": "The Slurm `--constraint` of the worker: that of all its tasks;\nabsent: none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "cores": {
           "format": "uint32",
           "maximum": 4294967295,

@@ -172,6 +172,7 @@ fn features(r: &HistoryRecord) -> Features {
         threads: r.threads,
         input_key: r.input_key.clone(),
         resources: ColdStartResources::default(),
+        constraint: None,
     }
 }
 

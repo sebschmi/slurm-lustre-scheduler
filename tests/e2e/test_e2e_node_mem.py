@@ -1,5 +1,5 @@
 """e2e: the worker memory is capped by the largest node that satisfies the
-workers' constraint (pilot S6: a calibration worker requested 501,503 MiB,
+workers' constraint (the jobs' resource ``constraint``) (pilot S6: a calibration worker requested 501,503 MiB,
 11 runs x 50 GB). The fake's sinfo shows the job node with 16000 MiB plus a
 bigger node without the ``ukko`` feature, which must not count."""
 
@@ -16,7 +16,7 @@ rule all:
 
 rule c:
     output: "c/{{i}}/out.txt"
-    resources: runtime=1, mem_mb=3000
+    resources: runtime=1, mem_mb=3000, constraint="ukko&c"
     shell: "echo done > {{output}}"
 """
 
@@ -31,10 +31,10 @@ def test_e2e_workers_fit_the_largest_matching_node(wf: Workflow) -> None:
     )
     result = wf.run(settings={"calibration-runs": 4, "hold-time": 1})
     assert result.returncode == 0, result
-    assert "workers request at most 16000 MiB" in result.output
-    assert "constraint 'ukko&c'" in result.output
+    assert "workers with constraint 'ukko&c' request at most 16000 MiB" in result.output
     jobs = wf.jobs()
     assert jobs
+    assert all(j.constraint == "ukko&c" for j in jobs)
     assert all(j.mem_mib is not None and j.mem_mib <= 16000 for j in jobs), [
         j.mem_mib for j in jobs
     ]
@@ -54,3 +54,4 @@ def test_e2e_sinfo_failure_falls_back_to_the_setting(wf: Workflow) -> None:
     assert result.returncode == 0, result
     assert "cannot read the node memory" in result.output
     assert "using max_worker_mem_gib (500 GiB)" in result.output
+    assert all(j.mem_mib is not None and j.mem_mib <= 500 << 10 for j in wf.jobs())

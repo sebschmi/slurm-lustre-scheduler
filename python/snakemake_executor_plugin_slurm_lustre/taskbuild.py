@@ -177,6 +177,35 @@ def cold_start_resources(resources: dict[str, Any]) -> ColdStartResources:
     )
 
 
+#: The resource that names a job's Slurm ``--constraint`` (the stock Slurm
+#: plugin's name, so profiles stay portable).
+CONSTRAINT_RESOURCE = "constraint"
+
+
+def slurm_constraint(resources: dict[str, Any]) -> str | None:
+    """The job's ``constraint`` resource: None if absent or empty. Raises
+    ValueError for a value that is not a usable constraint (not a string,
+    or with spaces or non-ASCII characters)."""
+    value = resources.get(CONSTRAINT_RESOURCE)
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise ValueError(
+            f"its resource constraint={value!r} is not a string; write it as "
+            'constraint="<features>" (quoted)'
+        )
+    value = value.strip()
+    if not value:
+        return None
+    bad = next((c for c in value if not ("!" <= c <= "~")), None)
+    if bad is not None:
+        raise ValueError(
+            f"its resource constraint={value!r} contains {bad!r}; a Slurm "
+            "constraint is printable ASCII without spaces"
+        )
+    return value
+
+
 def unrepresentable_resources(resources: dict[str, Any]) -> str | None:
     """Why the declared runtime or memory cannot be written to the formats
     (memory beyond u64 bytes, a non-finite runtime), else None. Such a job
@@ -192,6 +221,10 @@ def unrepresentable_resources(resources: dict[str, Any]) -> str | None:
         )
     if cold.runtime_s is not None and not math.isfinite(cold.runtime_s):
         return f"its declared runtime is not finite ({cold.runtime_s})"
+    try:
+        slurm_constraint(resources)
+    except ValueError as e:
+        return str(e)
     return None
 
 
@@ -590,6 +623,7 @@ class Evaluator:
             threads=threads,
             input_key=input_key,
             resources=cold_start_resources(resources),
+            constraint=slurm_constraint(resources),
         )
 
     def _version_hash(self, job: Any, rule: str) -> str:

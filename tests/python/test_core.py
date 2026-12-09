@@ -588,7 +588,7 @@ def test_job_script_has_no_srun() -> None:
         cores=1,
         mem_bytes=1 << 20,
         walltime_s=60,
-        constraint="",
+        constraint=None,
         grace_s=0,
         worker_dir=Path("/w"),
         name="n",
@@ -600,7 +600,13 @@ def test_job_script_has_no_srun() -> None:
 
 def test_sbatch_options_also_on_the_command_line(rig: Rig) -> None:
     """B3: SBATCH_* variables cannot override the critical options."""
-    rig.submit(*jobs(1))
+    rig.submit(
+        Job(
+            jobid=1,
+            output=[IOFile("res/0/out.txt")],
+            resources={"constraint": "ukko&c"},
+        )
+    )
     rig.cycle()
     argv = next(c for c in rig.cluster.calls if c[0] == "sbatch")
     for option in ("--no-requeue", "--constraint=ukko&c", "--signal=B:USR1@300"):
@@ -1816,11 +1822,32 @@ def test_node_mem_cap_at_or_above_the_setting_changes_nothing(rig: Rig) -> None:
     assert "514000 MiB" in rig.host.messages("debug")
 
 
+def _mem_job(i: int, constraint: str | None = None, mem_mb: int = 3000) -> Job:
+    resources: dict[str, Any] = {"mem_mb": mem_mb}
+    if constraint is not None:
+        resources["constraint"] = constraint
+    return Job(
+        jobid=i + 1,
+        output=[IOFile(f"res/{i}/out.txt")],
+        wildcards={"i": str(i)},
+        resources=resources,
+    )
+
+
+def _sbatch_options(r: Rig) -> list[list[str]]:
+    return [list(c[1:]) for c in r.cluster.calls if c[0] == "sbatch"]
+
+
+def _mem_mib(options: list[str]) -> int:
+    mem = next(o for o in options if o.startswith("--mem="))
+    return int(mem.split("=", 1)[1].rstrip("M"))
+
+
 def test_node_mem_cap_splits_workers(tmp_path: Path) -> None:
     """A worker never requests more than the largest node that satisfies
-    the constraint: nodes without the constraint's features do not count,
-    and a calibration sample (one wave: the worker gets the sum of the
-    sample's memory, S6) that does not fit goes into more workers."""
+    its jobs' constraint: nodes without the constraint's features do not
+    count, and a calibration sample (one wave: the worker gets the sum of
+    the sample's memory, S6) that does not fit goes into more workers."""
     r = Rig(tmp_path, calibration_runs=4)
     r.cluster.nodes = (
         "small|turso*|16000|c,amd,ukko\n"
@@ -1830,36 +1857,106 @@ def test_node_mem_cap_splits_workers(tmp_path: Path) -> None:
     r.engine.start()
     try:
         mib = 1 << 20
-        assert r.engine.plan_settings.max_worker_mem_bytes == 16000 * mib
-        r.engine.plan_settings.validate()
+        # No constraint: every node of the default partition (big).
+        assert r.engine.plan_settings.max_worker_mem_bytes == 500 << 30
+        pool = r.engine.pool("ukko&c")
+        assert pool.mem_cap.bytes == 16000 * mib
+        assert pool.plan is not None
+        assert pool.plan.max_worker_mem_bytes == 16000 * mib
+        pool.plan.validate()
         overhead = core.max_worker_overhead(16000 * mib)
-        assert r.engine.caps.mem_cap_bytes == 16000 * mib - overhead
-        assert "constraint 'ukko&c'" in r.engine.caps.mem_cap_source
+        assert pool.caps.mem_cap_bytes == 16000 * mib - overhead
+        assert "constraint 'ukko&c'" in pool.caps.mem_cap_source
         info = r.host.messages("info")
-        assert "workers request at most 16000 MiB" in info
+        assert "workers with constraint 'ukko&c' request at most 16000 MiB" in info
         assert "RealMemory 16000 MiB" in info
-        r.submit(
-            *[
-                Job(
-                    jobid=i + 1,
-                    output=[IOFile(f"res/{i}/out.txt")],
-                    wildcards={"i": str(i)},
-                    resources={"mem_mb": 3000},
-                )
-                for i in range(6)
-            ]
-        )
+        r.submit(*[_mem_job(i, "ukko&c") for i in range(6)])
         for _ in range(5):
             r.cycle(advance=1)
-        mems = [
-            int(line.split("=", 1)[1].rstrip("M"))
-            for script in r.cluster.scripts
-            for line in script.splitlines()
-            if line.startswith("#SBATCH --mem=")
-        ]
+        options = _sbatch_options(r)
+        assert options
+        assert all("--constraint=ukko&c" in o for o in options)
+        mems = [_mem_mib(o) for o in options]
         sample = r.host.messages("info").count("triggered by calibration")
         assert sample >= 2, r.host.messages()
         assert all(m <= 16000 for m in mems), mems
+        # One sinfo per run, whatever the number of constraints.
+        r.engine.pool("c")
+        assert [c[0] for c in r.cluster.calls].count("sinfo") == 1
+    finally:
+        r.close()
+
+
+def test_constraints_never_share_a_worker(tmp_path: Path) -> None:
+    """Jobs with different constraints (and jobs without one) go into
+    different workers, each submitted with its jobs' constraint; a job
+    without a constraint gets no --constraint. Each worker's memory is
+    capped by its own constraint's nodes."""
+    r = Rig(tmp_path)
+    r.cluster.nodes = "small|turso*|16000|c,ukko\nbig|turso*|64000|c\n"
+    r.engine.start()
+    try:
+        r.submit(
+            _mem_job(0, "ukko&c", 1000),
+            _mem_job(1, "c", 1000),
+            _mem_job(2, None, 1000),
+            _mem_job(3, "ukko&c", 1000),
+            _mem_job(4, "c", 1000),
+        )
+        for _ in range(3):
+            r.cycle()
+        by_constraint: dict[str | None, list[list[str]]] = {}
+        for o in _sbatch_options(r):
+            c = next(
+                (x.split("=", 1)[1] for x in o if x.startswith("--constraint=")), None
+            )
+            by_constraint.setdefault(c, []).append(o)
+        assert set(by_constraint) == {None, "c", "ukko&c"}
+        assert all(len(v) == 1 for v in by_constraint.values()), by_constraint
+        # The workers' tasks: by the task files of each worker.
+        import json
+
+        constraints = set()
+        for wdir in r.worker_dirs():
+            batch = json.loads((wdir / "batch.json").read_text())
+            tasks = json.loads(
+                r.engine.state.tasks_json(
+                    r.engine.run_id, batch["worker"]["seq"]
+                ).read_text()
+            )["tasks"]
+            got = {t.get("constraint") for t in tasks}
+            assert len(got) == 1, got
+            constraints |= got
+        assert constraints == {None, "c", "ukko&c"}
+        # Pools for the two constraints, sent once.
+        assert set(r.engine.pools_sent) == {"c", "ukko&c"}
+    finally:
+        r.close()
+
+
+def test_constraint_pools_are_replayed(tmp_path: Path) -> None:
+    """After a plan --serve restart the pools are sent again before the
+    replayed tasks."""
+    r = Rig(tmp_path, hold_time=3600)
+    r.cluster.nodes = "small|turso*|16000|c,ukko\nbig|turso*|64000|c\n"
+    r.engine.start()
+    try:
+        r.submit(_mem_job(0, "ukko&c", 1000))
+        r.cycle()
+        assert r.engine.pools_sent == {"ukko&c"}
+        assert r.engine.plan is not None
+        r.engine.plan.kill()
+        r.cycle()
+        assert r.engine.plan is not None
+        assert r.engine.plan.alive()
+        assert r.engine.pools_sent == {"ukko&c"}
+        entry = next(iter(r.engine.entries.values()))
+        assert entry.prediction is not None
+        # The pool's memory cap applies to the replayed task's limit.
+        assert (
+            entry.prediction.mem_limit_bytes
+            <= r.engine.pool("ukko&c").caps.mem_cap_bytes
+        )
     finally:
         r.close()
 
@@ -1875,18 +1972,20 @@ def test_node_mem_cap_splits_workers(tmp_path: Path) -> None:
 def test_node_mem_cap_falls_back_to_the_setting(
     tmp_path: Path, nodes: str, fail: bool, constraint: str, warning: str
 ) -> None:
-    r = Rig(tmp_path, constraint=constraint)
+    r = Rig(tmp_path)
     r.cluster.nodes = nodes
     if fail:
         r.cluster.fail.add("sinfo")
     r.engine.start()
     try:
-        assert r.engine.plan_settings.max_worker_mem_bytes == 500 << 30
+        pool = r.engine.pool(constraint)
+        assert pool.mem_cap.bytes == 500 << 30
         message = r.host.messages("warning")
         assert warning in message
-        assert "using max_worker_mem_gib (500 GiB)" in message
+        assert "max_worker_mem_gib (500 GiB)" in message
         # Once per run.
         r.engine.apply_node_mem_cap()
+        r.engine.pool("other")
         assert [c[0] for c in r.cluster.calls].count("sinfo") == 1
     finally:
         r.close()

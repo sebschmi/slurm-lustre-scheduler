@@ -31,7 +31,6 @@ PLAN_DEFAULTS = {
     "max_cycle_error_time": 1800,
     "fatal_pending_reasons": "BadConstraints,PartitionConfig,QOSMax*PerJob*",
     "fatal_pending_min_s": 300,
-    "constraint": "ukko&c",
     "signal_grace": 300,
     "term_lead": 45,
     "mem_watchdog_interval": 0.5,

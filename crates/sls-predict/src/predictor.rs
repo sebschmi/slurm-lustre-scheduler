@@ -89,7 +89,11 @@ impl FitJob {
 /// The predictor of all rules.
 #[derive(Clone, Debug, Default)]
 pub struct Predictor {
+    /// The settings of tasks without a constraint, or of a constraint
+    /// without a pool.
     pub settings: PredictSettings,
+    /// The settings per Slurm constraint (`pools`: their memory caps).
+    pools: BTreeMap<String, PredictSettings>,
     rules: HashMap<String, RuleState>,
 }
 
@@ -97,8 +101,23 @@ impl Predictor {
     pub fn new(settings: PredictSettings) -> Self {
         Predictor {
             settings,
+            pools: BTreeMap::new(),
             rules: HashMap::new(),
         }
+    }
+
+    /// `pools`: the settings of the tasks with this constraint.
+    pub fn set_pool(&mut self, constraint: &str, settings: PredictSettings) {
+        self.pools.insert(constraint.to_owned(), settings);
+    }
+
+    /// The settings of a task: its constraint's pool, else the defaults.
+    pub fn settings_for(&self, features: &Features) -> &PredictSettings {
+        features
+            .constraint
+            .as_deref()
+            .and_then(|c| self.pools.get(c))
+            .unwrap_or(&self.settings)
     }
 
     fn state(&mut self, rule: &str) -> &mut RuleState {
@@ -276,7 +295,7 @@ impl Predictor {
                 &mut p,
                 e,
                 self.overhead_mean(&features.rule),
-                &self.settings,
+                self.settings_for(features),
             );
         }
         p
@@ -300,7 +319,7 @@ impl Predictor {
             model.map(|m| m.predict(features)),
             &features.resources,
             self.overhead_mean(&features.rule),
-            &self.settings,
+            self.settings_for(features),
         )
     }
 

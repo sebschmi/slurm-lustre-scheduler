@@ -52,7 +52,7 @@ from .taskbuild import Deployment, Evaluator
 TICK_S = 1
 
 #: Settings of the stock Slurm plugin that this plugin ignores (plan §1.3).
-IGNORED_SLURM_RESOURCES = ("slurm_extra", "constraint", "clusters", "slurm_partition")
+IGNORED_SLURM_RESOURCES = ("slurm_extra", "clusters", "slurm_partition")
 IGNORED_SLURM_OPTIONS = ("--slurm-requeue", "slurm-requeue")
 
 
@@ -192,8 +192,8 @@ class Executor(RemoteExecutor):  # type: ignore[misc]
             self.logger.warning(
                 "slurm-lustre ignores these settings of the stock Slurm plugin: "
                 + ", ".join(ignored)
-                + " (workers get --constraint from the slurm-lustre constraint "
-                "setting, and are never requeued)."
+                + " (workers get --constraint from the jobs' resource "
+                "constraint, and are never requeued)."
             )
         workdir = os.path.abspath(os.getcwd())
         self.workdir = workdir

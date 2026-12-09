@@ -7,8 +7,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
-    check_nonempty, check_pairs, check_positive_seconds, check_seconds, check_unique, format_tag,
-    Enveloped, Format, RunId, SlurmJobId, TaskId, Validate, WorkerName, V1,
+    check_constraint, check_nonempty, check_pairs, check_positive_seconds, check_seconds,
+    check_unique, format_tag, Enveloped, Format, RunId, SlurmJobId, TaskId, Validate, WorkerName,
+    V1,
 };
 
 format_tag!(
@@ -98,6 +99,11 @@ pub struct HistoryRecord {
     pub slurm_job_id: Option<SlurmJobId>,
     /// The node the worker ran on.
     pub host: String,
+    /// The run's Slurm `--constraint` (its `constraint` resource); absent:
+    /// none (or written before constraints were recorded). Not a factor of
+    /// the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub constraint: Option<String>,
 }
 
 /// The deduplication key of a history record.
@@ -149,7 +155,11 @@ impl Validate for HistoryRecord {
         check_seconds("wall_s", self.wall_s)?;
         check_seconds("overhead_s", self.overhead_s)?;
         check_positive_seconds("time_limit_s", self.time_limit_s)?;
-        check_nonempty("host", &self.host)
+        check_nonempty("host", &self.host)?;
+        if let Some(constraint) = &self.constraint {
+            check_constraint("constraint", constraint)?;
+        }
+        Ok(())
     }
 }
 

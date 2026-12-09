@@ -91,14 +91,15 @@ def test_e2e_job_script_options(wf: Workflow) -> None:
     assert result.returncode == 0, result
     (job,) = wf.jobs()
     script = Path(job.script).read_text()
-    assert job.constraint == "ukko&c"
+    # No constraint resource: no --constraint (the cluster's default).
+    assert job.constraint is None
     assert job.time_limit_min == 2
     assert job.signal is not None
     assert job.signal[2:] == (2, True)
     lines = script.splitlines()
     assert lines[0] == "#!/bin/bash"
     assert "#SBATCH --no-requeue" in lines
-    assert "#SBATCH --constraint=ukko&c" in lines
+    assert not any(line.startswith("#SBATCH --constraint") for line in lines)
     assert "#SBATCH --signal=B:USR1@2" in lines
     assert any(
         line.startswith("#SBATCH --mem=") and line.endswith("M") for line in lines
