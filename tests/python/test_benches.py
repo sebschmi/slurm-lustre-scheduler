@@ -139,6 +139,27 @@ def _bench(tmp_path: Path, jobs: int, *extra: str) -> "subprocess.Popen[bytes]":
 
 
 TERMINATING = "Terminating processes on user request"
+#: The plugin's line when its wait after a cancel ran out (cancel_wait).
+LEFT = "cancelled workers are left to the next run"
+#: A stop has two parts, bounded separately (the bench SIGKILLs Snakemake 60
+#: s after the first SIGINT, more than both bounds together).
+#:
+#: Snakemake's part, from the first SIGINT to its "Terminating" line (the
+#: bench's ``terminating_s``): under 1 s when Snakemake acts on the first
+#: SIGINT, 10 s more for each one it loses (the bench resends every 10 s).
+#: Both stock and the fork lose a SIGINT that arrives while they write a log
+#: line (``ColorizingTextHandler.emit`` swallows KeyboardInterrupt), which is
+#: likely during the burst of job lines after "Execute N jobs"; stock also
+#: defers one that arrives in a coroutine (D14). The bound allows three
+#: resends; only a Snakemake change makes the first SIGINT reliable.
+TERMINATING_BOUND_S = 35.0
+#: The plugin's part, from that line to Snakemake's end (``drain_s``:
+#: cancelling and collecting the workers): measured 1-4 s on an idle dx3,
+#: at most 7.6 s with 24 benches at once (360 stops). A stop
+#: that waits out the plugin's cancel_wait (30 s with the bench's fake
+#: settings), as one with a worker prepared but not yet sbatched did before
+#: ``needs_check`` was set for it, fails here and on LEFT.
+DRAIN_BOUND_S = 15.0
 
 
 def _log(tmp_path: Path) -> str:
@@ -153,6 +174,19 @@ def _wait_for(proc: "subprocess.Popen[bytes]", tmp_path: Path, text: str) -> Non
         assert proc.poll() is None, _log(tmp_path)[-2000:]
         assert time.monotonic() < deadline
         time.sleep(0.05)
+
+
+def _assert_clean_stop(tmp_path: Path, result: dict[str, Any]) -> None:
+    """Snakemake logged that it terminates within TERMINATING_BOUND_S of the
+    first SIGINT, then collected all its cancelled workers and ended by
+    itself within DRAIN_BOUND_S."""
+    log = _log(tmp_path)
+    times = {k: result[k] for k in ("stop_s", "terminating_s", "drain_s", "sigints")}
+    assert result["terminating_s"] is not None, (times, log[-4000:])
+    assert result["terminating_s"] < TERMINATING_BOUND_S, (times, log[-4000:])
+    assert result["killed"] is False, (times, log[-4000:])
+    assert LEFT not in log, (times, log[-4000:])
+    assert result["drain_s"] < DRAIN_BOUND_S, (times, log[-4000:])
 
 
 def _result(tmp_path: Path, jobs: int) -> dict[str, Any]:
@@ -174,13 +208,13 @@ def test_main_process_throughput_timeout_stops_snakemake(tmp_path: Path) -> None
     result = _result(tmp_path, 3000)
     assert result["timed_out"] is True
     assert result["interrupted"] is False
-    assert result["killed"] is False, _log(tmp_path)[-4000:]
     log = _log(tmp_path)
     if "Execute" in log.split(TERMINATING)[0] or TERMINATING in log:
-        assert TERMINATING in log, log[-2000:]
+        _assert_clean_stop(tmp_path, result)
     else:
         # A very slow machine: the timeout came while Snakemake was still
         # building the DAG; a SIGINT then stops it with KeyboardInterrupt.
+        assert result["killed"] is False, log[-4000:]
         assert "KeyboardInterrupt" in log, log[-2000:]
 
 
@@ -196,8 +230,7 @@ def test_main_process_throughput_ctrl_c_stops_snakemake(tmp_path: Path) -> None:
     result = _result(tmp_path, 20000)
     assert result["interrupted"] is True
     assert result["timed_out"] is False
-    assert result["killed"] is False, _log(tmp_path)[-4000:]
-    assert TERMINATING in _log(tmp_path)
+    _assert_clean_stop(tmp_path, result)
 
 
 def test_main_process_throughput_ctrl_c_while_stopping_kills(tmp_path: Path) -> None:

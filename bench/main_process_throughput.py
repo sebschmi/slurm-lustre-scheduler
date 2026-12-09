@@ -59,11 +59,17 @@ Stopping: at ``--timeout``, or on Ctrl-C of the bench (Snakemake runs in its
 own session and does not see a terminal's Ctrl-C), the bench sends SIGINT to
 Snakemake's process group, again every 10 s until Snakemake logs that it is
 terminating (stock Snakemake 9.27 defers a SIGINT that arrives while one of
-its coroutines runs, e.g. while it prepares a job with very many inputs; the
-fork handles the first one at once, so it is never resent there), and
+its coroutines runs, e.g. while it prepares a job with very many inputs; both
+stock and the fork lose one that arrives while Snakemake writes a log line,
+which is likely during the burst of job lines after "Execute N jobs"), and
 waits up to 60 s in all (600 s with ``--slurm real``, while Snakemake cancels
-its workers). A Ctrl-C while the bench is already stopping (after the timeout
-or a first Ctrl-C), or the end of that wait, SIGKILLs Snakemake (with real
+its workers; with the fake Slurm the plugin waits at most 30 s for them,
+``cancel_wait``). ``stop_s`` is the time from the first SIGINT to
+Snakemake's end, split into ``terminating_s`` (until its "Terminating" line;
+Snakemake's part) and ``drain_s`` (from there to the end; the plugin's
+cancel), with the number of SIGINTs sent (``sigints``). A Ctrl-C while the
+bench is already stopping (after the timeout or a first Ctrl-C), or the end
+of that wait, SIGKILLs Snakemake (with real
 Slurm its workers then keep running: cancel them by hand). The result is
 written in every case, with ``timed_out``, ``interrupted`` and ``killed``.
 
@@ -106,12 +112,16 @@ rule work:
 """
 
 #: Settings for a local run (seconds instead of minutes); a real run keeps
-#: the defaults unless the caller passes its own.
+#: the defaults unless the caller passes its own. The wait for cancelled
+#: workers after a stop is shorter than the bench's grace (60 s), so that
+#: Snakemake itself reports workers it could not collect instead of being
+#: SIGKILLed at the same moment.
 FAKE_SETTINGS = [
     "--slurm-lustre-status-interval=1",
     "--slurm-lustre-slurm-poll-interval=2",
     "--slurm-lustre-hold-time=2",
     "--slurm-lustre-calibration-runs=0",
+    "--slurm-lustre-cancel-wait=30",
 ]
 
 
@@ -321,6 +331,12 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
     timed_out = False
     interrupted = False
     killed = False
+    #: When the first SIGINT was sent (the timeout or a Ctrl-C).
+    stop_at: float | None = None
+    #: When the bench saw "Terminating processes on user request" in the log.
+    terminating_at: float | None = None
+    #: SIGINTs sent to Snakemake (the first one and the resends).
+    sigints = 0
     serve = ProcStats()
     serve_cpu: dict[int, float] = {}
     cpu_samples: list[tuple[float, float]] = []
@@ -360,30 +376,40 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
                 # coroutines runs (asyncio.Runner turns the first one into a
                 # task cancellation, which takes effect only when the
                 # coroutine waits or ends; a second SIGINT interrupts at
-                # once). So SIGINT is sent again every 10 s until the log
-                # shows that Snakemake is terminating, and never after that
-                # (it would abort the plugin's cancel). After the grace:
-                # SIGKILL.
-                nonlocal stopping, terminating, log_tail
+                # once). Both stock and the fork also lose a SIGINT that
+                # arrives while Snakemake writes a log line (its log handler
+                # swallows KeyboardInterrupt), e.g. during the burst of job
+                # lines after "Execute N jobs". So SIGINT is sent again every
+                # 10 s until the log shows that Snakemake is terminating, and
+                # never after that (it would abort the plugin's cancel). After
+                # the grace: SIGKILL. The log is checked every 0.25 s, for
+                # ``terminating_s``.
+                nonlocal stopping, terminating, log_tail, stop_at, terminating_at
+                nonlocal sigints
                 stopping = True
-                deadline = time.monotonic() + grace
+                stop_at = time.monotonic()
+                deadline = stop_at + grace
+                resend = stop_at
                 with open(log_path, "rb") as follow:
                     follow.seek(0, os.SEEK_END)
                     while True:
-                        if not terminating:
+                        if not terminating and time.monotonic() >= resend:
                             os.killpg(proc.pid, signal.SIGINT)
-                        left = deadline - time.monotonic()
+                            sigints += 1
+                            resend = time.monotonic() + 10.0
                         try:
-                            proc.wait(max(0.1, min(10.0, left)))
+                            proc.wait(max(0.05, min(0.25, deadline - time.monotonic())))
                             return
                         except subprocess.TimeoutExpired:
-                            if left <= 10.0:
+                            if time.monotonic() >= deadline:
                                 kill()
                                 return
                         if not terminating:
                             # the new log lines; a tail is enough for the marker
                             log_tail = (log_tail + follow.read())[-4096:]
                             terminating = TERMINATING in log_tail
+                            if terminating:
+                                terminating_at = time.monotonic()
 
             sub_log = open(log_path, "rb")  # noqa: SIM115
             sub_tail = b""
@@ -438,6 +464,7 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
             finally:
                 sub_log.close()
     finally:
+        exited = time.monotonic()  # before the fake Slurm's shutdown
         if fake is not None:
             fake.shutdown()
     # Snakemake has ended: a late Ctrl-C must not lose the result.
@@ -472,6 +499,21 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
         "interrupted": interrupted,
         "killed": killed,
         "returncode": proc.returncode,
+        # From the first SIGINT to Snakemake's end (SIGKILL included).
+        "stop_s": round(exited - stop_at, 2) if stop_at is not None else None,
+        # Its two parts: Snakemake's (from the first SIGINT to its
+        # "Terminating" line, resends included) and the plugin's (from that
+        # line to the end: cancelling and collecting the workers). None if
+        # the line never came.
+        "terminating_s": (
+            round(terminating_at - stop_at, 2)
+            if stop_at is not None and terminating_at is not None
+            else None
+        ),
+        "drain_s": (
+            round(exited - terminating_at, 2) if terminating_at is not None else None
+        ),
+        "sigints": sigints,
         "wall_s": round(wall, 2),
         "finished_jobs": finished,
         "finish_span_s": span,
