@@ -515,40 +515,55 @@ fn settings_cross_checks() {
     assert!(check_settings(&bad).is_err());
 }
 
-/// R2-1 (Q3): a calibration sample is packed as one wave: capacity = the
-/// sum of its threads and memory (capped), every task starts at time 0,
-/// and the walltime is the longest task plus the margins.
+/// R2-1 (Q3): a calibration sample is packed in one wave: capacity = the
+/// sum of its threads and memory, capped at the normal shape (16 cores,
+/// 64 GiB; Sebastian, 2026-12-08) but at least the largest task; every
+/// task starts at time 0, and the walltime is the longest task plus the
+/// margins.
 #[test]
 fn calibration_sample_is_one_short_wave() {
     let cfg = cfg();
-    let items: Vec<Item> = (0..20).map(|i| item(4, 100.0 + i as f64, GIB)).collect();
+    let items: Vec<Item> = (0..4).map(|i| item(4, 100.0 + i as f64, GIB)).collect();
     let workers = cfg.pack(&items, Cores::OneWave, cfg.max_tasks_per_worker);
     assert_eq!(workers.len(), 1);
     let w = &workers[0];
-    assert_eq!((w.cores, w.admission_cores), (80, 80));
-    assert_eq!(w.admission_mem_bytes_total, 20 * GIB);
-    assert_eq!(w.makespan_s, 119.0);
-    assert_eq!(w.walltime_s, cfg.normal_walltime(119.0));
+    assert_eq!((w.cores, w.admission_cores), (16, 16));
+    assert_eq!(w.admission_mem_bytes_total, 4 * GIB);
+    assert_eq!(w.makespan_s, 103.0);
+    assert_eq!(w.walltime_s, cfg.normal_walltime(103.0));
     let sim = worker_simulation(&cfg, &items, w);
     assert!(sim.starts.iter().all(|s| *s == Ok(0.0)));
-    // 20 × 8 threads exceed max_worker_cores (128): two one-wave workers.
-    let items: Vec<Item> = (0..20).map(|_| item(8, 100.0, GIB)).collect();
+    // 20 × 4 threads exceed the shape's 16 cores: five one-wave workers.
+    let items: Vec<Item> = (0..20).map(|_| item(4, 100.0, GIB)).collect();
     let workers = cfg.pack(&items, Cores::OneWave, cfg.max_tasks_per_worker);
     assert_eq!(
         workers.iter().map(|w| w.tasks.len()).collect::<Vec<_>>(),
-        [16, 4]
+        [4, 4, 4, 4, 4]
     );
     for w in &workers {
-        assert!(w.cores <= cfg.max_worker_cores);
+        assert!(w.cores <= cfg.shapes[0].cores);
         let sim = worker_simulation(&cfg, &items, w);
         assert!(sim.starts.iter().all(|s| *s == Ok(0.0)));
     }
-    // Beyond the memory cap: split as well.
-    let items: Vec<Item> = (0..4).map(|_| item(1, 100.0, 200 * GIB)).collect();
+    // Beyond the shape's memory: split as well (3 x 20 GiB per worker).
+    let items: Vec<Item> = (0..7).map(|_| item(1, 100.0, 20 * GIB)).collect();
+    let workers = cfg.pack(&items, Cores::OneWave, cfg.max_tasks_per_worker);
+    assert_eq!(
+        workers.iter().map(|w| w.tasks.len()).collect::<Vec<_>>(),
+        [3, 3, 1]
+    );
+    for w in &workers {
+        assert!(w.admission_mem_bytes_total <= cfg.shapes[0].mem_bytes);
+        let sim = worker_simulation(&cfg, &items, w);
+        assert!(sim.starts.iter().all(|s| *s == Ok(0.0)));
+    }
+    // A task larger than the shape (and threads beyond its cores) gets a
+    // worker of its own that holds it, within the memory cap.
+    let items = vec![item(32, 100.0, 200 * GIB), item(1, 100.0, GIB)];
     let workers = cfg.pack(&items, Cores::OneWave, cfg.max_tasks_per_worker);
     assert_eq!(workers.len(), 2);
-    for w in &workers {
-        let sim = worker_simulation(&cfg, &items, w);
-        assert!(sim.starts.iter().all(|s| *s == Ok(0.0)));
-    }
+    let big = workers.iter().find(|w| w.tasks.contains(&0)).unwrap();
+    assert_eq!(big.tasks.len(), 1);
+    assert!(big.cores >= 32 && big.admission_mem_bytes_total >= 200 * GIB);
+    assert!(big.mem_bytes <= cfg.max_worker_mem_bytes);
 }

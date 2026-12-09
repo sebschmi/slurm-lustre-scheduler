@@ -130,7 +130,8 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
     keep_worker_dirs: str = _setting(
         "failed",
         "Which worker directories to keep after collection: never, failed "
-        "(those with a failed task, for the error logs) or always.",
+        "(those with a failed task, for the error logs, and those of workers "
+        "that ended abnormally in Slurm, e.g. FAILED or NODE_FAIL) or always.",
         choices=("never", "failed", "always"),
     )
     per_task_tmpdir: bool = _setting(
@@ -321,9 +322,11 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
     )
     max_worker_mem_gib: int = _setting(
         500,
-        "Largest worker --mem in GiB. Initial memory limits are clamped to it "
-        "minus the largest worker overhead; only a run whose escalated limit "
-        "exceeds that is reported as an error.",
+        "Largest worker --mem in GiB. Lowered at start-up to the RealMemory of "
+        "the largest node (sinfo) that satisfies the constraint setting, if that "
+        "is less. Initial memory limits are clamped to it minus the largest "
+        "worker overhead; only a run whose escalated limit exceeds that is "
+        "reported as an error.",
         minimum=1,
     )
     worker_overhead_base_mib: int = _setting(

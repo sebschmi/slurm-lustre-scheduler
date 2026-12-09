@@ -451,3 +451,30 @@ def test_memory_and_passed_on_environment(fake: FakeSlurm, workdir: Path) -> Non
     res = fake.run("sbatch", "--parsable", "--mem-per-cpu=1G", str(script), cwd=workdir)
     fake.wait(int(res.stdout))
     assert "SLURM_MEM_PER_CPU=1024" in (workdir / "env.txt").read_text().splitlines()
+
+
+def test_sinfo_node_list(fake: FakeSlurm) -> None:
+    """sinfo -N -o '%N|%P|%m|%f': the job node (an ukko node of turso) plus
+    configured extra nodes; the default partition carries ``*``."""
+    argv = ("sinfo", "--noheader", "-N", "-o", "%N|%P|%m|%f")
+    res = fake.run(*argv)
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "fakenode01|turso*|514000|c,amd,zen2,u8,ukko\n"
+    fake.configure(
+        node_mem_mib=16000,
+        extra_nodes=[
+            {"name": "big", "partition": "turso", "mem_mib": 3095000, "features": "c"},
+            {"name": "g1", "partition": "gpu", "mem_mib": 900000, "features": "g"},
+        ],
+    )
+    assert fake.run(*argv).stdout == (
+        "fakenode01|turso*|16000|c,amd,zen2,u8,ukko\n"
+        "big|turso*|3095000|c\n"
+        "g1|gpu|900000|g\n"
+    )
+    assert fake.run(*argv, "-p", "gpu").stdout == "g1|gpu|900000|g\n"
+    assert fake.run("sinfo", "-N", "-o", "%N").stdout.splitlines()[0] == "NODELIST"
+    fake.add_fault("sinfo")
+    res = fake.run(*argv)
+    assert res.returncode == 1
+    assert "slurm_load_partitions" in res.stderr

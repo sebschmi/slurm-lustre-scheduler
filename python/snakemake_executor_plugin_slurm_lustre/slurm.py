@@ -12,7 +12,9 @@ The plugin uses:
 - ``squeue --me -t all`` and ``sacct --name ... -P`` for the existence check
   (V1); ``sacct --jobs ... -P`` for diagnostics. sacct's fixed-width output
   truncates states (``OUT_OF_ME+``), so it is always ``--parsable2``;
-- ``scancel`` by id or by ``--me --name``.
+- ``scancel`` by id or by ``--me --name``;
+- one ``sinfo --noheader -N -o '%N|%P|%m|%f'`` per run, for the memory of
+  the nodes a worker can get (:func:`node_mem_cap`).
 
 The **worker state rule** (W1): a worker has ended when its state is
 terminal or it is absent from the default squeue listing; every other
@@ -228,6 +230,144 @@ def parse_sbatch_parsable(text: str) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class NodeRow:
+    """One line of ``sinfo -N -o '%N|%P|%m|%f'``: a node in one partition."""
+
+    name: str
+    partition: str
+    #: The partition is the default one (sinfo marks it with ``*``).
+    default: bool
+    #: RealMemory (MiB).
+    mem_mib: int
+    features: frozenset[str]
+
+
+def parse_sinfo_nodes(text: str) -> list[NodeRow]:
+    """Parses ``%N|%P|%m|%f`` lines; lines that do not parse are skipped."""
+    rows = []
+    for line in text.splitlines():
+        parts = line.strip().split("|")
+        if len(parts) != 4:
+            continue
+        name, partition, mem, features = parts
+        digits = re.match(r"\d+", mem.strip())
+        if not name or not partition or digits is None:
+            continue
+        rows.append(
+            NodeRow(
+                name=name,
+                partition=partition.rstrip("*"),
+                default=partition.endswith("*"),
+                mem_mib=int(digits.group()),
+                features=frozenset(f for f in features.split(",") if f),
+            )
+        )
+    return rows
+
+
+class ConstraintSyntax(ValueError):
+    """A ``--constraint`` the plugin cannot evaluate."""
+
+
+_CONSTRAINT_TOKEN = re.compile(r"\s*(?:([A-Za-z0-9_.:+-]+)|([&|()\[\]]))")
+
+
+def constraint_matcher(expr: str) -> Callable[[frozenset[str]], bool]:
+    """A predicate on a node's features for a Slurm ``--constraint``.
+
+    Supported: feature names, ``&`` (and), ``|`` (or) and grouping with
+    ``(...)`` or ``[...]``; ``&`` binds tighter than ``|``. A bracket's
+    "all nodes the same" meaning does not matter for one node. Anything
+    else (counts ``feature*N``, ``,``, ``!``, …) raises
+    :class:`ConstraintSyntax`. An empty expression matches every node."""
+    tokens: list[str] = []
+    pos = 0
+    text = expr.strip()
+    while pos < len(text):
+        m = _CONSTRAINT_TOKEN.match(text, pos)
+        if m is None or m.end() == pos:
+            raise ConstraintSyntax(f"unsupported constraint {expr!r} at {text[pos:]!r}")
+        tokens.append(m.group(1) or m.group(2))
+        pos = m.end()
+    if not tokens:
+        return lambda features: True
+    index = 0
+    closing = {"(": ")", "[": "]"}
+
+    def peek() -> str | None:
+        return tokens[index] if index < len(tokens) else None
+
+    def take() -> str:
+        nonlocal index
+        if index >= len(tokens):
+            raise ConstraintSyntax(f"unexpected end of constraint {expr!r}")
+        index += 1
+        return tokens[index - 1]
+
+    Pred = Callable[[frozenset[str]], bool]
+
+    def alternatives() -> Pred:
+        parts = [conjunction()]
+        while peek() == "|":
+            take()
+            parts.append(conjunction())
+        return lambda f: any(p(f) for p in parts)
+
+    def conjunction() -> Pred:
+        parts = [atom()]
+        while peek() == "&":
+            take()
+            parts.append(atom())
+        return lambda f: all(p(f) for p in parts)
+
+    def atom() -> Pred:
+        token = take()
+        if token in closing:
+            inner = alternatives()
+            if take() != closing[token]:
+                raise ConstraintSyntax(f"unbalanced brackets in constraint {expr!r}")
+            return inner
+        if token in "&|)]":
+            raise ConstraintSyntax(f"unexpected {token!r} in constraint {expr!r}")
+        return lambda f: token in f
+
+    pred = alternatives()
+    if index != len(tokens):
+        raise ConstraintSyntax(f"unexpected {tokens[index]!r} in constraint {expr!r}")
+    return pred
+
+
+@dataclass(frozen=True)
+class NodeMemCap:
+    """The largest RealMemory of the nodes a worker can get."""
+
+    mem_mib: int
+    nodes: int
+    partition: str
+
+
+def node_mem_cap(rows: Sequence[NodeRow], constraint: str) -> NodeMemCap:
+    """The largest RealMemory among the nodes of the default partition (all
+    partitions if none is marked) whose features satisfy ``constraint``.
+    Raises :class:`ConstraintSyntax` for a constraint it cannot evaluate and
+    ``ValueError`` when no node matches."""
+    match = constraint_matcher(constraint)
+    default = [r for r in rows if r.default] or list(rows)
+    nodes = [r for r in default if match(r.features)]
+    if not nodes:
+        raise ValueError(
+            f"no node{' of partition ' + default[0].partition if default else ''} "
+            f"matches the constraint {constraint!r}"
+        )
+    partitions = sorted({r.partition for r in nodes})
+    return NodeMemCap(
+        mem_mib=max(r.mem_mib for r in nodes),
+        nodes=len({r.name for r in nodes}),
+        partition=",".join(partitions),
+    )
+
+
 def sacct_time(unix: float) -> str:
     """A time for ``sacct -S`` (local time, whole seconds, rounded down)."""
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(int(unix)))
@@ -354,6 +494,13 @@ class SlurmCli:
 
     def scancel_name(self, name: str) -> CmdResult:
         return self._run(["scancel", "--me", f"--name={name}"])
+
+    def sinfo_nodes(self) -> tuple[list[NodeRow] | None, CmdResult]:
+        """Every node with its partition, RealMemory and features."""
+        result = self._run(["sinfo", "--noheader", "-N", "-o", "%N|%P|%m|%f"])
+        if not result.ok:
+            return None, result
+        return parse_sinfo_nodes(result.stdout), result
 
 
 # ---------------------------------------------------------------------------

@@ -23,7 +23,9 @@
 //!    the rest of the group *waits* (not packable) until the calibration
 //!    is done: the sample is collected, `calibration_max_wait` passed, or
 //!    the history shows the group needs no calibration (any sampling
-//!    group; the sample tasks keep running);
+//!    group; the sample tasks keep running). Except at the max wait, it is
+//!    done only once the collected runs are in the predictions (no fit
+//!    the oracle's `awaits_fit` names is due);
 //! 3. draws the sample of a pending group when its oldest packable age
 //!    reaches `hold_time`, or when rule 3 holds (`calibration_sampled`). A
 //!    group whose need is still unknown (its history is being read) is
@@ -50,7 +52,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use sls_schema::protocol::{
     CalibrationGroup, CalibrationState, HeldState, Limits, PackReason, PackedTask, PackedWorker,
-    PlanSettings, PlanTask, Prediction, RunningSummary, StateChange, TaskFlags, TaskPrediction,
+    PlanSettings, PlanTask, Prediction, Resampled, RunningSummary, StateChange, TaskFlags,
+    TaskPrediction,
 };
 use sls_schema::{TaskId, Validate};
 
@@ -64,6 +67,15 @@ pub type GroupKey = (String, String, Option<String>);
 /// the rule is still being read); the group's tasks then stay pending.
 pub trait CalibrationOracle {
     fn needs_calibration(&self, key: &GroupKey, calibration_runs: u32) -> Option<bool>;
+
+    /// Whether the group's collected runs are not yet in the predictions
+    /// and a fit that takes them in is due. A collected calibration then
+    /// completes only after that fit (until `calibration_max_wait`), so the
+    /// rest of the group is packed with limits learned from the whole
+    /// sample (pilot S6).
+    fn awaits_fit(&self, _key: &GroupKey) -> bool {
+        false
+    }
 }
 
 /// An oracle for tests and for `--no-history`: a fixed answer.
@@ -111,6 +123,12 @@ enum Group {
         sample: Vec<TaskId>,
         outstanding: BTreeSet<TaskId>,
         started_at: f64,
+        /// Re-sampled tasks (`collected` with `resampled`): while one is
+        /// outstanding, the history's run count does not end the
+        /// calibration (the crashed worker's interrupted runs are in the
+        /// history as censored runs). Not replayed: after a co-process
+        /// restart the history rule applies again.
+        resampled: BTreeSet<TaskId>,
     },
     Done,
 }
@@ -357,9 +375,39 @@ impl Planner {
         }
     }
 
-    /// `collected`: rule 5 counts collected sample tasks, whatever their
-    /// outcome.
+    /// `collected` without resampled tasks.
     pub fn collected(&mut self, ids: &[TaskId]) {
+        self.collected_resampled(ids, &[]);
+    }
+
+    /// `collected`: rule 5 counts collected sample tasks, whatever their
+    /// outcome, except the `resampled` ones (their worker ended abnormally
+    /// before they ran to an end; Sebastian, 2026-12-08): an outstanding
+    /// one is replaced by its re-held task in the sample, so the group
+    /// keeps waiting (up to `calibration_max_wait`) and the re-held task is
+    /// packed as a sample task again.
+    pub fn collected_resampled(&mut self, ids: &[TaskId], resampled: &[Resampled]) {
+        for r in resampled {
+            for g in self.groups.values_mut() {
+                if let Group::Sampling {
+                    sample,
+                    outstanding,
+                    resampled,
+                    ..
+                } = g
+                {
+                    if outstanding.remove(&r.old_task_id) {
+                        outstanding.insert(r.task_id.clone());
+                        resampled.insert(r.task_id.clone());
+                        for s in sample.iter_mut() {
+                            if *s == r.old_task_id {
+                                *s = r.task_id.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.forget_outstanding(ids);
     }
 
@@ -395,6 +443,7 @@ impl Planner {
                     sample: g.sample.clone(),
                     outstanding: g.outstanding.iter().cloned().collect(),
                     started_at: g.started_at,
+                    resampled: BTreeSet::new(),
                 },
                 CalibrationState::Done => Group::Done,
             };
@@ -657,6 +706,7 @@ impl Planner {
                 outstanding,
                 started_at,
                 sample,
+                resampled,
             } = g
             {
                 let timed_out = now >= *started_at + hold.calibration_max_wait_s;
@@ -665,9 +715,14 @@ impl Planner {
                 // The history shows enough runs (e.g. it was read only after
                 // the need was assumed): done; a pure function of the
                 // replayed state, so a restarted co-process agrees.
-                let not_needed =
-                    oracle.needs_calibration(&key, hold.calibration_runs) == Some(false);
-                if left == 0 || timed_out || not_needed {
+                // ... unless a re-sampled task is still outstanding (its
+                // crashed attempt is in the history, Sebastian 2026-12-08).
+                let not_needed = outstanding.is_disjoint(resampled)
+                    && oracle.needs_calibration(&key, hold.calibration_runs) == Some(false);
+                // Collected, but the sample is not in the predictions yet:
+                // wait for the refit (bounded by the max wait).
+                let collected = (left == 0 || not_needed) && !oracle.awaits_fit(&key);
+                if collected || timed_out {
                     out.messages.push((
                         Level::Info,
                         format!(
@@ -675,9 +730,9 @@ impl Planner {
                             factor_group.as_deref().map(|f| format!(" group {f}")).unwrap_or_default(),
                             sample.len() - outstanding.len(),
                             sample.len(),
-                            if left == 0 {
+                            if collected && left == 0 {
                                 ""
-                            } else if not_needed {
+                            } else if collected {
                                 " (the history shows enough runs)"
                             } else {
                                 " (max wait reached)"
@@ -908,6 +963,7 @@ impl Planner {
                     outstanding: sample.iter().cloned().collect(),
                     sample,
                     started_at: now,
+                    resampled: BTreeSet::new(),
                 },
             );
         }

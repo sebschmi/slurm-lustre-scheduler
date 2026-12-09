@@ -77,11 +77,13 @@ pub enum Cores {
     /// The largest threads: with equal threads, tasks run one at a time
     /// (sequential fallback batches, Q6).
     Largest,
-    /// One wave (calibration samples, rule 5 / Q3: one short worker): the
+    /// One wave (calibration samples, rule 5 / Q3: short workers): the
     /// capacity is the sum of the tasks' threads and admission memory,
-    /// capped at `max_worker_cores` and the memory cap, and a prefix fits
-    /// only if every task starts at time 0. Past the caps the sample is
-    /// split into further one-wave workers.
+    /// capped at the normal worker shape (Sebastian, 2026-12-08: not a
+    /// whole node; pilot S6 asked for 501,503 MiB), but at least the
+    /// largest task, and at most `max_worker_cores` and the memory cap. A
+    /// prefix fits only if every task starts at time 0. Past the shape the
+    /// sample is split into further one-wave workers.
     OneWave,
 }
 
@@ -205,9 +207,11 @@ impl PackConfig {
             Cores::Largest => (sums.max_threads, sums.max_mem),
             Cores::OneWave => (
                 sums.sum_threads
-                    .min(self.max_worker_cores)
+                    .min(shape.cores.min(self.max_worker_cores))
                     .max(sums.max_threads),
-                sums.sum_mem,
+                sums.sum_mem
+                    .min(floor_mib(shape.mem_bytes))
+                    .max(sums.max_mem),
             ),
         };
         Capacity {

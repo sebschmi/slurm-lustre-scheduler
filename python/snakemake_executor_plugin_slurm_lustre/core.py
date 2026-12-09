@@ -52,6 +52,7 @@ from .formats import (
     Features,
     FormatError,
     HistoryRecord,
+    ManifestFinished,
     ManifestHeader,
     ManifestLine,
     ManifestNotStarted,
@@ -90,7 +91,15 @@ from .formats import (
     to_canonical,
 )
 from .settings import ParsedSettings
-from .slurm import Existence, ExistenceQuery, SlurmCli, is_terminal
+from .slurm import (
+    ConstraintSyntax,
+    Existence,
+    ExistenceQuery,
+    NodeMemCap,
+    SlurmCli,
+    is_terminal,
+    node_mem_cap,
+)
 from .statefiles import (
     ABANDONED,
     BATCH,
@@ -121,6 +130,11 @@ MANIFEST_RETRIES = 3
 #: A pending reason that persists this long is logged once (plan §1.1).
 LONG_PENDING_S = 3600.0
 #: Worker overhead cap: 4 GiB + 3 % of the largest worker (plan §4.2).
+#: Slurm end states of a worker that point to a problem outside its runs
+#: (node, batch step, preemption): warned about, and the dir is kept.
+ABNORMAL_END_STATES = frozenset(
+    {"FAILED", "CANCELLED", "NODE_FAIL", "BOOT_FAIL", "DEADLINE", "PREEMPTED"}
+)
 OVERHEAD_FIXED = 4 << 30
 OVERHEAD_FRACTION = 0.03
 TIME_FLOOR_S = 60.0
@@ -267,17 +281,51 @@ def max_worker_overhead(max_worker_mem_bytes: int) -> int:
     return raw // MIB * MIB
 
 
-def plan_settings(s: ParsedSettings) -> PlanSettings:
+@dataclass(frozen=True)
+class WorkerMemCap:
+    """The largest worker ``--mem`` (bytes, whole MiB) and where it comes
+    from: ``max_worker_mem_gib``, or less if no node that satisfies the
+    workers' constraint has that much memory (sinfo RealMemory)."""
+
+    bytes: int
+    source: str
+
+    @staticmethod
+    def of_setting(s: ParsedSettings) -> WorkerMemCap:
+        gib = s.raw.max_worker_mem_gib
+        return WorkerMemCap(gib << 30, f"max_worker_mem_gib = {gib} GiB")
+
+
+def worker_mem_cap(
+    s: ParsedSettings, node: NodeMemCap | None, constraint: str
+) -> WorkerMemCap:
+    """min(``max_worker_mem_gib``, the largest matching node's RealMemory)."""
+    setting = WorkerMemCap.of_setting(s)
+    if node is None or node.mem_mib * MIB >= setting.bytes:
+        return setting
+    where = f"constraint {constraint!r}" if constraint else "no constraint"
+    return WorkerMemCap(
+        node.mem_mib * MIB,
+        f"RealMemory {node.mem_mib} MiB of the largest node with {where} in "
+        f"partition {node.partition} (sinfo; below max_worker_mem_gib = "
+        f"{s.raw.max_worker_mem_gib} GiB)",
+    )
+
+
+def plan_settings(s: ParsedSettings, cap: WorkerMemCap | None = None) -> PlanSettings:
     raw = s.raw
-    max_mem = raw.max_worker_mem_gib << 30
+    max_mem = (cap or WorkerMemCap.of_setting(s)).bytes
+    # The normal shape never exceeds what the largest task may use.
+    shape_mem = min(
+        raw.worker_mem_gib << 30,
+        max(MIB, (max_mem - max_worker_overhead(max_mem)) // MIB * MIB),
+    )
     return PlanSettings(
         hold_time_s=float(raw.hold_time),
         target_worker_time_s=float(raw.target_worker_time),
         slack=float(raw.slack),
         walltime_extra_s=float(raw.walltime_extra),
-        shapes=[
-            WorkerShape(cores=raw.worker_cores, mem_bytes=raw.worker_mem_gib << 30)
-        ],
+        shapes=[WorkerShape(cores=raw.worker_cores, mem_bytes=shape_mem)],
         max_worker_cores=raw.max_worker_cores,
         max_worker_mem_bytes=max_mem,
         max_walltime_s=float(raw.max_walltime),
@@ -302,12 +350,14 @@ def plan_settings(s: ParsedSettings) -> PlanSettings:
     )
 
 
-def caps_of(s: ParsedSettings) -> outcomes.Caps:
-    max_mem = s.raw.max_worker_mem_gib << 30
+def caps_of(s: ParsedSettings, cap: WorkerMemCap | None = None) -> outcomes.Caps:
+    cap = cap or WorkerMemCap.of_setting(s)
+    max_mem = cap.bytes
     return outcomes.Caps(
         time_cap_s=float(s.task_time_cap),
         mem_cap_bytes=max_mem - max_worker_overhead(max_mem),
         max_limit_retries=s.raw.max_limit_retries,
+        mem_cap_source=cap.source,
     )
 
 
@@ -454,8 +504,11 @@ class Engine:
         self.slurm = slurm or SlurmCli(float(self.raw.slurm_cmd_timeout))
         self.plan_env = plan_env
         self.bash = bash or shutil.which("bash") or "/bin/bash"
+        self.mem_cap = WorkerMemCap.of_setting(settings)
         self.caps = caps_of(settings)
         self.plan_settings = plan_settings(settings)
+        #: Whether sinfo was asked for the node memory (once per run).
+        self.node_mem_checked = False
 
         self.inbox: queue.SimpleQueue[JobRecord] = queue.SimpleQueue()
         self.stop = threading.Event()
@@ -551,11 +604,58 @@ class Engine:
             f"slurm-lustre: run {self.run_id} (state {self.state.root}, "
             f"liveness {self.index.liveness})."
         )
+        self.apply_node_mem_cap()
         self.recover()
         self._ensure_plan()
         self.started = True
         if self.recovery is not None:
             self.recovery.plan_started()
+
+    def apply_node_mem_cap(self) -> None:
+        """Caps the worker memory at the largest node that satisfies the
+        workers' constraint (one ``sinfo`` per run): workers are split
+        rather than sized beyond any node they can get. If sinfo fails or
+        the constraint cannot be evaluated, ``max_worker_mem_gib`` alone
+        caps it (with a warning)."""
+        if self.node_mem_checked:
+            return
+        self.node_mem_checked = True
+        constraint = self.raw.constraint
+        setting = WorkerMemCap.of_setting(self.settings)
+        fallback = (
+            f"; using max_worker_mem_gib ({self.raw.max_worker_mem_gib} GiB) "
+            "as the worker memory cap."
+        )
+        rows, result = self.slurm.sinfo_nodes()
+        if rows is None:
+            self.host.warning(
+                "slurm-lustre: cannot read the node memory "
+                f"({result.describe()})" + fallback
+            )
+            return
+        try:
+            node = node_mem_cap(rows, constraint)
+        except ConstraintSyntax as e:
+            self.host.warning(f"slurm-lustre: {e}" + fallback)
+            return
+        except ValueError as e:
+            self.host.warning(f"slurm-lustre: sinfo: {e}" + fallback)
+            return
+        cap = worker_mem_cap(self.settings, node, constraint)
+        if cap == setting:
+            self.host.debug(
+                f"slurm-lustre: the largest node with constraint {constraint!r} "
+                f"has {node.mem_mib} MiB; the worker memory cap is "
+                f"{setting.source}."
+            )
+            return
+        self.mem_cap = cap
+        self.caps = caps_of(self.settings, cap)
+        self.plan_settings = plan_settings(self.settings, cap)
+        self.host.info(
+            f"slurm-lustre: workers request at most {cap.bytes // MIB} MiB: "
+            f"{cap.source}."
+        )
 
     def recover(self) -> None:
         """Start-up recovery of dead runs (plan §2, :mod:`.recovery`)."""
@@ -1248,6 +1348,9 @@ class Engine:
         assert self.history is not None
         any_failed = False
         rehold: list[Entry] = []
+        #: Re-held runs that did not run to an end (no result, not started,
+        #: interrupted).
+        unended: set[TaskId] = set()
         collected_ids: list[TaskId] = []
         released: list[Any] = []
         records: list[HistoryRecord] = []
@@ -1322,6 +1425,8 @@ class Engine:
                 self._log_rehold(entry, decision, where)
                 entry.own_worker = entry.own_worker or decision.own_worker
                 rehold.append(entry)
+                if not isinstance(line, ManifestFinished):
+                    unended.add(task_id)
         with contextlib.suppress(OSError):
             self.history.flush()
         # B12: every state change of this collection happens before any
@@ -1331,15 +1436,21 @@ class Engine:
         del self.workers[w.seq]
         self.collected_workers += 1
         collected_written = self._index(RunIndexCollected(at=self.now(), seq=w.seq))
-        request = self.mirror.collected(collected_ids)
         new_tasks = []
+        abnormal = self._abnormal_end(w, acct, problem)
+        #: (old, new) task ids of unended runs of an abnormally ended
+        #: worker: not collected for calibration (Sebastian, 2026-12-08).
+        resample: list[tuple[TaskId, TaskId]] = []
         stop = self.stopping or (
             "submission stopped" if self.index_failed or self.cancelled else None
         )
         for entry in rehold:
             self.by_task.pop(entry.task_id, None)
+            old_id = entry.task_id
             entry.task_id = self._next_task_id(entry.jobid)
             self.by_task[entry.task_id] = entry
+            if abnormal is not None and stop is None and old_id in unended:
+                resample.append((old_id, entry.task_id))
             entry.state = "held"
             entry.worker = None
             entry.info = None
@@ -1349,10 +1460,20 @@ class Engine:
                 released += self._finish_error(entry, f"Not retried: {stop}.", [])
             else:
                 new_tasks.append(self._plan_task(entry))
+        request = self.mirror.collected(collected_ids, resample)
+        if abnormal is not None and rehold:
+            jobs = ", ".join(str(e.rec.jobid) for e in rehold)
+            self.host.warning(
+                f"slurm-lustre: {where}: the worker {abnormal}; its "
+                f"{len(rehold)} unfinished run(s) are held again (jobs {jobs}). "
+                f"Its directory is kept for diagnosis: {w.dir}"
+            )
         # Retention last of the state changes (it never raises, R2-3), then
         # the requests to plan --serve.
         if collected_written:
-            self._retention(w, any_failed or w.manifest_unreadable)
+            self._retention(
+                w, any_failed or w.manifest_unreadable or abnormal is not None
+            )
         if records:
             from .formats import ObserveRequest
 
@@ -1362,13 +1483,37 @@ class Engine:
             )
         if request is not None:
             ids = request.task_ids
+            resampled = request.resampled
             self._soft(
                 "collected",
-                lambda: self._ack(lambda i: CollectedRequest(id=i, task_ids=ids)),
+                lambda: self._ack(
+                    lambda i: CollectedRequest(id=i, task_ids=ids, resampled=resampled)
+                ),
             )
         if new_tasks:
             self._add_soft([e for e in rehold if self.entries.get(e.rec.job) is e])
         self._unblock(released)
+
+    def _abnormal_end(self, w: Worker, acct: str | None, problem: str) -> str | None:
+        """Why a worker ended abnormally (pilot S6b: FAILED 0:7, SIGBUS),
+        or None. Normal ends: COMPLETED, OUT_OF_MEMORY (a task's kernel OOM
+        marks the whole job, K2), TIMEOUT (walltime: runs are interrupted
+        and held again by design), and every end the plugin caused itself
+        (scancel at a cancel, shutdown or fatal pending reason)."""
+        if (
+            self.cancelled
+            or self.draining
+            or w.last_scancel > 0
+            or w.fatal_reason is not None
+            or w.ever_tombstoned
+        ):
+            return None
+        state = acct.split()[0].rstrip("+") if acct else ""
+        if state in ABNORMAL_END_STATES:
+            return f"ended {state} in Slurm"
+        if problem == "the worker wrote no manifest":
+            return "wrote no manifest"
+        return None
 
     def _log_rehold(self, entry: Entry, d: outcomes.Decision, where: str) -> None:
         if d.limit_hit is not None and d.escalated is not None:

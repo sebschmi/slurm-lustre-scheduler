@@ -242,6 +242,15 @@ pub struct Prediction {
     pub cold_start: bool,
 }
 
+/// A sample task of an abnormally ended worker that did not run to an end,
+/// and the id of its re-held task (`collected`, Sebastian 2026-12-08).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Resampled {
+    pub old_task_id: TaskId,
+    pub task_id: TaskId,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TaskPrediction {
@@ -503,6 +512,12 @@ pub enum PlanRequest {
     Collected {
         id: u64,
         task_ids: Vec<TaskId>,
+        /// Sample tasks among `task_ids` that did not run to an end
+        /// because their worker ended abnormally (Sebastian, 2026-12-08):
+        /// they are not collected for rule 5; their re-held task (the new
+        /// id, sent with `add` afterwards) takes their place in the sample.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resampled: Option<Vec<Resampled>>,
     },
     /// Back to held (the worker was abandoned).
     Release {
@@ -832,8 +847,29 @@ impl Validate for PlanRequest {
             }
             PlanRequest::Remove { task_ids, .. }
             | PlanRequest::Unblock { task_ids, .. }
-            | PlanRequest::Submitted { task_ids, .. }
-            | PlanRequest::Collected { task_ids, .. } => check_unique("task_id", task_ids),
+            | PlanRequest::Submitted { task_ids, .. } => check_unique("task_id", task_ids),
+            PlanRequest::Collected {
+                task_ids,
+                resampled,
+                ..
+            } => {
+                check_unique("task_id", task_ids)?;
+                let resampled: &[Resampled] = resampled.as_ref().map_or(&[], Vec::as_slice);
+                if let Some(r) = resampled
+                    .iter()
+                    .find(|r| !task_ids.contains(&r.old_task_id))
+                {
+                    return Err(format!(
+                        "resampled task {} is not among task_ids",
+                        r.old_task_id
+                    ));
+                }
+                check_unique(
+                    "resampled old_task_id",
+                    resampled.iter().map(|r| &r.old_task_id),
+                )?;
+                check_unique("resampled task_id", resampled.iter().map(|r| &r.task_id))
+            }
             PlanRequest::Observe { records, .. } => records.iter().try_for_each(Validate::validate),
             PlanRequest::Calibration { groups, .. } => {
                 groups.iter().try_for_each(Validate::validate)

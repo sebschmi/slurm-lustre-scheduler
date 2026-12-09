@@ -1485,21 +1485,43 @@ class ReplayMirror:
             else:
                 self.packable_since[change.task_id] = change.packable_since
 
-    def collected(self, task_ids: Iterable[TaskId]) -> CollectedRequest | None:
+    def collected(
+        self,
+        task_ids: Iterable[TaskId],
+        rehold: Iterable[tuple[TaskId, TaskId]] = (),
+    ) -> CollectedRequest | None:
         """Records collected tasks (whatever their outcome) and returns the
         ``collected`` request to send (with id 0; set the real one), or
-        None if there is nothing to send."""
+        None if there is nothing to send.
+
+        ``rehold``: (old id, new id) of runs whose worker ended abnormally
+        before they ran to an end (Sebastian, 2026-12-08). An outstanding
+        sample task among them is not collected: its re-held task takes its
+        place in the sample (as ``plan --serve`` does with ``resampled``)."""
         ids = list(task_ids)
         if not ids:
             return None
+        outstanding = {t for g in self.groups.values() for t in g.outstanding}
+        resampled = [
+            Resampled(old_task_id=old, task_id=new)
+            for old, new in rehold
+            if old in outstanding
+        ]
+        swap = {r.old_task_id: r.task_id for r in resampled}
         done = set(ids)
         for key, group in self.groups.items():
             if any(t in done for t in group.outstanding):
                 self.groups[key] = dataclasses.replace(
-                    group, outstanding=[t for t in group.outstanding if t not in done]
+                    group,
+                    sample=[swap.get(t, t) for t in group.sample],
+                    outstanding=[
+                        swap.get(t, t)
+                        for t in group.outstanding
+                        if t not in done or t in swap
+                    ],
                 )
         self.forget(ids)
-        return CollectedRequest(id=0, task_ids=ids)
+        return CollectedRequest(id=0, task_ids=ids, resampled=resampled or None)
 
     def forget(self, task_ids: Iterable[TaskId]) -> None:
         """Tasks that left the held set (submitted or removed)."""
@@ -1641,14 +1663,35 @@ class SubmittedRequest(_Request):
 
 
 @dataclass(frozen=True, kw_only=True)
+class Resampled(_Record):
+    """A sample task of an abnormally ended worker that did not run to an
+    end, and the id of its re-held task (Sebastian, 2026-12-08)."""
+
+    old_task_id: TaskId
+    task_id: TaskId
+
+
+@dataclass(frozen=True, kw_only=True)
 class CollectedRequest(_Request):
-    """Tasks that were collected, whatever their outcome (rule 5)."""
+    """Tasks that were collected, whatever their outcome (rule 5), except
+    the ``resampled`` ones: their re-held task takes their place in the
+    calibration sample."""
 
     TAG = "collected"
     task_ids: list[TaskId]
+    resampled: list[Resampled] | None = None
 
     def validate(self) -> None:
         _unique("task_id", self.task_ids)
+        if self.resampled is not None:
+            ids = set(self.task_ids)
+            for r in self.resampled:
+                if r.old_task_id not in ids:
+                    raise ValueError(
+                        f"resampled task {r.old_task_id} is not among task_ids"
+                    )
+            _unique("resampled old_task_id", (r.old_task_id for r in self.resampled))
+            _unique("resampled task_id", (r.task_id for r in self.resampled))
 
 
 @dataclass(frozen=True, kw_only=True)

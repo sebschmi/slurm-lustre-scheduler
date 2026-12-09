@@ -154,9 +154,13 @@ impl Structure {
         raw_inputs.dedup();
         let pair_inputs: Vec<u32> = raw_inputs.iter().map(|&(_, i)| i).collect();
         let mut kept: Vec<usize> = Vec::new();
+        // Not kept, but a never-seen value of them is noticed (constant or
+        // duplicate columns; not the ones nested in the input).
+        let mut others: Vec<usize> = Vec::new();
         for c in 0..names.len() {
             let col: Vec<u32> = present.iter().map(|&r| raw_values[r as usize][c]).collect();
             if n_distinct(&col) <= 1 {
+                others.push(c);
                 continue;
             }
             if data.has_input {
@@ -172,16 +176,33 @@ impl Structure {
                 let other: Vec<u32> = present.iter().map(|&r| raw_values[r as usize][k]).collect();
                 same_partition(&col, &other)
             }) {
+                others.push(c);
                 continue;
             }
             kept.push(c);
         }
+        let other_columns: Vec<(String, Vec<String>)> = others
+            .iter()
+            .map(|&c| {
+                let mut seen: Vec<u32> =
+                    present.iter().map(|&r| raw_values[r as usize][c]).collect();
+                seen.sort_unstable();
+                seen.dedup();
+                let mut values: Vec<String> = seen
+                    .iter()
+                    .map(|&v| data.strings.get(v).to_owned())
+                    .collect();
+                values.sort();
+                (names[c].clone(), values)
+            })
+            .collect();
         let k = kept.len();
         let mut levels = Levels {
             columns: kept.iter().map(|&c| names[c].clone()).collect(),
             values: vec![Dict::default(); k],
             pairs: vec![Dict::default(); k * k.saturating_sub(1) / 2],
             has_input: data.has_input,
+            other_columns,
             ..Levels::default()
         };
         let pair_cols = levels.pair_columns();

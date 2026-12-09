@@ -52,7 +52,7 @@ Snakemake hands the plugin each round's newly ready jobs as one list (`run_jobs`
 2. **The oldest held run has waited the hold time.** This is a plugin setting, default **30 s**.
 3. **Nothing more can arrive soon:** no workers are running and Snakemake has no further ready jobs, for example at the end of the pipeline or in a narrow part of the DAG.
 4. **A run is predicted to take longer than about 1 h:** it is submitted at once in its own worker.
-5. **Calibration of a new code version (Q3):** when a (rule, version) has fewer than 20 measured runs, 20 random runs are submitted first in one short worker. The rest of that rule/version is held until they are collected, or at most 20 min (setting).
+5. **Calibration of a new code version (Q3):** when a (rule, version) has fewer than 20 measured runs, 20 random runs are submitted first in short workers that run them in one wave, each at most the normal worker size (Sebastian, 2026-12-08). The rest of that rule/version is held until they are collected, or at most 20 min (setting). A sample run that did not run to an end because its worker ended abnormally is run again and waited for (Sebastian, 2026-12-08).
 
 Each submission by rules 1–3 packs all held runs into as few workers as possible. A long run (rule 4) or a calibration sample (rule 5) is submitted on its own and does not flush the other held runs (I1). Holding is checked in the regular status check (`check_active_jobs`), so there is no extra thread. Held jobs live only in memory: if Snakemake dies before they are submitted, it schedules them again on restart. Once submitted, the batch file in the worker's directory is the durable record.
 
@@ -91,7 +91,7 @@ Predict log(time) and log(peak memory) per run as a sum of four parts:
 1. **Parameter part:** learned across all runs, so that parameter sets never run before still get an estimate.
 2. **Input part:** a per-input difficulty, shrunk toward the mean while the input has little data. Averaging on log scale gives roughly the median, so the rare huge runs don't skew it; new inputs get that estimate.
 3. **Code-version factor:** a multiplicative factor per code version. It starts at 1 with high uncertainty and is calibrated from the first finished runs of the new version, optionally from a small, diverse calibration batch run first.
-4. **Uncertainty:** the request is a high percentile of the predicted range. That range is wider for new inputs, unseen parameter sets and fresh code versions.
+4. **Uncertainty:** the request is a high percentile of the predicted range. That range is wider for new inputs, unseen parameter sets and fresh code versions, and much wider for a parameter value never seen (Sebastian, 2026-12-08: variance at least 2.5 in log time, 1.0 in log memory).
 
 Exact history (the same parameters and input as an earlier run) is not a separate rule; it is the strongest evidence in the same model.
 
@@ -145,6 +145,7 @@ The adversarial review is in #3, and the plan's questions in #4–#6. Sebastian'
 - **I1:** long runs and calibration samples are submitted alone and don't flush the other held runs.
 - **I2:** avoid needing `--rerun-incomplete` after a crash if that takes little effort; otherwise document it.
 - **I3:** one TMPDIR per worker (written only from the worker's node, so there are no cross-node directory locks).
+- **Pilot decisions (2026-12-08, S6/S6b):** a worker's memory is at most the largest node that satisfies the constraint; one-wave calibration workers are at most the normal worker size (a larger single task still gets a worker that holds it); sample runs of an abnormally ended worker count as collected only if they ran to an end, the others are run again and waited for. A never-seen parameter value gets a wide prior (variance at least 2.5 in log time and 1.0 in log memory, from the evaluation data), also for a column that was constant in the fitted runs.
 - **Packaging:** license BSD-2-Clause; runtime dependency `snakemake>=9.27,<10`.
 
 ## Open

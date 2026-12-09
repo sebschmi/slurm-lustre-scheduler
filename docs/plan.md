@@ -377,8 +377,10 @@ Records are deduplicated on read by (run_id, worker, task_id).
 
 **Rule 5 in detail.** Setting `calibration_runs`, default 20; 0 disables the rule.
 - When a (rule, factor group) of the current version has fewer than `calibration_runs` observations, the plugin draws one sample of `calibration_runs` packable jobs of the group, once per run, after its first `hold_time`.
-- The sample goes into **one** short worker (Q3 answer), split only if it cannot fit into one worker's capacity.
+- The sample goes into short one-wave workers (Q3 answer): each at most the normal worker shape (`worker_cores`, `worker_mem_gib`; a single larger task gets a worker that holds it, within the caps), so a sample that does not fit one is split into more workers [Sebastian, 2026-12-08: not a whole node; pilot S6 asked for 501,503 MiB].
 - The rest of the group waits until the sample is collected (censored, failed or interrupted results count as collected) or until `calibration_max_wait` (20 min) has passed.
+- Exception [Sebastian, 2026-12-08]: a sample run whose worker ended abnormally (Slurm FAILED, CANCELLED not by the plugin, NODE_FAIL, BOOT_FAIL, DEADLINE, PREEMPTED, or no manifest) and that did not run to an end (no result, not started, interrupted) is not collected: its re-held task takes its place in the sample (`collected` with `resampled`) and goes out as a sample task again, and the group keeps waiting for it (also when the history already shows enough runs, since the crashed attempt is in it as a censored run). A run that finished before its worker crashed counts as usual. `calibration_max_wait` still bounds the wait. (Pilot S6b: worker -7 ended FAILED 0:7 and the calibration completed with half of its sample.)
+- A collected sample completes the calibration only once it is in the predictions: while a refit of the rule that takes in the sample runs is due (a version in the fit takes new runs in only through a refit, not through `observe`), the rest keeps waiting (pilot S6: the rest of tsalign was packed with a model fitted on 9 of the 20 sample runs, all with `no_ts=yes`, and got the 256 MiB / 60 s floors). `calibration_max_wait` still bounds the wait.
 - When calibration completes, the plugin logs one info message.
 
 **What is packed** [I1 confirmed 2026-12-01]: rules 1–3 pack all packable jobs; rule 4 submits the long run only; rule 5 submits the sample only. Rule 1 is judged per pool (shell tasks and fallback tasks separately) [plan choice, #16].
@@ -485,6 +487,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
 
 **Prediction:**
 - An unseen level adds 0 with variance τ².
+- **A never-seen parameter value** [Sebastian, 2026-12-08] adds 0 with variance max(τ²_block, τ²_unseen), with τ²_unseen = 2.5 (log time) and 1.0 (log memory); this also holds for a column the fit dropped as constant or as a duplicate of a kept column (the model keeps their seen values; columns nested in the input are not watched). The values are the mean squared error of predicting one value of a parameter from its other values on matched runs (same other parameters, same input), pooled over the 24 varying (group, column) cases of the evaluation data, weighted by matched runs (2.4 and 0.9). New combinations of seen values (pairs, parameter sets) keep their block's τ². Seen values are unchanged.
 - A seen level adds τ²σ²/(nτ²+σ²).
 - sd² = Σ component variances + σ².
 - Limits: exp(mu + z_q·sd), with q_time 0.99 and q_mem 0.8; floors 60 s / 0.25 GB; caps as in §4.2.

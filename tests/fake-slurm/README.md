@@ -1,6 +1,6 @@
 # Fake Slurm
 
-A fake `sbatch`, `squeue`, `sacct` and `scancel` for the integration tests (plan §6 P3, issue #14). Jobs run as local processes; no network, no cluster, no daemon. Pure standard library, Python ≥ 3.11, Linux only (`/proc`, `prctl`).
+A fake `sbatch`, `squeue`, `sacct`, `scancel` and `sinfo` for the integration tests (plan §6 P3, issue #14). Jobs run as local processes; no network, no cluster, no daemon. Pure standard library, Python ≥ 3.11, Linux only (`/proc`, `prctl`).
 
 ## Use
 
@@ -67,6 +67,7 @@ Checked against Slurm 25.11.4 on turso (read-only commands and man pages, 2026-1
 | squeue | `--me`, `-u`, `-n/--name` (exact match, comma list), `-j/--jobs` (`-j1,2`, `-j 1`, `--jobs=`), `-t/--states` (comma list, compact or long, case-insensitive, `all`) ✓ man, `-p`, `-h/--noheader`, `-o/--format` with `%[.][width]x` for `i A j T t r R u P M l D C m S e V N Z o k f`, default and `-l` formats | ✓ turso: `%r` is `None` for running jobs; one unknown/purged id → `slurm_load_jobs error: Invalid job id specified`, exit 1; several ids → unknown ones ignored, exit 0; `-j <ended id>` without `-t` → empty, exit 0; `-t all` lists ended jobs (reason `None` for COMPLETED) within MinJobAge (300 s). Sorted by job id (real: partition, state, priority). |
 | sacct | `-j/--jobs`, `--name` (exact ✓ turso: `--name=tse` does not match `tse-probe`), `-D/--duplicates` (all runs of a requeued job ✓ man), `-S/-E` (all man formats; ✓ turso: start after end → error, exit 1; `bogus` → `Invalid time specification (pos=0): bogus`), default window midnight / epoch with `-j` ✓ man, `-X`, `-n`, `-o` (incl. `Field%width`), `-P/--parsable2`, `-p`, `--delimiter`, `-s`, `-u`, `-a`, `-b`, `-D`, `-L`; fields JobID, JobIDRaw, JobName, State, ExitCode, Submit, Start, End, Elapsed, Timelimit, Partition, Account, AllocCPUS, ReqCPUS, ReqMem, User, UID, NodeList, WorkDir, Comment, Reason, Constraints | ✓ turso: fixed width, JobID left-justified, all other columns (and headers) right-justified, one blank after every column, `+` on truncation (`OUT_OF_ME+`); `-P` gives full values (`OUT_OF_MEMORY`, `CANCELLED by <uid>`). Without `-X`: `.batch` and `.extern` rows. |
 | scancel | ids (space or comma separated), `--me`, `-u`, `-n/--name/--jobname` (exact), `-t`, `-p`, `-s/--signal` with `-b`/`-f`, `-Q`, `-v` | Unknown/purged id → `scancel: error: Kill job error on job id N: Invalid job id specified`, exit 1; already ended (within MinJobAge) → silent, exit 0 (real scancel ignores ESLURM_ALREADY_DONE when cancelling); filters without matches → exit 0. Not checked on turso (scancel is not read-only). |
+| sinfo | `-N` with `-o` (`%N %P %m %f %c`), `-h/--noheader`, `-p`; faults like squeue | The node list only: the job node (`node_name`, RealMemory `node_mem_mib` = 514000, features `node_features` = turso's ukko features, in `partition`, marked `*` as the default) plus `extra_nodes` (dicts: name, partition, mem_mib, features), which only sinfo shows. |
 
 ## Limitations
 

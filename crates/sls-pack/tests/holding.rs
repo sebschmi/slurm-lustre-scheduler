@@ -332,6 +332,125 @@ fn calibration_rest_waits_until_collected_or_timeout() {
     assert_eq!(packed_ids(&out).len(), 2);
 }
 
+/// Pilot S6: a collected sample completes the calibration only once a
+/// fit has taken it in; the max wait still bounds that.
+#[test]
+fn collected_calibration_waits_for_the_refit() {
+    struct Stale(std::cell::Cell<bool>);
+    impl CalibrationOracle for Stale {
+        fn needs_calibration(&self, _: &GroupKey, _: u32) -> Option<bool> {
+            // The collected sample reached the history.
+            Some(false)
+        }
+        fn awaits_fit(&self, _: &GroupKey) -> bool {
+            self.0.get()
+        }
+    }
+    let done = |out: &PackOutcome| {
+        out.state_changes
+            .iter()
+            .any(|c| matches!(c, StateChange::CalibrationDone { .. }))
+    };
+    let mut p = planner_with(|s| s.calibration_runs = 3);
+    for n in 0..6 {
+        add(&mut p, n, 1, 60.0);
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    let sample: Vec<TaskId> = packed_ids(&p.pack(T0 + 30.0, &BUSY, false, &CAL))
+        .into_iter()
+        .collect();
+    p.submitted(&sample);
+    p.collected(&sample);
+    let oracle = Stale(std::cell::Cell::new(true));
+    let out = p.pack(T0 + 100.0, &IDLE, true, &oracle);
+    assert!(!done(&out));
+    assert!(out.workers.is_empty(), "the rest waits for the refit");
+    oracle.0.set(false);
+    let out = p.pack(T0 + 110.0, &IDLE, true, &oracle);
+    assert!(done(&out));
+    assert_eq!(packed_ids(&out).len(), 3);
+
+    // A refit that never comes: the max wait ends it.
+    let mut p = planner_with(|s| s.calibration_runs = 2);
+    for n in 0..4 {
+        add(&mut p, n, 1, 60.0);
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    let sample: Vec<TaskId> = packed_ids(&p.pack(T0 + 30.0, &BUSY, false, &CAL))
+        .into_iter()
+        .collect();
+    p.submitted(&sample);
+    p.collected(&sample);
+    let oracle = Stale(std::cell::Cell::new(true));
+    assert!(!done(&p.pack(T0 + 1229.0, &BUSY, false, &oracle)));
+    assert!(done(&p.pack(T0 + 1230.0, &BUSY, false, &oracle)));
+}
+
+/// Sebastian (2026-12-08): a sample task whose worker ended abnormally
+/// before it ran to an end is not collected; its re-held task takes its
+/// place in the sample, is packed as a sample task again, and the group
+/// keeps waiting for it (bounded by the max wait).
+#[test]
+fn resampled_task_keeps_the_calibration_waiting() {
+    use sls_schema::protocol::Resampled;
+    let mut p = planner_with(|s| s.calibration_runs = 3);
+    for n in 0..6 {
+        add(&mut p, n, 1, 60.0);
+    }
+    p.pack(T0, &BUSY, false, &CAL);
+    let sample: Vec<TaskId> = packed_ids(&p.pack(T0 + 30.0, &BUSY, false, &CAL))
+        .into_iter()
+        .collect();
+    p.submitted(&sample);
+    // The worker crashed: one run finished ok before, two did not.
+    let again = TaskId::new(sample[1].jobid(), 2);
+    let again2 = TaskId::new(sample[2].jobid(), 2);
+    p.collected_resampled(
+        &sample,
+        &[
+            Resampled {
+                old_task_id: sample[1].clone(),
+                task_id: again.clone(),
+            },
+            Resampled {
+                old_task_id: sample[2].clone(),
+                task_id: again2.clone(),
+            },
+        ],
+    );
+    let groups = p.calibration_groups();
+    assert_eq!(groups[0].outstanding, [again.clone(), again2.clone()]);
+    assert!(groups[0].sample.contains(&again) && !groups[0].sample.contains(&sample[1]));
+    // The re-held tasks come back with `add`; they are packed as samples
+    // at once, the rest keeps waiting.
+    let mut t = task(sample[1].jobid(), "align", 1);
+    t.task_id = again.clone();
+    p.add(t, prediction(60.0, 100 * MIB));
+    let mut t = task(sample[2].jobid(), "align", 1);
+    t.task_id = again2.clone();
+    p.add(t, prediction(60.0, 100 * MIB));
+    // The crashed attempts are in the history (censored): even if it now
+    // shows enough runs, the re-sampled tasks are waited for.
+    let out = p.pack(T0 + 100.0, &IDLE, true, &NO_CAL);
+    assert!(!out
+        .state_changes
+        .iter()
+        .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
+    assert_eq!(reasons(&out), [PackReason::Calibration]);
+    assert_eq!(
+        packed_ids(&out),
+        [again.clone(), again2.clone()].into_iter().collect()
+    );
+    p.submitted(&[again.clone(), again2.clone()]);
+    p.collected(&[again, again2]);
+    let out = p.pack(T0 + 110.0, &IDLE, true, &CAL);
+    assert!(out
+        .state_changes
+        .iter()
+        .any(|c| matches!(c, StateChange::CalibrationDone { .. })));
+    assert_eq!(packed_ids(&out).len(), 3);
+}
+
 #[test]
 fn calibration_once_per_run_and_disabled_with_zero() {
     let mut p = planner_with(|s| s.calibration_runs = 2);
@@ -1040,11 +1159,42 @@ fn calibration_sample_worker_is_one_wave() {
     }
     p.pack(T0, &BUSY, false, &CAL);
     let out = p.pack(T0 + 30.0, &BUSY, false, &CAL);
-    assert_eq!(reasons(&out), [PackReason::Calibration]);
-    let w = &out.workers[0];
-    assert_eq!(w.tasks.len(), 20);
-    assert_eq!((w.cores, w.admission_cores), (80, 80));
-    assert!(w.walltime_s <= 600.0 * 1.3 + 360.0 + 60.0);
+    // At most the normal shape (16 cores, Sebastian 2026-12-08): 20 x 4
+    // threads make 5 one-wave workers of 4 runs.
+    assert_eq!(reasons(&out), [PackReason::Calibration; 5]);
+    for w in &out.workers {
+        assert_eq!(w.tasks.len(), 4);
+        assert_eq!((w.cores, w.admission_cores), (16, 16));
+        assert!(w.walltime_s <= 600.0 * 1.3 + 360.0 + 60.0);
+    }
+}
+
+/// Sebastian (2026-12-08): a one-wave calibration worker is at most the
+/// normal shape in memory too; a single task larger than the shape still
+/// gets a worker big enough for it.
+#[test]
+fn calibration_sample_workers_fit_the_normal_shape() {
+    let mut p = planner_with(|s| s.calibration_runs = 6);
+    for n in 0..6 {
+        p.add(task(n, "align", 1), prediction(600.0, 30 * GIB));
+    }
+    p.add(task(6, "big", 1), prediction(600.0, 100 * GIB));
+    p.pack(T0, &BUSY, false, &CAL);
+    let out = p.pack(T0 + 30.0, &BUSY, false, &CAL);
+    let shape_mem = settings().shapes[0].mem_bytes;
+    let mut runs = 0;
+    for w in &out.workers {
+        assert_eq!(w.reason, PackReason::Calibration);
+        runs += w.tasks.len();
+        if w.tasks.iter().any(|t| t.task_id == id(6)) {
+            assert_eq!(w.tasks.len(), 1);
+            assert!(w.admission_mem_bytes >= 100 * GIB);
+        } else {
+            assert!(w.admission_mem_bytes <= shape_mem, "{w:?}");
+            assert!(w.tasks.len() <= 2);
+        }
+    }
+    assert_eq!(runs, 7);
 }
 
 /// R2-4: an escalated run is ordered by at least the bound it exceeded.
