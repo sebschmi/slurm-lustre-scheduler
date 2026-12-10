@@ -51,6 +51,43 @@ rule m:
     ), result
 
 
+def test_e2e_limit_hit_is_retried_in_the_worker(wf: Workflow) -> None:
+    """Q9: a memory limit hit whose doubled limit fits the worker's
+    admission memory (4 x 300 MiB, the others done by then) is retried in
+    the same worker; one worker, one success per job, a history record per
+    attempt. (The test above is the case that does not fit: one job per
+    worker, so the retry goes back to the main process.)"""
+    wf.write(
+        f"""
+rule all:
+    input: expand("m/{{i}}/out.txt", i=range(4))
+
+rule m:
+    output: "m/{{i}}/out.txt"
+    resources: mem_mb=300, runtime=1
+    shell: "echo try >> m{{wildcards.i}}.count; if [ {{wildcards.i}} = 0 ]; then {HOG.format(mb=450)}; else sleep 1; fi; echo ok > {{output}}"
+"""
+    )
+    result = wf.run(settings={"keep-worker-dirs": "always"})
+    assert result.returncode == 0, result
+    assert (wf.dir / "m0.count").read_text().count("try") == 2
+    assert len(wf.jobs()) == 1, result.output
+    assert "was retried in that worker" in result.output, result
+    history = [
+        json.loads(line)
+        for p in (wf.state / "history" / "m").glob("*Z-*")
+        for line in p.read_text().splitlines()
+    ]
+    first = [r for r in history if r["outcome"] == "mem_limit"]
+    assert len(first) == 1
+    (retry,) = [r for r in history if r.get("worker_attempt") == 2]
+    assert retry["outcome"] == "ok"
+    assert retry["worker"] == first[0]["worker"]
+    assert retry["mem_limit_bytes"] >= 2 * first[0]["mem_limit_bytes"]
+    manifest = next((wf.state / "workers").rglob("manifest.jsonl")).read_text()
+    assert '"event":"retried"' in manifest
+
+
 def test_e2e_retries_with_resources_rendering_rule(wf: Workflow) -> None:
     """D8: a rule that renders {resources} into its command: the limit hit
     goes to Snakemake, which retries with attempt 2; the escalated limit is

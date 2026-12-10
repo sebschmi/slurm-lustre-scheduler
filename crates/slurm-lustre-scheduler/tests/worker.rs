@@ -1776,3 +1776,235 @@ fn many_short_tasks_all_finish() {
     }
     assert!(done.elapsed < Duration::from_secs(30), "{:?}", done.elapsed);
 }
+
+// ---------------------------------------------------------------------------
+// In-worker retries (Q9, plan §3.3 step 8a)
+
+/// Enables in-worker retries: the worker's caps and the task's declared
+/// values (far above, so no hit is counted).
+fn enable_retries(s: &mut Setup) {
+    s.worker().insert(
+        "retry".into(),
+        json!({"time_cap_s": 40_000.0, "mem_cap_bytes": 100 * 1024 * MIB}),
+    );
+}
+
+fn task_retry() -> Value {
+    json!({"declared_time_s": 3600.0, "declared_mem_bytes": 100 * 1024 * MIB})
+}
+
+/// A `retried` line: (attempt, time limit, memory limit, admission memory).
+type RetriedLimits = (u32, f64, u64, u64);
+
+/// The outcome of each attempt and the `retried` lines' limits.
+fn attempts(done: &Done, task_id: &str) -> (Vec<Outcome>, Vec<RetriedLimits>) {
+    let mut outcomes = Vec::new();
+    let mut retried = Vec::new();
+    for line in done.lines(task_id) {
+        match line {
+            ManifestLine::Finished { outcome, .. } => outcomes.push(*outcome),
+            ManifestLine::Retried {
+                attempt,
+                time_limit_s,
+                mem_limit_bytes,
+                admission_mem_bytes,
+                ..
+            } => retried.push((
+                *attempt,
+                *time_limit_s,
+                *mem_limit_bytes,
+                *admission_mem_bytes,
+            )),
+            _ => {}
+        }
+    }
+    (outcomes, retried)
+}
+
+fn start_times(done: &Done, task_id: &str) -> Vec<f64> {
+    done.lines(task_id)
+        .iter()
+        .filter_map(|l| match l {
+            ManifestLine::Started { at, .. } => Some(*at),
+            _ => None,
+        })
+        .collect()
+}
+
+fn end_time(done: &Done, task_id: &str) -> f64 {
+    match done.last(task_id) {
+        ManifestLine::Finished { at, .. } => *at,
+        other => panic!("{task_id}: not finished: {other:?}"),
+    }
+}
+
+#[test]
+fn time_limit_hit_is_retried_in_the_worker_with_the_limit_doubled() {
+    let mut s = Setup::new();
+    enable_retries(&mut s);
+    s.worker().insert("kill_delay_s".into(), json!(0.5));
+    let t = s.task(1, "sleep 3; echo done");
+    t.insert("time_limit_s".into(), json!(0.5));
+    t.insert("retry".into(), task_retry());
+    let done = s.run();
+    done.assert_success();
+    let (outcomes, retried) = attempts(&done, "1-1");
+    assert_eq!(
+        outcomes,
+        [Outcome::TimeLimit, Outcome::TimeLimit, Outcome::Ok],
+        "{:#?}",
+        done.lines("1-1")
+    );
+    assert_eq!(retried.len(), 2);
+    assert_eq!((retried[0].0, retried[1].0), (2, 3));
+    // 2 × max(limit, wall, 1 s): each at least double the one before.
+    assert_eq!(retried[0].1, 2.0, "{retried:?}");
+    assert!(retried[1].1 >= 2.0 * retried[0].1, "{retried:?}");
+    assert_eq!(retried[0].2, 1024 * MIB, "memory unchanged");
+    assert_eq!(s.read_task_file("1-1", "out"), "done\n");
+    assert!(s.log().contains("retried in this worker (attempt 3)"));
+}
+
+#[test]
+fn memory_limit_hit_is_retried_in_the_worker_with_the_limit_doubled() {
+    let mut s = Setup::new();
+    enable_retries(&mut s);
+    let t = s.task(1, &hog(100, 0.5));
+    t.insert("mem_limit_bytes".into(), json!(32 * MIB));
+    t.insert("admission_mem_bytes".into(), json!(32 * MIB));
+    t.insert("retry".into(), task_retry());
+    let done = s.run();
+    done.assert_success();
+    let (outcomes, retried) = attempts(&done, "1-1");
+    assert_eq!(
+        outcomes.last(),
+        Some(&Outcome::Ok),
+        "{:#?}",
+        done.lines("1-1")
+    );
+    assert!(outcomes[..outcomes.len() - 1]
+        .iter()
+        .all(|o| *o == Outcome::MemLimit));
+    assert_eq!(retried.len(), outcomes.len() - 1);
+    let mut before = 32 * MIB;
+    for (_, time, mem, admission) in &retried {
+        assert!(*mem >= 2 * before, "{retried:?}");
+        assert_eq!(*admission, *mem, "admission follows the limit");
+        assert_eq!(*time, 60.0, "time unchanged");
+        before = *mem;
+    }
+}
+
+#[test]
+fn memory_retry_that_does_not_fit_the_worker_is_left_to_the_plugin() {
+    let mut s = Setup::new();
+    enable_retries(&mut s);
+    // 2 × 32 MiB or more never fits 48 MiB of admission memory.
+    s.worker()
+        .insert("admission_mem_bytes".into(), json!(48 * MIB));
+    let t = s.task(1, &hog(100, 0.5));
+    t.insert("mem_limit_bytes".into(), json!(32 * MIB));
+    t.insert("admission_mem_bytes".into(), json!(32 * MIB));
+    t.insert("retry".into(), task_retry());
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(done.outcome("1-1"), Outcome::MemLimit);
+    assert!(attempts(&done, "1-1").1.is_empty());
+    assert!(s.log().contains("does not fit the worker"), "{}", s.log());
+}
+
+#[test]
+fn time_retry_that_does_not_fit_the_walltime_is_left_to_the_plugin() {
+    // Walltime ends in 93 s, grace 30: 93 − 30 − 60 = 3 s of budget; the
+    // doubled limit (≥ 2 × 1.6 s) does not fit.
+    let mut s = Setup::new();
+    enable_retries(&mut s);
+    s.worker().insert("grace_s".into(), json!(30.0));
+    s.worker().insert("term_lead_s".into(), json!(5.0));
+    s.worker().insert("kill_delay_s".into(), json!(0.5));
+    s.env("SLURM_JOB_END_TIME", now_unix() as u64 + 93);
+    let t = s.task(1, "sleep 5");
+    t.insert("time_limit_s".into(), json!(1.6));
+    t.insert("retry".into(), task_retry());
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(done.outcome("1-1"), Outcome::TimeLimit);
+    assert!(attempts(&done, "1-1").1.is_empty());
+    assert!(s.log().contains("remaining walltime"), "{}", s.log());
+}
+
+#[test]
+fn no_retry_without_the_batch_settings_or_after_a_kernel_oom_kill() {
+    let mut s = Setup::new();
+    let events = s.dir.with_file_name("memory.events");
+    fs::write(&events, "oom_kill 0\n").unwrap();
+    s.worker()
+        .insert("memory_events_path".into(), json!(events.to_str().unwrap()));
+    enable_retries(&mut s);
+    s.worker().insert("admission_cores".into(), json!(1));
+    s.worker().insert("kill_delay_s".into(), json!(0.5));
+    let ev = events.to_str().unwrap();
+    // A kernel OOM kill: back to the plugin (it doubles the memory).
+    s.task(1, &format!("printf 'oom_kill 1\\n' > {ev}; kill -9 $$"))
+        .insert("retry".into(), task_retry());
+    // A time limit hit of a task without `retry` (a rule that renders
+    // {resources}): back to the plugin, which passes it to Snakemake.
+    s.task(2, "sleep 5")
+        .insert("time_limit_s".into(), json!(0.3));
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(done.outcome("1-1"), Outcome::OomKilled);
+    assert_eq!(done.outcome("2-1"), Outcome::TimeLimit);
+    assert!(attempts(&done, "1-1").1.is_empty());
+    assert!(attempts(&done, "2-1").1.is_empty());
+}
+
+#[test]
+fn memory_retry_waits_for_the_memory_of_the_tasks_next_to_it() {
+    // 300 MiB of admission memory: the retry of task 1 (2 × its ~104 MiB
+    // peak) does not fit next to task 2 (150 MiB) and starts only after it.
+    let mut s = Setup::new();
+    enable_retries(&mut s);
+    s.worker()
+        .insert("admission_mem_bytes".into(), json!(300 * MIB));
+    let t = s.task(1, &hog(100, 0.3));
+    t.insert("mem_limit_bytes".into(), json!(48 * MIB));
+    t.insert("admission_mem_bytes".into(), json!(48 * MIB));
+    t.insert("retry".into(), task_retry());
+    let t = s.task(2, "sleep 3");
+    t.insert("mem_limit_bytes".into(), json!(150 * MIB));
+    t.insert("admission_mem_bytes".into(), json!(150 * MIB));
+    let done = s.run();
+    done.assert_success();
+    assert_eq!(done.outcome("1-1"), Outcome::Ok, "{:#?}", done.lines("1-1"));
+    assert_eq!(done.outcome("2-1"), Outcome::Ok);
+    let starts = start_times(&done, "1-1");
+    assert!(starts.len() >= 2);
+    assert!(
+        starts[1] >= end_time(&done, "2-1"),
+        "the retry started at {} before task 2 ended at {}",
+        starts[1],
+        end_time(&done, "2-1")
+    );
+}
+
+#[test]
+fn counted_retries_stop_at_the_task_budget() {
+    // Declared runtime 0.3 s and one counted retry left: the first hit (at
+    // 0.3 s, the declared value) is retried, the second goes back.
+    let mut s = Setup::new();
+    enable_retries(&mut s);
+    s.worker().insert("kill_delay_s".into(), json!(0.5));
+    let t = s.task(1, "sleep 5");
+    t.insert("time_limit_s".into(), json!(0.3));
+    t.insert(
+        "retry".into(),
+        json!({"declared_time_s": 0.3, "declared_mem_bytes": MIB, "time_retries_left": 1}),
+    );
+    let done = s.run();
+    done.assert_success();
+    let (outcomes, retried) = attempts(&done, "1-1");
+    assert_eq!(outcomes, [Outcome::TimeLimit, Outcome::TimeLimit]);
+    assert_eq!(retried.len(), 1);
+    assert!(s.log().contains("max_limit_retries"), "{}", s.log());
+}

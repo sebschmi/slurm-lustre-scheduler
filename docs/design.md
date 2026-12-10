@@ -23,7 +23,7 @@ The design as agreed (version of 2026-12-01, with the owner decisions from the d
 - Each worker has one private directory: the batch file, an append-only result manifest (status, measured time and peak RSS per task), and one append-only stdout/stderr stream for the whole worker, with each task's byte offsets in the manifest (Q8). Failed tasks get their part split into per-task stdout/stderr files, named by the Snakemake job id; a setting does this for all tasks. Files are never deleted for being empty. Jobs that need their stdout or stderr redirect it into declared output files themselves; the streams are only for debugging. One TMPDIR per worker (`<worker dir>/tmp/`, I3). It does not use `/tmp` or `/dev/shm`.
 - Task outputs and `log:` files stay separate, at the per-run paths the rendered command writes, exactly as today. Nothing Snakemake needs is ever combined, so reuse and reruns of single runs keep working.
 - Before the walltime ends, Slurm signals the worker, which then stops starting new tasks. Tasks still running are terminated shortly (about 45 s) before the end and recorded as interrupted; tasks never started are recorded as unfinished.
-- The worker does not retry killed tasks itself; retries come from `plan` in a later round (Q9, revisit after the pilot).
+- A task killed at its time or memory limit is retried by the worker itself, with only that limit doubled, when the doubled limit fits the worker (its admission memory, cores and remaining walltime); otherwise, and after a kernel OOM kill, the retry comes from `plan` in a later round (Q9, revisited after pilot S7, Sebastian 2026-12-10: "Retries because of hitting resource limits can be handled in the worker."; plan §3.3 step 7a).
 - No `srun` per task: every step is a row in the accounting DB on turso.
 
 ## What the worker runs per task
@@ -139,7 +139,7 @@ The adversarial review is in #3, and the plan's questions in #4–#6. Sebastian'
 - **Q6:** `compare_ts` should become a local or `shell:` rule in TSE; sequential fallback tasks per worker as a setting, default off.
 - **Q7:** cap workers at about 11.5 h and report runs that hit it.
 - **Q8:** one stream per worker with offsets; per-task files for failed tasks, optionally for all; no deletion of empty files.
-- **Q9:** no worker-side retries for now.
+- **Q9:** no worker-side retries for now. Revisited after pilot S7 (2026-12-10): the worker retries limit hits itself when the retry fits it.
 - **Q10:** at most 2000 runs per worker.
 - **A1:** the three never-resolving pending reasons are fatal for now, with the reason logged.
 - **I1:** long runs and calibration samples are submitted alone and don't flush the other held runs.

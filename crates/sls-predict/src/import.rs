@@ -230,6 +230,7 @@ pub fn read_csv(
             .ok_or_else(|| err(format!("outcome {:?}", text("outcome"))))?;
         let optional = |name: &str| Some(text(name).to_owned()).filter(|s| !s.is_empty());
         let record = HistoryRecord {
+            worker_attempt: None,
             format: HistoryFormat,
             version: V1::default(),
             at,

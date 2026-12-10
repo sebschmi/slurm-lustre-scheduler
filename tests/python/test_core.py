@@ -24,6 +24,7 @@ from snakemake_executor_plugin_slurm_lustre.formats import (
     ManifestFinished,
     ManifestHeader,
     ManifestInterrupted,
+    ManifestRetried,
     RunIndexHeader,
     RunIndexLine,
     read_self_describing,
@@ -1713,6 +1714,217 @@ def test_retry_log_names_the_enforced_limits(rig: Rig) -> None:
     assert len(ok) == 1
     assert ok[0]["mem_limit_bytes"] == second["mem_limit_bytes"]
     assert ok[0]["time_limit_s"] == second["time_limit_s"]
+
+
+# In-worker retries (Q9, revisited 2026-12-10)
+
+
+def _attempt_lines(
+    rig: Rig, worker: Path, attempts: list[tuple[str, dict[str, Any] | None]]
+) -> None:
+    """Writes the manifest of a one-task worker whose task ran the given
+    attempts: (outcome, the retried line's limits or None)."""
+    import json
+
+    batch = json.loads((worker / "batch.json").read_text())
+    spec = batch["worker"]
+    (task,) = batch["tasks"]
+    lines = [
+        to_line(
+            ManifestHeader(
+                worker=spec["name"],
+                run_id=spec["run_id"],
+                seq=spec["seq"],
+                host="node1",
+                pid=1,
+                started_at=rig.now,
+                plugin_version="0.1.0",
+            )
+        )
+    ]
+    for n, (outcome, retried) in enumerate(attempts, start=2):
+        if outcome:
+            lines.append(
+                to_line(
+                    ManifestFinished(
+                        task_id=task["task_id"],
+                        at=rig.now,
+                        started_at=rig.now - 1,
+                        outcome=outcome,  # type: ignore[arg-type]
+                        exit_code=0 if outcome == "ok" else None,
+                        signal=None if outcome == "ok" else 9,
+                        wall_s=1.0,
+                        cpu_s=1.0,
+                        peak_rss_bytes=1 << 20,
+                        overhead_s=0.0,
+                        stdout_extents=[],
+                        stderr_extents=[],
+                        output_complete=True,
+                    )
+                )
+            )
+        if retried is not None:
+            lines.append(
+                to_line(
+                    ManifestRetried(
+                        task_id=task["task_id"],
+                        at=rig.now,
+                        attempt=n,
+                        time_limit_s=retried["time_limit_s"],
+                        mem_limit_bytes=retried["mem_limit_bytes"],
+                        admission_mem_bytes=retried["mem_limit_bytes"],
+                        planned_time_s=1.0,
+                    )
+                )
+            )
+    (worker / "output.out").write_bytes(b"")
+    (worker / "output.err").write_bytes(b"")
+    (worker / "manifest.jsonl").write_bytes(b"".join(lines))
+    rig.cluster.jobs[rig.cluster.by_name(spec["name"])]["state"] = "DONE"
+
+
+def _history_records(rig: Rig) -> list[dict[str, Any]]:
+    import json
+
+    return [
+        json.loads(line)
+        for p in sorted((rig.engine.state.root / "history").rglob("*Z-*.jsonl"))
+        for line in p.read_text().splitlines()
+    ]
+
+
+def test_batch_enables_in_worker_retries(rig: Rig, tmp_path: Path) -> None:
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    import json
+
+    batch = json.loads((worker / "batch.json").read_text())
+    caps = rig.engine.pool(None).caps
+    assert batch["worker"]["retry"] == {
+        "time_cap_s": caps.time_cap_s,
+        "mem_cap_bytes": caps.mem_cap_whole_mib,
+    }
+    (task,) = batch["tasks"]
+    # Unlimited by default (#45): no *_retries_left.
+    assert set(task["retry"]) == {"declared_time_s", "declared_mem_bytes"}
+    for settings, check in (
+        ({"disable_worker_retries": True}, "off"),
+        ({"max_limit_retries": 2}, "limited"),
+    ):
+        other = Rig(tmp_path / check, **settings)
+        other.engine.start()
+        try:
+            other.submit(*jobs(1))
+            other.cycle()
+            other.cycle()
+            (worker,) = other.worker_dirs()
+            batch = json.loads((worker / "batch.json").read_text())
+            if check == "off":
+                assert "retry" not in batch["worker"]
+                assert "retry" not in batch["tasks"][0]
+            else:
+                retry = batch["tasks"][0]["retry"]
+                assert (retry["time_retries_left"], retry["mem_retries_left"]) == (2, 2)
+        finally:
+            assert other.engine.plan is not None
+            other.engine.plan.kill()
+
+
+def test_in_worker_retries_are_recorded_and_the_job_succeeds(rig: Rig) -> None:
+    """The worker retried a memory and a time limit hit itself: one success
+    for Snakemake, a history record per attempt with that attempt's limits,
+    and the escalation state counts both hits."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    (first,) = _batch_tasks(worker).values()
+    second = {
+        "time_limit_s": first["time_limit_s"],
+        "mem_limit_bytes": 2 * first["mem_limit_bytes"],
+    }
+    third = {
+        "time_limit_s": 2 * first["time_limit_s"],
+        "mem_limit_bytes": 2 * first["mem_limit_bytes"],
+    }
+    _attempt_lines(
+        rig, worker, [("mem_limit", second), ("time_limit", third), ("ok", None)]
+    )
+    rig.cycle()
+    assert rig.engine.entries == {}
+    assert rig.host.kinds("success") == [1]
+    records = _history_records(rig)
+    assert [
+        (r["outcome"], r.get("worker_attempt"), r["mem_limit_bytes"], r["time_limit_s"])
+        for r in records
+    ] == [
+        ("mem_limit", None, first["mem_limit_bytes"], first["time_limit_s"]),
+        ("time_limit", 2, second["mem_limit_bytes"], second["time_limit_s"]),
+        ("ok", 3, third["mem_limit_bytes"], third["time_limit_s"]),
+    ]
+    log = rig.host.messages("info")
+    assert "was retried in that worker" in log, log
+    (escalation,) = rig.engine.escalations.values()
+    assert (escalation.time_retries, escalation.mem_retries) == (1, 1)
+
+
+def test_a_hit_the_worker_left_to_the_plugin_is_escalated_from_its_last_attempt(
+    rig: Rig,
+) -> None:
+    """After an in-worker retry, a hit that did not fit the worker goes back
+    to the plugin: it doubles that attempt's limit, keeps the other one, and
+    the next batch carries the retry state again."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    (first,) = _batch_tasks(worker).values()
+    second = {
+        "time_limit_s": 2 * first["time_limit_s"],
+        "mem_limit_bytes": first["mem_limit_bytes"],
+    }
+    _attempt_lines(rig, worker, [("time_limit", second), ("mem_limit", None)])
+    rig.cycle()
+    assert rig.host.kinds("success") == []
+    rig.cycle()
+    retry = rig.worker_dirs()[-1]
+    assert retry != worker
+    (third,) = _batch_tasks(retry).values()
+    assert third["time_limit_s"] >= second["time_limit_s"]
+    assert third["mem_limit_bytes"] >= 2 * second["mem_limit_bytes"]
+    assert "retry" in third
+    records = _history_records(rig)
+    assert [(r["outcome"], r.get("worker_attempt")) for r in records] == [
+        ("time_limit", None),
+        ("mem_limit", 2),
+    ]
+
+
+def test_a_retry_the_worker_could_not_start_is_reheld_with_its_limits(
+    rig: Rig,
+) -> None:
+    """The worker ended after deciding a retry (its last line is
+    ``retried``): the job is held again with at least those limits."""
+    rig.submit(*jobs(1))
+    rig.cycle()
+    rig.cycle()
+    (worker,) = rig.worker_dirs()
+    (first,) = _batch_tasks(worker).values()
+    second = {
+        "time_limit_s": first["time_limit_s"],
+        "mem_limit_bytes": 2 * first["mem_limit_bytes"],
+    }
+    _attempt_lines(rig, worker, [("mem_limit", second)])
+    rig.cycle()
+    assert rig.host.kinds("success") == []
+    assert rig.host.kinds("error") == []
+    rig.cycle()
+    retry = rig.worker_dirs()[-1]
+    (again,) = _batch_tasks(retry).values()
+    assert again["mem_limit_bytes"] >= second["mem_limit_bytes"]
+    assert again["time_limit_s"] >= second["time_limit_s"]
 
 
 def _cancel(rig: Rig) -> None:

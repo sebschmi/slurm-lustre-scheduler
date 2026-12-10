@@ -54,6 +54,7 @@ fn record(rng: &mut Rng, run: &RunId, worker: &WorkerName, i: u64) -> HistoryRec
     y += ((input * 7919 % 101) as f64 - 50.0) / 40.0;
     y += 0.3 * rng.normal();
     let mut r = HistoryRecord {
+        worker_attempt: None,
         format: HistoryFormat,
         version: V1::default(),
         at: 1.8e9 + i as f64,

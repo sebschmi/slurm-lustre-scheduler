@@ -40,7 +40,7 @@ Also checked in P8: every test named in a requirements file exists (`test_requir
 | 16 | One TMPDIR per worker, no `/tmp`, `/dev/shm` (I3) | P2 W4; P6 I3 | met |
 | 17 | Outputs and logs stay at their own paths | P6 W5 | met |
 | 18 | Walltime signal: stop starting tasks; terminate the running ones ~45 s before the end and record them as interrupted; never-started ones as unfinished | P2 W6; P5 M9 | met |
-| 19 | No worker-side retries (Q9; revisit after the pilot) | P2 (no retry code); P5 | met; the revisit is open (pilot S7) |
+| 19 | No worker-side retries (Q9; revisit after the pilot) | P2 (no retry code); P5 | revisited 2026-12-10: worker-side retries of limit hits that fit the worker (plan §3.3 step 7a) |
 | 20 | No `srun` per task | P2 W7, P6 W7 | met |
 
 ## What the worker runs per task
@@ -140,7 +140,7 @@ Also checked in P8: every test named in a requirements file exists (`test_requir
 | Q6 fallback one per worker, optional batching; TSE `compare_ts` change | P5 F2, P6 F3, P8 Q6d | met (TSE change open, Sebastian's) |
 | Q7 11.5 h cap | P5 K1 | met |
 | Q8 one stream per worker + extents; per-task files for failed tasks; no deletion of empty files | P2 W3, P6 Q8p | met |
-| Q9 no worker-side retries; revisit after the pilot | P2 | met; revisit open |
+| Q9 no worker-side retries; revisit after the pilot | P2 | revisited 2026-12-10 (worker retries limit hits that fit it) |
 | Q10 2000 runs per worker | P5 H2 | met |
 | A1 fatal pending reasons | P6 D19 | met |
 | I1 rules 4/5 alone | P5 I1 | met |
@@ -161,4 +161,4 @@ Also checked in P8: every test named in a requirements file exists (`test_requir
 | G5 | **Memory kept for the local-conflict summary:** the engine keeps the directory sets of every remote job it saw until shutdown: 2.4 KB per job with TSE's path lengths before P9, ~1.1–1.2 KB in P9 (interned dir strings, shared empty sets; `seen-dirs-memory` bench in a fresh process, 20k–1M jobs); ~1.2 GB per million jobs. | limit (documented) | acceptable; pilot S5 measures the main process's RSS |
 | G9 | **Conflict index inserts were O(n)** (`bisect.insort` into a Python list: 29 / 43 / 155 µs per add with 10k / 100k / 1M jobs in the map; the end-of-run `local_conflicts` for 1M remote + 500k local jobs 136 s before P7's R2-7 fix, 60 s after it, dominated by the index inserts). P9: a trie of path components (O(depth)), built only when a `directory()` path needs a subtree query; plain dirs are dict lookups. Add 9 / 15 / 17 µs per job with 10k / 100k / 1M jobs in the map; `local_conflicts` 1M remote + 500k local jobs 2.6 s. | closed (P9) | |
 | G6 | **TSE changes (recommendations for Sebastian; TSE is not changed here):** `compare_ts` is still a `run:` rule (Q6: make it local); `tsverify` writes into the tsalign leaf that `tsshow` reads and reads the ground-truth leaf that another `tsverify` writes into, so these jobs are serialized (make `tsverify` local, or let it write into its own directory). See the user guide's TSE section. | open (Sebastian's TSE change) | TSE commit before the pilot's S6 |
-| G7 | Q9 (worker-side retries) is to be revisited after the pilot | open | pilot S7 |
+| G7 | Q9 (worker-side retries) is to be revisited after the pilot | closed (2026-12-10: in-worker retries, plan §3.3 step 7a) | pilot S7 |

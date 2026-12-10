@@ -350,6 +350,7 @@ fn event_name(line: &ManifestLine) -> &'static str {
         ManifestLine::Finished { .. } => "finished",
         ManifestLine::NotStarted { .. } => "not_started",
         ManifestLine::Interrupted { .. } => "interrupted",
+        ManifestLine::Retried { .. } => "retried",
         ManifestLine::WorkerDone { .. } => "worker_done",
     }
 }

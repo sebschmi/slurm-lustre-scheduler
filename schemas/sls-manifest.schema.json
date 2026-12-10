@@ -396,6 +396,62 @@
     },
     {
       "additionalProperties": false,
+      "description": "The worker runs the task again, after the `finished` line before\nthis one hit its time or memory limit, with only that limit doubled\n(in-worker retry, Q9). The lines after it belong to the new attempt.",
+      "properties": {
+        "admission_mem_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "at": {
+          "format": "double",
+          "type": "number"
+        },
+        "attempt": {
+          "description": "The new attempt in this worker (2 for the first retry).",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "event": {
+          "const": "retried",
+          "type": "string"
+        },
+        "mem_limit_bytes": {
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "planned_time_s": {
+          "format": "double",
+          "type": "number"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "time_limit_s": {
+          "description": "The new attempt's limits.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "event",
+        "task_id",
+        "at",
+        "attempt",
+        "time_limit_s",
+        "mem_limit_bytes",
+        "admission_mem_bytes",
+        "planned_time_s"
+      ],
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
       "description": "The worker is done (the last line of a complete manifest).",
       "properties": {
         "at": {

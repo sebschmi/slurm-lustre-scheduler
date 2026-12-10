@@ -130,6 +130,17 @@
           "format": "double",
           "type": "number"
         },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskRetry"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "In-worker retries of this task (with the worker's `retry`); absent:\nnone (e.g. a rule that renders `{resources}` or `{attempt}`)."
+        },
         "rule": {
           "type": "string"
         },
@@ -213,10 +224,75 @@
         }
       ]
     },
+    "TaskRetry": {
+      "additionalProperties": false,
+      "description": "What a task's in-worker retry needs of the plugin's escalation state\n(plan §5.4): the declared values, from which limit hits are counted,\nand how many such hits are still allowed.",
+      "properties": {
+        "declared_mem_bytes": {
+          "description": "The declared memory (`mem_mib`/`mem_mb`, else Snakemake's default).",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "declared_time_s": {
+          "description": "The declared runtime (`runtime`, else `cold_start_runtime`).",
+          "format": "double",
+          "type": "number"
+        },
+        "mem_retries_left": {
+          "description": "Likewise for memory.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "time_retries_left": {
+          "description": "Time limit hits at or above `declared_time_s` still allowed\n(`max_limit_retries` minus those so far); absent: unlimited.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "declared_time_s",
+        "declared_mem_bytes"
+      ],
+      "type": "object"
+    },
     "WorkerName": {
       "description": "worker name (sls-<run-id>-<seq>)",
       "pattern": "^sls-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{16}-(0|[1-9][0-9]*)$",
       "type": "string"
+    },
+    "WorkerRetry": {
+      "additionalProperties": false,
+      "description": "The caps an in-worker retry's limits are clamped to (plan §4.2, §5.4):\nthe task time cap and the task memory cap of the workers' constraint.",
+      "properties": {
+        "mem_cap_bytes": {
+          "description": "A whole number of MiB.",
+          "format": "uint64",
+          "maximum": 18446744073709551615,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "time_cap_s": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "time_cap_s",
+        "mem_cap_bytes"
+      ],
+      "type": "object"
     },
     "WorkerSpec": {
       "additionalProperties": false,
@@ -293,6 +369,17 @@
         "plugin_version": {
           "description": "The version of the plugin that wrote the batch (= binary version).",
           "type": "string"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkerRetry"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "In-worker retries after a time or memory limit hit (Q9, revisited\n2026-12-10); absent: the worker never retries a task itself."
         },
         "run_id": {
           "$ref": "#/$defs/RunId"

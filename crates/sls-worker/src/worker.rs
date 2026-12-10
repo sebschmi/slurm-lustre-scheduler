@@ -28,6 +28,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use sls_admission::retry::{retry_limits, Hit};
 use sls_admission::{admit, time_budget, Capacity, Free, Need, Verdict};
 use sls_schema::batch::{Batch, Task, TaskOutputFiles};
 use sls_schema::manifest::{
@@ -143,6 +144,10 @@ struct Worker {
     batch: Batch,
     capacity: Capacity,
     limits: Vec<u64>,
+    /// The attempt of each task in this worker (in-worker retries, Q9).
+    attempts: Vec<u32>,
+    /// The main loop has ended: no more in-worker retries.
+    finishing: bool,
     /// Task indices in admission order.
     order: Vec<usize>,
     states: Vec<State>,
@@ -322,6 +327,8 @@ impl Worker {
             dir: dir.to_owned(),
             capacity: Capacity::of(spec),
             limits: batch.tasks.iter().map(|t| t.mem_limit_bytes).collect(),
+            attempts: vec![1; batch.tasks.len()],
+            finishing: false,
             states: batch.tasks.iter().map(|_| State::Waiting).collect(),
             order,
             tags,
@@ -883,6 +890,7 @@ impl Worker {
     fn flush_pending(&mut self, force: bool) {
         let now = Instant::now();
         let mut keep = Vec::new();
+        let mut hits = Vec::new();
         for mut pending in std::mem::take(&mut self.pending) {
             let done = [pending.out, pending.err]
                 .into_iter()
@@ -944,6 +952,24 @@ impl Worker {
             }
             if let Some(line) = &pending.line {
                 self.manifest.write(line);
+                if let ManifestLine::Finished {
+                    outcome,
+                    wall_s,
+                    peak_rss_bytes,
+                    maxrss_bytes,
+                    ..
+                } = line
+                {
+                    match outcome {
+                        Outcome::TimeLimit => hits.push((pending.idx, Hit::Time, *wall_s)),
+                        Outcome::MemLimit => hits.push((
+                            pending.idx,
+                            Hit::Mem,
+                            (*peak_rss_bytes).max(maxrss_bytes.unwrap_or(0)) as f64,
+                        )),
+                        _ => {}
+                    }
+                }
             }
             [pending.out, pending.err]
                 .into_iter()
@@ -951,6 +977,79 @@ impl Worker {
                 .for_each(|t| self.io.forget(t));
         }
         self.pending = keep;
+        for (idx, hit, measured) in hits {
+            self.retry_in_worker(idx, hit, measured);
+        }
+    }
+
+    /// After a time or memory limit hit (its `finished` line is written):
+    /// runs the task again in this worker with only that limit doubled, if
+    /// that fits the worker ([`sls_admission::retry`]); the retry waits for
+    /// admission like any other task. Otherwise the plugin re-plans it.
+    fn retry_in_worker(&mut self, idx: usize, hit: Hit, measured: f64) {
+        let task_id = self.task(idx).task_id.clone();
+        if self.phase != Phase::Normal || self.finishing {
+            if self.task(idx).retry.is_some() {
+                log(&format!(
+                    "task {task_id}: not retried in this worker (it is stopping)"
+                ));
+            }
+            return;
+        }
+        let budget = time_budget(self.end_at_unix - now_unix(), self.batch.worker.grace_s);
+        let next = match retry_limits(
+            self.task(idx),
+            self.batch.worker.retry.as_ref(),
+            self.capacity,
+            hit,
+            measured,
+            budget,
+        ) {
+            Ok(next) => next,
+            Err(reason) => {
+                if self.task(idx).retry.is_some() {
+                    log(&format!(
+                        "task {task_id}: not retried in this worker ({reason}): \
+                         left to the plugin"
+                    ));
+                }
+                return;
+            }
+        };
+        let task = &mut self.batch.tasks[idx];
+        task.time_limit_s = next.time_limit_s;
+        task.mem_limit_bytes = next.mem_limit_bytes;
+        task.admission_mem_bytes = next.admission_mem_bytes;
+        task.planned_time_s = next.planned_time_s;
+        if next.counted {
+            if let Some(retry) = task.retry.as_mut() {
+                let left = match hit {
+                    Hit::Time => &mut retry.time_retries_left,
+                    Hit::Mem => &mut retry.mem_retries_left,
+                };
+                if let Some(n) = left.as_mut() {
+                    *n = n.saturating_sub(1);
+                }
+            }
+        }
+        self.limits[idx] = next.mem_limit_bytes;
+        self.attempts[idx] += 1;
+        let attempt = self.attempts[idx];
+        log(&format!(
+            "task {task_id}: retried in this worker (attempt {attempt}) with memory limit \
+             {} bytes, time limit {:.0} s",
+            next.mem_limit_bytes, next.time_limit_s
+        ));
+        self.manifest.write(&ManifestLine::Retried {
+            task_id,
+            at: now_unix(),
+            attempt,
+            time_limit_s: next.time_limit_s,
+            mem_limit_bytes: next.mem_limit_bytes,
+            admission_mem_bytes: next.admission_mem_bytes,
+            planned_time_s: next.planned_time_s,
+        });
+        self.states[idx] = State::Waiting;
     }
 
     fn admit(&mut self) {
@@ -1431,6 +1530,7 @@ impl Worker {
     }
 
     fn finish(&mut self) -> ExitStatus {
+        self.finishing = true;
         if self
             .states
             .iter()

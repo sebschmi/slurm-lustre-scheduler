@@ -187,6 +187,7 @@ mod tests {
 
     fn task(workdir: &Path) -> Task {
         Task {
+            retry: None,
             task_id: "3-1".parse().unwrap(),
             rule: "r".into(),
             kind: TaskKind::Shell,

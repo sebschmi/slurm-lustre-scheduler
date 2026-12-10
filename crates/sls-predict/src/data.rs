@@ -197,7 +197,7 @@ impl<'a> From<&'a RunFeatures> for crate::model::FeatureRef<'a> {
 pub enum Added {
     /// A new usable run.
     Run,
-    /// Already seen (same run id, worker and task id).
+    /// Already seen (same run id, worker, task id and worker attempt).
     Duplicate,
     /// Not used by the model (outcome `error`); its overhead still counts.
     Unusable,
@@ -206,7 +206,8 @@ pub enum Added {
 }
 
 /// The history of one rule in the form the fit uses. Records are added
-/// incrementally and deduplicated on (run id, worker, task id).
+/// incrementally and deduplicated on (run id, worker, task id, worker
+/// attempt).
 #[derive(Clone, Debug)]
 pub struct HistoryData {
     rule: String,
@@ -234,6 +235,7 @@ fn key_hash(r: &HistoryRecord) -> u128 {
         r.run_id.as_str(),
         r.worker.as_str(),
         r.task_id.as_str(),
+        r.worker_attempt(),
     )
         .hash(&mut high);
     let mut low = DefaultHasher::new();
@@ -242,6 +244,7 @@ fn key_hash(r: &HistoryRecord) -> u128 {
         r.task_id.as_str(),
         r.worker.as_str(),
         r.run_id.as_str(),
+        r.worker_attempt(),
     )
         .hash(&mut low);
     (u128::from(high.finish()) << 64) | u128::from(low.finish())

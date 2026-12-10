@@ -56,6 +56,7 @@ PLAN_DEFAULTS = {
     "mem_quantile": 0.8,
     "cold_start_runtime": 3600,
     "max_limit_retries": 0,
+    "disable_worker_retries": False,
     "max_interruptions": 3,
 }
 

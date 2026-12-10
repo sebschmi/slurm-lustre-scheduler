@@ -23,6 +23,8 @@
 //! `--mem`. A task that can never start (it exceeds the capacity, or the
 //! remaining time, which only shrinks) is `not_started`.
 
+pub mod retry;
+
 use sls_schema::batch::{Task, WorkerSpec};
 use sls_schema::manifest::NotStartedReason;
 

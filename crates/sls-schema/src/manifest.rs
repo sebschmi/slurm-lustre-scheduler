@@ -8,8 +8,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
-    check_nonempty, check_seconds, format_tag, Enveloped, Format, Line, RunId, SlurmJobId, TaskId,
-    Validate, WorkerName, V1,
+    check_nonempty, check_positive_seconds, check_seconds, check_whole_mib, format_tag, Enveloped,
+    Format, Line, RunId, SlurmJobId, TaskId, Validate, WorkerName, V1,
 };
 
 format_tag!(
@@ -168,6 +168,20 @@ pub enum ManifestLine {
         /// its output ended already.
         output_complete: bool,
     },
+    /// The worker runs the task again, after the `finished` line before
+    /// this one hit its time or memory limit, with only that limit doubled
+    /// (in-worker retry, Q9). The lines after it belong to the new attempt.
+    Retried {
+        task_id: TaskId,
+        at: f64,
+        /// The new attempt in this worker (2 for the first retry).
+        attempt: u32,
+        /// The new attempt's limits.
+        time_limit_s: f64,
+        mem_limit_bytes: u64,
+        admission_mem_bytes: u64,
+        planned_time_s: f64,
+    },
     /// The worker is done (the last line of a complete manifest).
     WorkerDone { at: f64, reason: WorkerDoneReason },
 }
@@ -199,6 +213,28 @@ impl Validate for ManifestLine {
             ManifestLine::Started { at, .. }
             | ManifestLine::NotStarted { at, .. }
             | ManifestLine::WorkerDone { at, .. } => check_seconds("at", *at),
+            ManifestLine::Retried {
+                at,
+                attempt,
+                time_limit_s,
+                mem_limit_bytes,
+                admission_mem_bytes,
+                planned_time_s,
+                ..
+            } => {
+                check_seconds("at", *at)?;
+                if *attempt < 2 {
+                    return Err(format!("retried attempt {attempt} must be >= 2"));
+                }
+                check_positive_seconds("time_limit_s", *time_limit_s)?;
+                check_seconds("planned_time_s", *planned_time_s)?;
+                check_whole_mib("mem_limit_bytes", *mem_limit_bytes)?;
+                check_whole_mib("admission_mem_bytes", *admission_mem_bytes)?;
+                if admission_mem_bytes > mem_limit_bytes {
+                    return Err("admission_mem_bytes exceeds mem_limit_bytes".into());
+                }
+                Ok(())
+            }
             ManifestLine::Finished {
                 at,
                 started_at,
@@ -290,7 +326,8 @@ impl ManifestLine {
             ManifestLine::Started { task_id, .. }
             | ManifestLine::Finished { task_id, .. }
             | ManifestLine::NotStarted { task_id, .. }
-            | ManifestLine::Interrupted { task_id, .. } => Some(task_id),
+            | ManifestLine::Interrupted { task_id, .. }
+            | ManifestLine::Retried { task_id, .. } => Some(task_id),
             ManifestLine::WorkerDone { .. } => None,
         }
     }
