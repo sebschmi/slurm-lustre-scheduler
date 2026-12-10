@@ -55,7 +55,7 @@ PLAN_DEFAULTS = {
     "time_quantile": 0.99,
     "mem_quantile": 0.8,
     "cold_start_runtime": 3600,
-    "max_limit_retries": 5,
+    "max_limit_retries": 0,
     "max_interruptions": 3,
 }
 

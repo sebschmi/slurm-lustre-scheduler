@@ -101,7 +101,7 @@ Exact history (the same parameters and input as an earlier run) is not a separat
 - **Worker memory (Q5):** the worker starts a task only if the kill limits (0.8 quantile) of all tasks running at the same time fit into the job's memory, and `--mem` is sized from those kill limits.
 - **Runs per worker (Q10):** at most 2000 (setting), so that losing or collecting one worker stays cheap. The worker's Slurm time limit is the planned time plus some slack. If it runs out first, Slurm signals the worker, which records its unfinished runs, and the plugin resubmits them in the next round without counting it as a failure.
 
-**On failure:** double only the limit that failed (×2), using the peak the failed attempt reached. In the evaluation, ×4 or a jump to a high percentile cut retries (57–66 instead of 78 per 1000 runs) but blocked 5–8 % more core-hours.
+**On failure:** double only the limit that failed (×2), using the peak the failed attempt reached. Never jump to the declared resources (often far too high); keep doubling, without a retry limit by default, up to what the cluster gives a single job (plan §5.4; Sebastian, 2026-12-10, after pilot S7). In the evaluation, ×4 or a jump to a high percentile cut retries (57–66 instead of 78 per 1000 runs) but blocked 5–8 % more core-hours.
 
 **Which model (decided by the offline evaluation):** the additive model above with **all pairwise parameter interactions**, fitted as shrunk group means by backfitting. It needs no ML crate: only hash maps, and a few sweeps take milliseconds.
 - Requests: the **0.99 quantile for time and the 0.8 quantile for memory**, with floors (60 s, 0.25 GB) and caps.

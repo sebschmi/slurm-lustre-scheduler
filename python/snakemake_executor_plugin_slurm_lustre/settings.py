@@ -373,8 +373,14 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         minimum=60,
     )
     max_limit_retries: int = _setting(
-        5,
-        "Limit hits (time or memory) of a job after which it is reported as an error.",
+        0,
+        "Each time or memory limit hit (incl. kernel OOM kills) doubles only "
+        "the limit that was hit, never jumping to the declared resources, up "
+        "to the caps; a hit at a cap is reported as an error. This optionally "
+        "limits the hits of a job at or above its declared value (runtime / "
+        "mem_mb, else cold_start_runtime / Snakemake's default memory), time "
+        "and memory counted separately; hits below the declared value are "
+        "never limited. 0 = unlimited (default).",
         minimum=0,
     )
     max_interruptions: int = _setting(

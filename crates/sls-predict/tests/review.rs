@@ -157,7 +157,7 @@ fn escalation_raises_the_planned_time() {
     let before = p.planned_time_s;
     let hit = p.time_limit_s;
     let mut e = Escalation::default();
-    e.on_limit_hit(LimitKind::Time, hit, hit, &s).unwrap();
+    e.on_limit_hit(LimitKind::Time, hit, hit, None, &s).unwrap();
     apply_escalation(&mut p, &e.limits, Some(2.0), &s);
     assert_eq!(p.time_limit_s, 2.0 * hit);
     let above = lognormal_mean_above(p.time.median.ln(), p.time.sd_log, hit);
@@ -294,10 +294,16 @@ fn memory_hit_at_whole_mib_cap_is_an_error() {
     };
     let mut e = Escalation::default();
     assert_eq!(
-        e.on_limit_hit(LimitKind::Mem, (10 * MIB) as f64, (10 * MIB) as f64, &s),
+        e.on_limit_hit(
+            LimitKind::Mem,
+            (10 * MIB) as f64,
+            (10 * MIB) as f64,
+            None,
+            &s
+        ),
         Err(EscalationError::AtCap)
     );
-    e.on_limit_hit(LimitKind::Mem, (6 * MIB) as f64, 0.0, &s)
+    e.on_limit_hit(LimitKind::Mem, (6 * MIB) as f64, 0.0, None, &s)
         .unwrap();
     assert_eq!(e.limits.mem_limit_bytes, Some(10 * MIB));
 }
