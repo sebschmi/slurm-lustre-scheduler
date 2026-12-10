@@ -35,7 +35,7 @@
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "One observation: a line of `history/<rule>/<run-id>.jsonl` or of a\ncompacted file. Every record carries `format` and `version`, so files\ncan be merged by concatenation. Readers deduplicate on\n(`run_id`, `worker`, `task_id`).",
+  "description": "One observation: a line of `history/<rule>/<run-id>.jsonl` or of a\ncompacted file. Every record carries `format` and `version`, so files\ncan be merged by concatenation. Readers deduplicate on\n(`run_id`, `worker`, `task_id`, `worker_attempt`).",
   "properties": {
     "at": {
       "description": "When the record was written (Unix seconds).",
@@ -181,6 +181,16 @@
     },
     "worker": {
       "$ref": "#/$defs/WorkerName"
+    },
+    "worker_attempt": {
+      "description": "The attempt within the worker (in-worker retries, Q9): 2 for the\nfirst retry; absent: 1.",
+      "format": "uint32",
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
     }
   },
   "required": [

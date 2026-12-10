@@ -57,7 +57,7 @@ impl HistoryOutcome {
 /// One observation: a line of `history/<rule>/<run-id>.jsonl` or of a
 /// compacted file. Every record carries `format` and `version`, so files
 /// can be merged by concatenation. Readers deduplicate on
-/// (`run_id`, `worker`, `task_id`).
+/// (`run_id`, `worker`, `task_id`, `worker_attempt`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(title = "sls-history: one history record")]
@@ -104,22 +104,33 @@ pub struct HistoryRecord {
     /// the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<String>,
+    /// The attempt within the worker (in-worker retries, Q9): 2 for the
+    /// first retry; absent: 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_attempt: Option<u32>,
 }
 
 /// The deduplication key of a history record.
-pub type HistoryKey = (RunId, WorkerName, TaskId);
+pub type HistoryKey = (RunId, WorkerName, TaskId, u32);
 
 impl HistoryRecord {
+    /// `worker_attempt`, 1 if absent.
+    pub fn worker_attempt(&self) -> u32 {
+        self.worker_attempt.unwrap_or(1)
+    }
+
     pub fn key(&self) -> HistoryKey {
         (
             self.run_id.clone(),
             self.worker.clone(),
             self.task_id.clone(),
+            self.worker_attempt(),
         )
     }
 }
 
-/// Keeps the first record per (`run_id`, `worker`, `task_id`), in order.
+/// Keeps the first record per (`run_id`, `worker`, `task_id`,
+/// `worker_attempt`), in order.
 pub fn dedup_history(records: impl IntoIterator<Item = HistoryRecord>) -> Vec<HistoryRecord> {
     let mut seen = BTreeSet::new();
     records
@@ -151,6 +162,9 @@ impl Validate for HistoryRecord {
         }
         if self.attempt == 0 {
             return Err("attempt must be >= 1".into());
+        }
+        if self.worker_attempt == Some(0) {
+            return Err("worker_attempt must be >= 1".into());
         }
         check_seconds("wall_s", self.wall_s)?;
         check_seconds("overhead_s", self.overhead_s)?;

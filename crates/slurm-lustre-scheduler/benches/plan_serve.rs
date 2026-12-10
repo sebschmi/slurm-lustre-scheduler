@@ -16,6 +16,7 @@ fn record(i: u64) -> HistoryRecord {
     let run = RunId::from_parts(1_800_000_000, 7);
     let level = i % 50;
     HistoryRecord {
+        worker_attempt: None,
         format: HistoryFormat,
         version: V1::default(),
         at: 1.8e9 + i as f64,

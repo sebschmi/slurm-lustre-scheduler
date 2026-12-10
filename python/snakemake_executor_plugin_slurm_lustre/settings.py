@@ -383,6 +383,16 @@ class ExecutorSettings(ExecutorSettingsBase):  # type: ignore[misc]
         "never limited. 0 = unlimited (default).",
         minimum=0,
     )
+    disable_worker_retries: bool = _setting(
+        False,
+        "Never let a worker retry a run itself. By default a worker retries a "
+        "run that hit its time or memory limit at once, with only that limit "
+        "doubled (as max_limit_retries describes), if the retry fits the "
+        "worker (its admission memory and cores, and the remaining walltime); "
+        "otherwise, and after a kernel OOM kill, the main process re-plans the "
+        "run. [Design question Q9, revisited after pilot S7: worker retries "
+        "on.]",
+    )
     max_interruptions: int = _setting(
         3,
         "Interruptions (walltime, preemption, node failure) of a job after "

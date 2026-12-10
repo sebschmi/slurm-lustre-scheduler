@@ -391,6 +391,35 @@ TaskOutputFiles = Literal["failed", "all"]
 
 
 @dataclass(frozen=True, kw_only=True)
+class WorkerRetry(_Record):
+    """The caps of in-worker retries (Q9): the task time and memory caps."""
+
+    time_cap_s: float
+    mem_cap_bytes: U64
+
+    def validate(self) -> None:
+        _positive_seconds("retry.time_cap_s", self.time_cap_s)
+        _whole_mib("retry.mem_cap_bytes", self.mem_cap_bytes)
+        if self.mem_cap_bytes == 0:
+            raise ValueError("retry.mem_cap_bytes must be >= 1 MiB")
+
+
+@dataclass(frozen=True, kw_only=True)
+class TaskRetry(_Record):
+    """What a task's in-worker retry needs of the escalation state (plan
+    §5.4): the declared values and the counted hits still allowed (None:
+    unlimited)."""
+
+    declared_time_s: float
+    declared_mem_bytes: U64
+    time_retries_left: U32 | None = None
+    mem_retries_left: U32 | None = None
+
+    def validate(self) -> None:
+        _positive_seconds("retry.declared_time_s", self.declared_time_s)
+
+
+@dataclass(frozen=True, kw_only=True)
 class WorkerSpec(_Record):
     name: WorkerName
     seq: U32
@@ -412,6 +441,7 @@ class WorkerSpec(_Record):
     term_lead_kill_delay_s: float | None = None
     sigterm_wait_s: float | None = None
     task_output_files: TaskOutputFiles | None = None
+    retry: WorkerRetry | None = None
 
     DEFAULT_KILL_DELAY_S: ClassVar[float] = 10.0
     DEFAULT_TERM_LEAD_KILL_DELAY_S: ClassVar[float] = 15.0
@@ -455,6 +485,8 @@ class WorkerSpec(_Record):
         _opt_seconds("kill_delay_s", self.kill_delay_s)
         _opt_seconds("term_lead_kill_delay_s", self.term_lead_kill_delay_s)
         _opt_seconds("sigterm_wait_s", self.sigterm_wait_s)
+        if self.retry is not None:
+            self.retry.validate()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -484,6 +516,7 @@ class Task(_Record):
     time_limit_s: float
     planned_time_s: float
     order: U32
+    retry: TaskRetry | None = None
 
     def _validate_env(self) -> None:
         for key, value in self.env_set.items():
@@ -535,6 +568,8 @@ class Task(_Record):
             )
         _positive_seconds("time_limit_s", self.time_limit_s)
         _seconds("planned_time_s", self.planned_time_s)
+        if self.retry is not None:
+            self.retry.validate()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -699,6 +734,34 @@ class ManifestInterrupted(_Record):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ManifestRetried(_Record):
+    """The worker runs the task again after the ``finished`` line before
+    this one hit its time or memory limit (in-worker retry, Q9); the lines
+    after it belong to attempt ``attempt``, with these limits."""
+
+    TAG_FIELD = "event"
+    TAG = "retried"
+    task_id: TaskId
+    at: float
+    attempt: U32
+    time_limit_s: float
+    mem_limit_bytes: U64
+    admission_mem_bytes: U64
+    planned_time_s: float
+
+    def validate(self) -> None:
+        _seconds("at", self.at)
+        if self.attempt < 2:
+            raise ValueError(f"retried attempt {self.attempt} must be >= 2")
+        _positive_seconds("time_limit_s", self.time_limit_s)
+        _seconds("planned_time_s", self.planned_time_s)
+        _whole_mib("mem_limit_bytes", self.mem_limit_bytes)
+        _whole_mib("admission_mem_bytes", self.admission_mem_bytes)
+        if self.admission_mem_bytes > self.mem_limit_bytes:
+            raise ValueError("admission_mem_bytes exceeds mem_limit_bytes")
+
+
+@dataclass(frozen=True, kw_only=True)
 class ManifestWorkerDone(_Record):
     TAG_FIELD = "event"
     TAG = "worker_done"
@@ -717,16 +780,31 @@ ManifestLine = Union[  # noqa: UP007
     ManifestFinished,
     ManifestNotStarted,
     ManifestInterrupted,
+    ManifestRetried,
     ManifestWorkerDone,
 ]
+
+
+@dataclass(frozen=True)
+class RetriedAttempt:
+    """An attempt the worker retried itself (Q9): its last ``finished``
+    line (a limit hit) and the ``retried`` line with the next attempt's
+    limits."""
+
+    finished: ManifestFinished
+    retried: ManifestRetried
 
 
 @dataclass
 class ManifestSummary:
     """The state of a worker as its manifest records it."""
 
-    #: The last line per task (last line wins).
+    #: The last line per task of its last attempt (last line wins). A task
+    #: whose last line is ``retried`` (the worker ended before the retry
+    #: started) has none here.
     tasks: dict[TaskId, ManifestTaskLine] = field(default_factory=dict)
+    #: Per task, the attempts the worker retried itself, in order.
+    retried: dict[TaskId, list[RetriedAttempt]] = field(default_factory=dict)
     worker_done: ManifestWorkerDone | None = None
 
     @classmethod
@@ -735,9 +813,20 @@ class ManifestSummary:
         for line in lines:
             if isinstance(line, ManifestWorkerDone):
                 summary.worker_done = line
+            elif isinstance(line, ManifestRetried):
+                last = summary.tasks.pop(line.task_id, None)
+                if isinstance(last, ManifestFinished):
+                    summary.retried.setdefault(line.task_id, []).append(
+                        RetriedAttempt(last, line)
+                    )
             else:
                 summary.tasks[line.task_id] = line
         return summary
+
+    def last_retry(self, task_id: TaskId) -> ManifestRetried | None:
+        """The ``retried`` line of the task's last attempt, if any."""
+        attempts = self.retried.get(task_id)
+        return attempts[-1].retried if attempts else None
 
 
 # ---------------------------------------------------------------------------
@@ -1008,9 +1097,11 @@ class HistoryRecord(_Record):
     slurm_job_id: SlurmJobId | None = None
     host: str
     constraint: str | None = None
+    #: The attempt within the worker (in-worker retries, Q9); None: 1.
+    worker_attempt: U32 | None = None
 
-    def key(self) -> tuple[RunId, WorkerName, TaskId]:
-        return (self.run_id, self.worker, self.task_id)
+    def key(self) -> tuple[RunId, WorkerName, TaskId, int]:
+        return (self.run_id, self.worker, self.task_id, self.worker_attempt or 1)
 
     def validate(self) -> None:
         _seconds("at", self.at)
@@ -1033,11 +1124,13 @@ class HistoryRecord(_Record):
         _nonempty("host", self.host)
         if self.constraint is not None:
             _constraint("constraint", self.constraint)
+        if self.worker_attempt is not None and self.worker_attempt < 1:
+            raise ValueError("worker_attempt must be >= 1")
 
 
 def dedup_history(records: Iterable[HistoryRecord]) -> list[HistoryRecord]:
-    """Keeps the first record per (run_id, worker, task_id)."""
-    seen: set[tuple[RunId, WorkerName, TaskId]] = set()
+    """Keeps the first record per (run_id, worker, task_id, worker_attempt)."""
+    seen: set[tuple[RunId, WorkerName, TaskId, int]] = set()
     result = []
     for record in records:
         if record.key() not in seen:

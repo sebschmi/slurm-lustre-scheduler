@@ -69,6 +69,7 @@ from .formats import (
     ReleaseRequest,
     RemoveRequest,
     ReplayMirror,
+    RetriedAttempt,
     RunId,
     RunIndexAbandoned,
     RunIndexCancelled,
@@ -84,8 +85,10 @@ from .formats import (
     Task,
     TaskId,
     TaskPaths,
+    TaskRetry,
     UnblockRequest,
     WorkerName,
+    WorkerRetry,
     WorkerShape,
     WorkerSpec,
     WorkerTasks,
@@ -1470,8 +1473,17 @@ class Engine:
             escalation = self.escalations.setdefault(
                 entry.rec.outputs_key(), outcomes.Escalation()
             )
+            retried = summary.retried.get(task_id, []) if summary is not None else []
+            if line is None and retried:
+                # The worker ended before the retry it had decided started.
+                line = ManifestNotStarted(
+                    task_id=task_id, at=self.now(), reason="stopping"
+                )
             decision = w.decisions.get(task_id)
             if decision is None:
+                # The attempts the worker retried itself (Q9), each a limit
+                # hit with its own limits: escalation, history, a log line.
+                records += self._worker_retries(entry, w, escalation, retried, where)
                 # Once per (worker, task): a repeated collection never
                 # counts an interruption or a limit hit twice (R2-2).
                 decision = outcomes.decide(
@@ -1481,16 +1493,14 @@ class Engine:
                     escalation,
                     self.pool(entry.features.constraint).caps,
                     self.raw.max_interruptions,
-                    outcomes.declared_limits(
-                        entry.features.resources,
-                        float(self.raw.cold_start_runtime),
-                        DEFAULT_MEM_BYTES,
-                    ),
+                    self._declared(entry),
                 )
                 w.decisions[task_id] = decision
             if task_id not in w.recorded:
                 w.recorded.add(task_id)
-                record = self._history(entry, w, decision)
+                record = self._history(
+                    entry, w, decision, worker_attempt=len(retried) + 1
+                )
                 if record is not None:
                     records.append(record)
             aux = (
@@ -1657,11 +1667,62 @@ class Engine:
     def _task_files(w: Worker, task_id: TaskId) -> list[Path]:
         return [w.dir / "tasks" / f"{task_id}.out", w.dir / "tasks" / f"{task_id}.err"]
 
+    def _worker_retries(
+        self,
+        entry: Entry,
+        w: Worker,
+        escalation: outcomes.Escalation,
+        retried: list[RetriedAttempt],
+        where: str,
+    ) -> list[HistoryRecord]:
+        """The attempts a worker retried itself (Q9): each is a limit hit
+        with its own limits, decided as if the plugin had re-held it (the
+        escalation state and the counters follow), and recorded in the
+        history. Afterwards ``entry.limits`` are the last attempt's."""
+        records: list[HistoryRecord] = []
+        for n, a in enumerate(retried, start=1):
+            assert entry.limits is not None
+            d = outcomes.decide(
+                a.finished,
+                entry.limits,
+                entry.counters,
+                escalation,
+                self.pool(entry.features.constraint).caps,
+                self.raw.max_interruptions,
+                self._declared(entry),
+            )
+            record = self._history(entry, w, d, worker_attempt=n)
+            if record is not None:
+                records.append(record)
+            if d.action is not outcomes.Action.REHOLD or d.limit_hit is None:
+                self.host.warning(
+                    f"slurm-lustre: job {entry.rec.jobid} (rule {entry.rec.rule}): "
+                    f"the worker retried attempt {n} itself, which the plugin "
+                    f"would not have done ({d.message or d.action.value}; "
+                    f"{where})."
+                )
+            r = a.retried
+            self.host.info(
+                f"slurm-lustre: job {entry.rec.jobid} (rule {entry.rec.rule}) hit "
+                f"its {'time' if d.limit_hit == 'time' else 'memory'} limit "
+                f"({where}) and was retried in that worker with memory limit "
+                f"{r.mem_limit_bytes // MIB} MiB, time limit {r.time_limit_s:.0f} s "
+                f"(the failed attempt had {entry.limits.mem_limit_bytes // MIB} "
+                f"MiB, {entry.limits.time_limit_s:.0f} s)."
+            )
+            entry.limits = outcomes.TaskLimits(r.time_limit_s, r.mem_limit_bytes)
+        return records
+
     def _history(
-        self, entry: Entry, w: Worker, d: outcomes.Decision
+        self,
+        entry: Entry,
+        w: Worker,
+        d: outcomes.Decision,
+        worker_attempt: int = 1,
     ) -> HistoryRecord | None:
         """Appends the history record of a collected task (N2 contract:
-        ``mem_limit_bytes`` is the limit the run had, ``at`` its end)."""
+        ``mem_limit_bytes`` is the limit the run had, ``at`` its end);
+        ``worker_attempt``: its attempt within the worker (Q9)."""
         if d.history is None or d.measured is None or entry.limits is None:
             return None
         m = d.measured
@@ -1690,6 +1751,7 @@ class Engine:
             slurm_job_id=SlurmJobId(w.job_id) if w.job_id else None,
             host=w.host,
             constraint=f.constraint,
+            worker_attempt=worker_attempt if worker_attempt > 1 else None,
         )
         try:
             self.history.append(record)
@@ -2177,6 +2239,7 @@ class Engine:
                 kill_delay_s=_env_float("SLS_TEST_KILL_DELAY_S"),
                 term_lead_kill_delay_s=_env_float("SLS_TEST_TERM_LEAD_KILL_DELAY_S"),
                 sigterm_wait_s=_env_float("SLS_TEST_SIGTERM_WAIT_S"),
+                retry=self._worker_retry(entries),
             )
             written.append(wdir / BATCH)
             write_document(wdir / BATCH, Batch(worker=spec, tasks=tasks))
@@ -2359,6 +2422,40 @@ class Engine:
             time_limit_s=t.time_limit_s,
             planned_time_s=t.planned_time_s,
             order=t.order,
+            retry=self._task_retry(e),
+        )
+
+    def _worker_retry(self, entries: list[Entry]) -> WorkerRetry | None:
+        """The caps of in-worker retries (Q9): the task caps of the workers'
+        constraint (all its jobs share it)."""
+        if self.raw.disable_worker_retries:
+            return None
+        caps = self.pool(entries[0].features.constraint).caps
+        return WorkerRetry(
+            time_cap_s=caps.time_cap_s, mem_cap_bytes=caps.mem_cap_whole_mib
+        )
+
+    def _task_retry(self, e: Entry) -> TaskRetry | None:
+        """The in-worker retry state of a job (Q9): None if the setting is
+        off, or the rule renders {resources}/{attempt} (its hits go to
+        Snakemake)."""
+        if self.raw.disable_worker_retries or e.rec.renders_resources:
+            return None
+        declared = self._declared(e)
+        budget = self.raw.max_limit_retries
+        escalation = self.escalations.get(e.rec.outputs_key())
+        time_above = escalation.time_retries_above if escalation else 0
+        mem_above = escalation.mem_retries_above if escalation else 0
+        return TaskRetry(
+            declared_time_s=declared.time_limit_s,
+            declared_mem_bytes=declared.mem_limit_bytes,
+            time_retries_left=max(budget - time_above, 0) if budget > 0 else None,
+            mem_retries_left=max(budget - mem_above, 0) if budget > 0 else None,
+        )
+
+    def _declared(self, e: Entry) -> outcomes.TaskLimits:
+        return outcomes.declared_limits(
+            e.features.resources, float(self.raw.cold_start_runtime), DEFAULT_MEM_BYTES
         )
 
     def _task_paths(self, e: Entry) -> TaskPaths:

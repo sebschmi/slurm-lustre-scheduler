@@ -381,6 +381,27 @@ def test_manifest_last_line_wins() -> None:
     assert isinstance(summary.tasks[f.TaskId("13-1")], f.ManifestNotStarted)
 
 
+def test_manifest_retried_attempts() -> None:
+    """In-worker retries (Q9): the retried attempt (its ``finished`` line
+    and the ``retried`` line) is kept apart; the last line of the last
+    attempt wins; a last ``retried`` line leaves the task without one."""
+    read = _manifest("valid/sls-manifest--retried.jsonl")
+    summary = f.ManifestSummary.from_lines(read.lines)
+    task = f.TaskId("12-1")
+    last = summary.tasks[task]
+    assert isinstance(last, f.ManifestFinished)
+    assert last.outcome == "ok"
+    (attempt,) = summary.retried[task]
+    assert attempt.finished.outcome == "mem_limit"
+    assert attempt.retried.attempt == 2
+    assert attempt.retried.mem_limit_bytes == 2 << 30
+    assert summary.last_retry(task) == attempt.retried
+    cut = [line for line in read.lines if not isinstance(line, f.ManifestWorkerDone)]
+    summary = f.ManifestSummary.from_lines(cut[:3])
+    assert task not in summary.tasks
+    assert len(summary.retried[task]) == 1
+
+
 def test_manifest_torn_last_line_ignored() -> None:
     read = _manifest("valid/sls-manifest--torn-last-line.jsonl")
     assert read.header is not None

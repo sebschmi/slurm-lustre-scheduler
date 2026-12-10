@@ -1561,7 +1561,7 @@ class Recovery:
                 return None
         return None
 
-    def _collect(self, o: Orphan, adopted: bool) -> None:  # noqa: PLR0912
+    def _collect(self, o: Orphan, adopted: bool) -> None:  # noqa: PLR0912, PLR0915
         """Collects an ended orphan (it has left squeue: go-dark-safe)."""
         engine = self.engine
         batch = self._batch(o)
@@ -1586,26 +1586,39 @@ class Recovery:
         records: list[HistoryRecord] = []
         for t in o.tasks:
             line = summary.tasks.get(t.task_id) if summary is not None else None
+            retried = summary.retried.get(t.task_id, []) if summary is not None else []
             task = limits.get(t.task_id)
             ok = isinstance(line, ManifestFinished) and line.outcome == "ok"
             if not ok:
                 any_failed = True
             if task is None:
                 continue
-            d = outcomes.decide(
-                line,
-                outcomes.TaskLimits(task.time_limit_s, task.mem_limit_bytes),
-                outcomes.TaskCounters(),
-                outcomes.Escalation(),
-                engine.pool(t.constraint).caps,
-                1 << 30,
+            # Every attempt of the worker (in-worker retries, Q9): the
+            # retried ones with their limits, then the last one.
+            attempt_limits = outcomes.TaskLimits(
+                task.time_limit_s, task.mem_limit_bytes
             )
-            if (
-                d.history is not None
-                and d.measured is not None
-                and str(t.task_id) not in o.recorded
-            ):
-                o.recorded.add(str(t.task_id))
+            attempts: list[tuple[Any, outcomes.TaskLimits, int]] = []
+            for n, a in enumerate(retried, start=1):
+                attempts.append((a.finished, attempt_limits, n))
+                attempt_limits = outcomes.TaskLimits(
+                    a.retried.time_limit_s, a.retried.mem_limit_bytes
+                )
+            if line is not None:
+                attempts.append((line, attempt_limits, len(retried) + 1))
+            for attempt_line, attempt_limits, n in attempts:
+                d = outcomes.decide(
+                    attempt_line,
+                    attempt_limits,
+                    outcomes.TaskCounters(),
+                    outcomes.Escalation(),
+                    engine.pool(t.constraint).caps,
+                    1 << 30,
+                )
+                key = str(t.task_id) if n == 1 else f"{t.task_id}#{n}"
+                if d.history is None or d.measured is None or key in o.recorded:
+                    continue
+                o.recorded.add(key)
                 m = d.measured
                 records.append(
                     HistoryRecord(
@@ -1626,11 +1639,12 @@ class Recovery:
                         wall_s=m.wall_s,
                         overhead_s=m.overhead_s,
                         peak_rss_bytes=m.peak_rss_bytes,
-                        time_limit_s=task.time_limit_s,
-                        mem_limit_bytes=task.mem_limit_bytes,
+                        time_limit_s=attempt_limits.time_limit_s,
+                        mem_limit_bytes=attempt_limits.mem_limit_bytes,
                         slurm_job_id=SlurmJobId(o.job_id) if o.job_id else None,
                         host=host,
                         constraint=t.constraint,
+                        worker_attempt=n if n > 1 else None,
                     )
                 )
         if records and engine.history is not None:

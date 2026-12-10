@@ -27,6 +27,7 @@ pub fn record(
 ) -> HistoryRecord {
     let run = run_id();
     HistoryRecord {
+        worker_attempt: None,
         format: HistoryFormat,
         version: V1::default(),
         at: 1.8e9 + i as f64,

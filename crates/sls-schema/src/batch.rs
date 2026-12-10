@@ -85,6 +85,39 @@ pub struct WorkerSpec {
     /// output streams (Q8 (ii)); default `failed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_output_files: Option<TaskOutputFiles>,
+    /// In-worker retries after a time or memory limit hit (Q9, revisited
+    /// 2026-12-10); absent: the worker never retries a task itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<WorkerRetry>,
+}
+
+/// The caps an in-worker retry's limits are clamped to (plan §4.2, §5.4):
+/// the task time cap and the task memory cap of the workers' constraint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerRetry {
+    pub time_cap_s: f64,
+    /// A whole number of MiB.
+    pub mem_cap_bytes: u64,
+}
+
+/// What a task's in-worker retry needs of the plugin's escalation state
+/// (plan §5.4): the declared values, from which limit hits are counted,
+/// and how many such hits are still allowed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRetry {
+    /// The declared runtime (`runtime`, else `cold_start_runtime`).
+    pub declared_time_s: f64,
+    /// The declared memory (`mem_mib`/`mem_mb`, else Snakemake's default).
+    pub declared_mem_bytes: u64,
+    /// Time limit hits at or above `declared_time_s` still allowed
+    /// (`max_limit_retries` minus those so far); absent: unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_retries_left: Option<u32>,
+    /// Likewise for memory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mem_retries_left: Option<u32>,
 }
 
 /// Which tasks get per-task output files.
@@ -200,6 +233,10 @@ pub struct Task {
     pub planned_time_s: f64,
     /// The admission order computed by `plan` (smaller first).
     pub order: u32,
+    /// In-worker retries of this task (with the worker's `retry`); absent:
+    /// none (e.g. a rule that renders `{resources}` or `{attempt}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<TaskRetry>,
 }
 
 impl Enveloped for Batch {
@@ -254,6 +291,13 @@ impl Validate for WorkerSpec {
         check_opt_seconds("kill_delay_s", self.kill_delay_s)?;
         check_opt_seconds("term_lead_kill_delay_s", self.term_lead_kill_delay_s)?;
         check_opt_seconds("sigterm_wait_s", self.sigterm_wait_s)?;
+        if let Some(retry) = &self.retry {
+            check_positive_seconds("retry.time_cap_s", retry.time_cap_s)?;
+            check_whole_mib("retry.mem_cap_bytes", retry.mem_cap_bytes)?;
+            if retry.mem_cap_bytes == 0 {
+                return Err("retry.mem_cap_bytes must be >= 1 MiB".into());
+            }
+        }
         Ok(())
     }
 }
@@ -320,6 +364,9 @@ impl Task {
         }
         check_positive_seconds("time_limit_s", self.time_limit_s)?;
         check_seconds("planned_time_s", self.planned_time_s)?;
+        if let Some(retry) = &self.retry {
+            check_positive_seconds("retry.declared_time_s", retry.declared_time_s)?;
+        }
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 # Implementation plan: slurm-lustre-scheduler
 
-Status: **v12** = v9 + Sebastian's answers to Q1–Q10, A1 and I1–I3 (Q9: the worker does not retry tasks itself; retries stay in `plan`, revisit after the pilot) (#3, 2026-12-01). v9 = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1 ([design.md](design.md)). It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
+Status: **v12** = v9 + Sebastian's answers to Q1–Q10, A1 and I1–I3 (Q9: the worker does not retry tasks itself; retries stay in `plan`, revisit after the pilot) (#3, 2026-12-01). Q9 revisited after pilot S7 (Sebastian, 2026-12-10: "Retries because of hitting resource limits can be handled in the worker."): a worker retries a time or memory limit hit itself when the doubled limit fits it (§3.3 step 7a). v9 = accepted v8 (#10) + amendments: #14 F1 (sacct alone never means ended), #12 H1 (memory limits in whole MiB), #13 K1 (PSS for multi-process tasks), #15 (young-version hold-out, convergence on fitted values). This plan implements the design in #1 ([design.md](design.md)). It includes the resolutions of design review round 1 (#3) and of plan reviews round 1 (#4), round 2 (#5), round 3 (#6), round 4 (#7), round 5 (#8), round 6 (#9) and round 7 (#10).
 
 The plan does not change any agreed decision:
 - Where the design is silent, the plan makes a choice, marked **[plan choice]**.
@@ -239,7 +239,8 @@ Every JSON document, and the first line of every JSONL file, carries `"format"` 
 - `memory_events_path` (override for tests);
 - `fsync_interval_s`;
 - `io_buffer_bytes`;
-- `task_output_files` = `failed` (default) | `all` (Q8).
+- `task_output_files` = `failed` (default) | `all` (Q8);
+- `retry {time_cap_s, mem_cap_bytes}`, optional: in-worker retries are on (§3.3 step 7a), with the task caps of the workers' constraint.
 
 **`tasks[]`:**
 - `task_id`, `rule`, `kind`, `workdir`;
@@ -248,7 +249,8 @@ Every JSON document, and the first line of every JSONL file, carries `"format"` 
 - `outputs[] {path, is_directory}`, `logs[]`;
 - `threads`, `mem_limit_bytes`, `admission_mem_bytes` (Q5, R21), `time_limit_s`;
 - `planned_time_s`;
-- `order` (the admission order, computed by `plan`, R15).
+- `order` (the admission order, computed by `plan`, R15);
+- `retry {declared_time_s, declared_mem_bytes, time_retries_left?, mem_retries_left?}`, optional: what an in-worker retry needs of the escalation state (§5.4); absent for a rule that renders `{resources}`/`{attempt}` (its hits go to Snakemake) and with `disable_worker_retries`.
 
 ### 3.2 Building a task (plugin)
 **`shell` kind.** A job is a `shell` task when `is_shell` holds and none of the following applies:
@@ -315,8 +317,16 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
      - `oom_killed`: exit 137, or SIGKILL not sent by the worker, **and** the `oom_kill` counter in the leaf cgroup's `memory.events` rose during the task's lifetime;
      - `interrupted`: the worker is terminating, or **any non-zero exit** is followed within 2 s by a SIGTERM to the worker (R16);
      - `error` / `error_sigkill`: everything else.
+7a. **In-worker retry** (Q9 revisited, 2026-12-10; pilot S7 sent more than 400 retry rounds through the main process). After a `time_limit` or `mem_limit` `finished` line, the worker runs the task again itself when all of this holds; otherwise the run goes back to the plugin as before (§3.4):
+   - the batch has `retry` (worker and task), and the worker is still admitting (no USR1, term lead or SIGTERM);
+   - the new limit follows §5.4 exactly (the same function as the plugin's, cross-checked by a test): only the hit limit, 2 × max(limit, wall time or peak, 1), clamped to the cap; a hit at the cap goes back (the plugin reports the error); a hit at or above the declared value with `*_retries_left` = 0 goes back (the plugin reports the error); hits below the declared value are never limited;
+   - **it fits the worker:** the retry's `admission_mem_bytes` (the old one plus the growth of the limit, so equal to the limit by default, Q5) ≤ the worker's `admission_mem_bytes` (what `--mem` leaves after the worker overhead, which also holds the watchdog headroom), its threads ≤ `admission_cores`, and its planned time ≤ remaining walltime − grace − 60 s; after a time hit the planned time is the whole new limit.
+
+   The worker writes `retried {attempt, limits}` and puts the task back to waiting with the new limits; it is then admitted like any other task, so it never overcommits the memory the tasks next to it were admitted with — it waits until enough of it is free (or ends `not_started` at the term lead, and the plugin re-holds it with those limits). Old outputs are deleted again (step 2). Each doubling at least doubles the limit, and the limit must fit the worker, so the retries in a worker are bounded by log2(admission memory / limit) and log2(time budget / limit).
+
+   **Kernel OOM kills are not retried in the worker** [plan choice]: the cgroup ran out of memory although every task stayed within its limit at the last watchdog sample, so the worker's own accounting failed there, and the victim the kernel chose (the largest `oom_score`, all tasks have +500) is likely but not surely the task that grew. The run goes back to the plugin, which doubles its memory (§3.4) and re-plans it. They are rare (S7: 2 kernel OOM kills in about 28,000 runs).
 8. **Manifest** (W7): the worker creates `manifest.jsonl` (with its format line, fsynced) before it spawns the first task. It never creates it when `batch.json` is missing. A P2 test checks both.
-   - lines `started`, `finished` (with wall, cpu, peak, overhead), `not_started`, `interrupted`, `worker_done`;
+   - lines `started`, `finished` (with wall, cpu, peak, overhead), `not_started`, `interrupted`, `retried` (step 7a), `worker_done`;
    - one `write()` per line;
    - fsync every `fsync_interval_s` (30 s) and at exit;
    - the last line per task wins, and a torn last line is ignored.
@@ -334,6 +344,8 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
 | `interrupted`, `not_started`, missing | Re-hold unchanged. A censored time observation if it was interrupted (D3). After 2 interruptions the task gets its own worker sized to its kill limit; after `max_interruptions` (default 3), error. |
 | `error*` | `report_job_error(job_info, aux_logs=[the task's per-task files])`. |
 | torn or unparseable manifest | Tasks without a valid end line count as interrupted. |
+
+**In-worker retries** (§3.3 step 7a): each attempt the worker retried itself (its `finished` line followed by `retried`) is decided like a `time_limit`/`mem_limit` re-hold (the escalation state and its counters follow, so `max_limit_retries` counts these hits too), gets its own history record with that attempt's limits and `worker_attempt`, and one info line; then the task's last attempt is decided as above, with the limits of its `retried` line. A last line `retried` counts as `not_started {stopping}`. Snakemake sees one result per job. Orphan recovery records every attempt the same way.
 
 ### 3.5 `plan` protocol (JSON lines, request ids, incremental)
 | Request | Contents | Reply |
@@ -361,7 +373,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
 | Outcome | `ok|time_limit|mem_limit|oom_killed|interrupted|error` |
 | Measurements | wall_s, overhead_s, peak_rss_bytes, time_limit_s, mem_limit_bytes, Slurm id, host |
 
-Records are deduplicated on read by (run_id, worker, task_id).
+Records are deduplicated on read by (run_id, worker, task_id, worker_attempt); `worker_attempt` (absent: 1) numbers the attempts of a task within one worker (in-worker retries, §3.3 step 7a).
 
 ## 4. Holding, conflicts, packing
 ### 4.1 Holding rules
@@ -540,6 +552,7 @@ Records are deduplicated on read by (run_id, worker, task_id).
 - **Number of retries** (Sebastian, 2026-12-10): unlimited by default. Every retry at least doubles the limit (from at least 1 s or 1 B), so a run ends after at most log2(cap / first limit) + 1 hits per limit, at the latest with a hit at the cap. The optional `max_limit_retries` (default 0 = unlimited) counts only hits of a limit at or above the job's declared value (`runtime` / `mem_mb`, else `cold_start_runtime` / Snakemake's default memory), time and memory separately; hits below the declared value are never limited.
 - Pilot S7 (job 4542, tsalign, peak 9.8 GB, declared `mem_mb` 400000): memory 256 → 727 → 1804 → 3632 → 7309 MiB, a time hit 60 → 122 s, then a kernel OOM kill at the worker's 8043 MiB. The kernel kill did not escalate (only the second would), and the second kernel kill (at about 8.8 GiB, raised by the prediction) was the 6th hit with `max_limit_retries` = 5 shared by time and memory: an error, which ended the run. Now the first kernel kill doubles memory to 16086 MiB.
 - The state is kept per (rule, outputs) for the run.
+- **In the worker** (Q9, §3.3 step 7a): a hit whose doubled limit fits the worker is retried there with the same rule; the batch carries the declared values and, with `max_limit_retries`, the counted hits left. The plugin replays those attempts into the escalation state at collection.
 
 ## 6. Parts = PR stack
 Each part:
