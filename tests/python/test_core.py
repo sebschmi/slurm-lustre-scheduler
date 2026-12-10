@@ -335,6 +335,36 @@ def test_startup_order(tmp_path: Path) -> None:
         r.close()
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "rule a: the cold time fit has diverged (mu 20.85 not in [-13.82, 17.27]); "
+        "its time is predicted as a cold start (declared resources)",
+        "rule a: the warm-started memory fit has diverged "
+        "(mu 50 not in [0.00, 41.59]); refitting cold",
+        "rule a: the previous time fit has diverged "
+        "(mu 5000000 not in [-13.82, 17.27]); "
+        "fitting cold instead of warm-starting from it",
+        "/state/history/a/model.json: ignored: unusable model snapshot: rule a: "
+        "the time fit has diverged (mu 5000000 not in [-13.82, 17.27])",
+        "rule a: the time prediction is not plausible (log median 20.2, log sd 0.23; "
+        "plausible log median -13.82 to 17.27); predicted as a cold start "
+        "(declared resources)",
+    ],
+)
+def test_plan_divergence_warnings_reach_the_snakemake_log(
+    rig: Rig, message: str
+) -> None:
+    """plan --serve's divergence warnings (plan §5.1; the Rust test
+    `divergence_events_are_logged_as_warnings` checks they are written) are
+    Snakemake warnings with the plugin's prefix."""
+    rig.host.logs.clear()
+    rig.engine._plan_log(f"slurm-lustre-scheduler plan: warning: {message}")
+    assert rig.host.logs == [
+        ("warning", f"slurm-lustre: slurm-lustre-scheduler plan: warning: {message}")
+    ]
+
+
 def test_run_jobs_only_enqueues(rig: Rig) -> None:
     before = list(rig.cluster.calls)
     rig.submit(*jobs(2))

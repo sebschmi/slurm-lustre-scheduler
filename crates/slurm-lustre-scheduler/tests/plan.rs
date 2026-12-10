@@ -158,6 +158,11 @@ fn record(i: u64, rule: &str) -> HistoryRecord {
 /// Writes `n` records of `rule` as the history of a run listed in
 /// `runs/active.jsonl`.
 fn write_history(state_dir: &Path, rule: &str, n: u64) {
+    write_history_with(state_dir, rule, n, |_| {});
+}
+
+/// [`write_history`] with each record changed by `f`.
+fn write_history_with(state_dir: &Path, rule: &str, n: u64, f: impl Fn(&mut HistoryRecord)) {
     let run = RunId::from_parts(1_800_000_000, 7);
     let runs = state_dir.join("runs");
     std::fs::create_dir_all(&runs).unwrap();
@@ -178,7 +183,9 @@ fn write_history(state_dir: &Path, rule: &str, n: u64) {
     std::fs::create_dir_all(&dir).unwrap();
     let mut bytes = Vec::new();
     for i in 0..n {
-        bytes.extend(sls_schema::jsonl::to_line(&record(i, rule)).unwrap());
+        let mut r = record(i, rule);
+        f(&mut r);
+        bytes.extend(sls_schema::jsonl::to_line(&r).unwrap());
     }
     std::fs::write(dir.join(format!("{run}.jsonl")), bytes).unwrap();
 }
@@ -640,4 +647,157 @@ fn pools_cap_the_tasks_of_their_constraint() {
     }
     let (code, stderr) = p.close();
     assert_eq!(code, Some(0), "{stderr}");
+}
+
+/// [`wait_for_warm_prediction`] for tasks `1-1` to `n-1`.
+fn wait_for_warm_predictions(p: &mut Plan, n: u64, now: f64) {
+    let mut warm = std::collections::BTreeSet::new();
+    let start = Instant::now();
+    while (warm.len() as u64) < n {
+        let reply = p.request(pack(now, false));
+        for (t, cold) in predictions(&reply) {
+            if !cold {
+                warm.insert(t);
+            }
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "no fit: {warm:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Waits until `history/<rule>/model.json` exists.
+fn wait_for_model(state_dir: &Path, rule: &str) -> std::path::PathBuf {
+    let model = state_dir.join("history").join(rule).join("model.json");
+    let start = Instant::now();
+    while !model.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "no {rule} model.json"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    model
+}
+
+/// Changes the time target of a `model.json`.
+fn edit_time_fit(model: &Path, f: impl Fn(&mut Value)) {
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(model).unwrap()).unwrap();
+    f(&mut v["model"]["time"]);
+    std::fs::write(model, format!("{v}\n")).unwrap();
+}
+
+/// Every divergence (plan §5.1) is logged as a warning on stderr (the
+/// plugin logs those as Snakemake warnings), naming the rule, the target
+/// and the offending values: a cold fit that diverged (a: runs of over a
+/// year), a `model.json` that is refused (b), a warm start that ignores a
+/// diverged target (d), a prediction that is not plausible (c, once per
+/// target and model, not per task). The warm fit that diverged and is
+/// redone cold is covered by the sls-predict tests (`fit_with_warnings`).
+#[test]
+fn divergence_events_are_logged_as_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    for rule in ["b", "c", "d"] {
+        write_history(dir.path(), rule, 100);
+    }
+    // Fit b, c and d once to get their model.json.
+    let mut p = Plan::start(dir.path(), &[], &[]);
+    let tasks: Vec<Value> = ["b", "c", "d"]
+        .iter()
+        .enumerate()
+        .map(|(n, r)| task(n as u64 + 1, r, json!({})))
+        .collect();
+    p.request(json!({"op": "add", "tasks": tasks}));
+    wait_for_warm_predictions(&mut p, 3, 1.8e9);
+    let models: Vec<_> = ["b", "c", "d"]
+        .iter()
+        .map(|r| wait_for_model(dir.path(), r))
+        .collect();
+    let (code, stderr) = p.close();
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stderr.contains("diverged"), "{stderr}");
+    // b: diverged (pilot S7); c: plausible parameters, but every effect
+    // +1 above a typical time just under a year; d: diverged but `empty`.
+    edit_time_fit(&models[0], |t| t["mu"] = json!(5e6));
+    edit_time_fit(&models[1], |t| {
+        t["mu"] = json!(17.2);
+        for b in t["blocks"].as_array_mut().unwrap() {
+            for e in b["eff"].as_array_mut().unwrap() {
+                *e = json!(1.0);
+            }
+        }
+    });
+    edit_time_fit(&models[2], |t| {
+        t["mu"] = json!(5e6);
+        t["empty"] = json!(true);
+    });
+    // c keeps its model: no history to refit it from.
+    for entry in std::fs::read_dir(dir.path().join("history/c")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "jsonl") {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    // a: runs of 16 to 74 years.
+    write_history_with(dir.path(), "a", 100, |r| r.wall_s *= 1e8);
+
+    let mut p = Plan::start(dir.path(), &[], &[]);
+    let tasks: Vec<Value> = ["a", "b", "c", "d", "c", "c"]
+        .iter()
+        .enumerate()
+        .map(|(n, r)| task(n as u64 + 1, r, json!({})))
+        .collect();
+    p.request(json!({"op": "add", "tasks": tasks}));
+    wait_for_warm_predictions(&mut p, 6, 1.8e9);
+    // The fits of a, b and d have finished (warm predictions); one more
+    // add of a c task predicts it from the same model.
+    p.request(json!({"op": "add", "tasks": [task(7, "c", json!({}))]}));
+    let (code, stderr) = p.close();
+    assert_eq!(code, Some(0), "{stderr}");
+    let warnings: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.starts_with("slurm-lustre-scheduler plan: warning: "))
+        .collect();
+    let has = |parts: &[&str]| {
+        warnings
+            .iter()
+            .filter(|w| parts.iter().all(|p| w.contains(p)))
+            .count()
+    };
+    assert_eq!(
+        has(&[
+            "rule a: the cold time fit has diverged (mu ",
+            "not in [-13.82, 17.27]",
+            "predicted as a cold start"
+        ]),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        has(&[
+            "model.json: ignored:",
+            "rule b: the time fit has diverged (mu 5000000 not in"
+        ]),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        has(&[
+            "rule d: the previous time fit has diverged (mu 5000000 not in",
+            "fitting cold"
+        ]),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(
+        has(&[
+            "rule c: the time prediction is not plausible (log median ",
+            "predicted as a cold start"
+        ]),
+        1,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("memory"), "{stderr}");
 }

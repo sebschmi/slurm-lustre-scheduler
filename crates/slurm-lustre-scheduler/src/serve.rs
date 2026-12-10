@@ -25,7 +25,10 @@
 //! improve them.
 //!
 //! Logging (stderr, prefix `slurm-lustre-scheduler plan:`): errors and
-//! warnings always; one info line per completed calibration; debug lines
+//! warnings always (the plugin logs them as Snakemake warnings and errors;
+//! among them every divergence of plan §5.1: a fit's, an ignored
+//! `model.json`, an implausible prediction once per rule, target and
+//! model); one info line per completed calibration; debug lines
 //! (calibration draws, fit times) only with `SLS_PLAN_DEBUG=1`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -42,7 +45,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sls_pack::{CalibrationOracle, GroupKey, Level, Planner};
 use sls_predict::store::{model_tmp_name, read_history_file, read_pointer, run_file_name};
 use sls_predict::{
-    FitJob, FitOptions, FitResult, HistoryData, PredictSettings, Predictor, RuleModel,
+    Fallback, FitJob, FitOptions, FitResult, HistoryData, PredictSettings, Predictor, RuleModel,
 };
 use sls_schema::history::{HistoryRecord, ModelSnapshot};
 use sls_schema::index::{ActiveEvent, ActiveLine};
@@ -189,6 +192,9 @@ struct Server<W: Write> {
     rules: BTreeMap<String, Rule>,
     /// Rules whose predictions may have changed since the last `pack`.
     dirty: BTreeSet<String>,
+    /// (rule, target, model token) of the implausible predictions already
+    /// warned about: one warning per target and model, not per task.
+    warned_fallbacks: BTreeSet<(String, usize, String)>,
     fit_busy: bool,
     min_refit: Duration,
     io: Option<Sender<IoJob>>,
@@ -235,10 +241,28 @@ impl<W: Write> Server<W> {
         }
     }
 
-    fn predict(&self, features: &Features, escalated: Option<&Limits>) -> Prediction {
+    fn predict(&mut self, features: &Features, escalated: Option<&Limits>) -> Prediction {
         let settings = self.predictor.settings_for(features);
         let clamped = escalated.map(|e| clamp_escalated(e, settings));
-        self.predictor.predict_escalated(features, clamped.as_ref())
+        let mut fallbacks = Vec::new();
+        let p = self
+            .predictor
+            .predict_escalated_noting(features, clamped.as_ref(), &mut fallbacks);
+        self.warn_fallbacks(fallbacks);
+        p
+    }
+
+    /// Warns of model predictions that fell back to the cold start (plan
+    /// §5.1), once per rule, target and model.
+    fn warn_fallbacks(&mut self, fallbacks: Vec<Fallback>) {
+        for f in fallbacks {
+            if self
+                .warned_fallbacks
+                .insert((f.rule, f.target.index(), f.model_token))
+            {
+                log(Level::Warning, &f.message);
+            }
+        }
     }
 
     /// `pools`: each pool's settings are the `hello` settings with its
@@ -266,6 +290,7 @@ impl<W: Write> Server<W> {
         }
         if !changed.is_empty() {
             let predictor = &self.predictor;
+            let mut fallbacks = Vec::new();
             self.planner.repredict(|t| {
                 let c = t.features.constraint.as_ref()?;
                 if !changed.contains(c) {
@@ -273,9 +298,14 @@ impl<W: Write> Server<W> {
                 }
                 let settings = predictor.settings_for(&t.features);
                 let clamped = t.escalated.as_ref().map(|e| clamp_escalated(e, settings));
-                let p = predictor.predict_escalated(&t.features, clamped.as_ref());
+                let p = predictor.predict_escalated_noting(
+                    &t.features,
+                    clamped.as_ref(),
+                    &mut fallbacks,
+                );
                 p.validate().is_ok().then_some(p)
             });
+            self.warn_fallbacks(fallbacks);
         }
         Ok(())
     }
@@ -363,6 +393,10 @@ impl<W: Write> Server<W> {
             }
             Event::Fitted { result, seconds } => {
                 let rule = result.rule.clone();
+                // Divergences the fit handled (plan §5.1).
+                for w in &result.warnings {
+                    log(Level::Warning, w);
+                }
                 let again = self.predictor.install(result);
                 self.dirty.insert(rule.clone());
                 let pause = self.min_refit.max(Duration::from_secs_f64(2.0 * seconds));
@@ -521,16 +555,22 @@ impl<W: Write> Server<W> {
                 if !self.dirty.is_empty() {
                     let dirty = std::mem::take(&mut self.dirty);
                     let predictor = &self.predictor;
+                    let mut fallbacks = Vec::new();
                     self.planner.repredict(|t| {
                         if !dirty.contains(&t.features.rule) {
                             return None;
                         }
                         let settings = predictor.settings_for(&t.features);
                         let clamped = t.escalated.as_ref().map(|e| clamp_escalated(e, settings));
-                        let p = predictor.predict_escalated(&t.features, clamped.as_ref());
+                        let p = predictor.predict_escalated_noting(
+                            &t.features,
+                            clamped.as_ref(),
+                            &mut fallbacks,
+                        );
                         // Keep the old prediction rather than an invalid one.
                         p.validate().is_ok().then_some(p)
                     });
+                    self.warn_fallbacks(fallbacks);
                 }
                 let oracle = Oracle {
                     predictor: &self.predictor,
@@ -981,6 +1021,7 @@ where
         no_history,
         rules: BTreeMap::new(),
         dirty: BTreeSet::new(),
+        warned_fallbacks: BTreeSet::new(),
         fit_busy: false,
         min_refit: Duration::from_secs_f64(min_refit),
         io,

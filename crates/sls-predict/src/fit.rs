@@ -459,11 +459,6 @@ impl State {
         let maps = translate(&st.levels, &old.levels);
         let Some(maps) = maps else { return };
         let old_t = &old.targets[target.index()];
-        // A diverged model (e.g. a `model.json` written before the σ² fix)
-        // would only diverge further: start cold.
-        if !old_t.is_sane() {
-            return;
-        }
         self.mu = old_t.mu;
         self.sigma2 = old_t.sigma2;
         for (b, map) in maps.iter().enumerate() {
@@ -801,6 +796,20 @@ fn translate(new: &Levels, old: &Levels) -> Option<Vec<Vec<Option<u32>>>> {
 /// start from (its effects are used where the levels match). Returns
 /// `None` if the rule has no usable runs.
 pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> Option<RuleModel> {
+    fit_with_warnings(data, warm, opts, &mut Vec::new())
+}
+
+/// [`fit()`], and appends a warning (naming the rule, the target and the
+/// offending values) for every divergence it handled (plan §5.1): a
+/// diverged target of `warm` that is ignored, a fit that diverged and is
+/// redone cold, a cold fit that diverged and leaves the target to the cold
+/// start.
+pub fn fit_with_warnings(
+    data: &HistoryData,
+    warm: Option<&RuleModel>,
+    opts: &FitOptions,
+    warnings: &mut Vec<String>,
+) -> Option<RuleModel> {
     if data.is_empty() {
         return None;
     }
@@ -810,25 +819,48 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
     for (&v, &t) in &data.first_seen {
         first_seen.insert(data.strings.get(v).to_owned(), t);
     }
-    let one = |t| {
+    let rule = data.rule();
+    let one = |t: Target| -> (TargetFit, Vec<String>) {
+        let mut warnings = Vec::new();
+        let name = t.label();
+        // A diverged target of the previous model (e.g. a `model.json`
+        // written before the σ² fix, or a target left to the cold start)
+        // would only diverge further: start this target cold.
+        let warm = warm.filter(|w| match w.targets[t.index()].divergence(t) {
+            None => true,
+            Some(why) => {
+                warnings.push(format!(
+                    "rule {rule}: the previous {name} fit has diverged ({why}); \
+                     fitting cold instead of warm-starting from it"
+                ));
+                false
+            }
+        });
         let fitted = fit_target(data, &st, t, warm, opts, &first_seen);
-        if fitted.is_sane() {
-            return fitted;
-        }
+        let Some(why) = fitted.divergence(t) else {
+            return (fitted, warnings);
+        };
         // Diverged: retry without the warm start; if the cold fit diverges
         // too, the target is predicted as a cold start (`empty`) rather than
         // with infinite limits and means.
         let mut fitted = if warm.is_some() {
+            warnings.push(format!(
+                "rule {rule}: the warm-started {name} fit has diverged ({why}); refitting cold"
+            ));
             fit_target(data, &st, t, None, opts, &first_seen)
         } else {
             fitted
         };
-        if !fitted.is_sane() {
+        if let Some(why) = fitted.divergence(t) {
+            warnings.push(format!(
+                "rule {rule}: the cold {name} fit has diverged ({why}); \
+                 its {name} is predicted as a cold start (declared resources)"
+            ));
             fitted.empty = true;
         }
-        fitted
+        (fitted, warnings)
     };
-    let targets = if opts.parallel_targets {
+    let [(time, time_warnings), (mem, mem_warnings)] = if opts.parallel_targets {
         std::thread::scope(|scope| {
             let time = scope.spawn(|| one(Target::Time));
             let mem = one(Target::Mem);
@@ -837,6 +869,9 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
     } else {
         Target::ALL.map(one)
     };
+    warnings.extend(time_warnings);
+    warnings.extend(mem_warnings);
+    let targets = [time, mem];
     let (overhead_sum, overhead_n) = data.overhead_stats();
     let block_n: [Vec<Vec<f64>>; 2] = [0, 1].map(|t| {
         st.ps_block_n[t]
