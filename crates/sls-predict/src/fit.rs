@@ -345,6 +345,10 @@ struct State {
     /// Current sums including the imputed values.
     a: Vec<f64>,
     q: Vec<f64>,
+    /// Per cell: Σ Var[y | y > bound] of its imputed runs (the EM second
+    /// moment). Kept apart from `q`: of a cell's n runs, only (n − 1)/n of
+    /// it is within-cell variance (see step 5 of [`State::sweep`]).
+    ext: Vec<f64>,
     /// Censored runs: (run, cell, bound) and the current imputed value.
     censored: Vec<(u32, u32, f64)>,
     imputed: Vec<f64>,
@@ -441,6 +445,7 @@ impl State {
             shift,
             a: a_exact.clone(),
             q: q_exact.clone(),
+            ext: vec![0.0; n_cells],
             a_exact,
             q_exact,
             censored,
@@ -454,6 +459,11 @@ impl State {
         let maps = translate(&st.levels, &old.levels);
         let Some(maps) = maps else { return };
         let old_t = &old.targets[target.index()];
+        // A diverged model (e.g. a `model.json` written before the σ² fix)
+        // would only diverge further: start cold.
+        if !old_t.is_sane() {
+            return;
+        }
         self.mu = old_t.mu;
         self.sigma2 = old_t.sigma2;
         for (b, map) in maps.iter().enumerate() {
@@ -539,6 +549,7 @@ impl State {
             let pv_ps = self.ps_variances(st);
             self.a.copy_from_slice(&self.a_exact);
             self.q.copy_from_slice(&self.q_exact);
+            self.ext.fill(0.0);
             for (k, &(_, cell, bound)) in self.censored.iter().enumerate() {
                 let c = cell as usize;
                 let p = st.cell_ps[c] as usize;
@@ -558,7 +569,8 @@ impl State {
                 self.imputed[k] = y;
                 let dy = y - self.shift[c];
                 self.a[c] += dy;
-                self.q[c] += dy * dy + y_var;
+                self.q[c] += dy * dy;
+                self.ext[c] += y_var;
             }
         }
         // 2. mu = mean residual.
@@ -665,13 +677,22 @@ impl State {
         // Entries whose level has no run were not shifted: recompute.
         self.recompute_fitted(st);
         // 5. σ²: pooled within-cell variance with enough degrees of freedom,
-        // else the variance of the residuals.
+        // else the variance of the residuals. Both take the expectation of
+        // the sum of squares under the E-step: E[Σ (y − ȳ)²] over a cell of
+        // n independent runs is the sum of squares of the imputed values
+        // plus (n − 1)/n · Σ Var[y | y > bound]. Adding the whole conditional
+        // variance (a cell of one censored run adds it with no degree of
+        // freedom) feeds σ² back into itself through the E-step: with many
+        // single-run cells (pilot S7: 9018 runs in ~8800 cells, df 188, 200+
+        // censored runs) σ² grew by a constant factor per sweep to 1e16.
         let cn = &st.cell_n[self.t];
         let df: f64 = cn.iter().filter(|&&n| n > 0.0).map(|n| n - 1.0).sum();
         let s2 = if df >= WITHIN_DF_MIN {
             (0..n_cells)
                 .filter(|&c| cn[c] > 0.0)
-                .map(|c| self.q[c] - self.a[c] * self.a[c] / cn[c])
+                .map(|c| {
+                    self.q[c] - self.a[c] * self.a[c] / cn[c] + self.ext[c] * (cn[c] - 1.0) / cn[c]
+                })
                 .sum::<f64>()
                 / df
         } else {
@@ -681,7 +702,7 @@ impl State {
                 let o =
                     self.mu + self.f_ps[st.cell_ps[c] as usize] + self.g_cell[c] - self.shift[c];
                 sum += self.a[c] - st.cell_n[self.t][c] * o;
-                sq += self.q[c] - 2.0 * o * self.a[c] + st.cell_n[self.t][c] * o * o;
+                sq += self.q[c] + self.ext[c] - 2.0 * o * self.a[c] + st.cell_n[self.t][c] * o * o;
             }
             let mean = sum / st.n[self.t];
             sq / st.n[self.t] - mean * mean
@@ -789,7 +810,24 @@ pub fn fit(data: &HistoryData, warm: Option<&RuleModel>, opts: &FitOptions) -> O
     for (&v, &t) in &data.first_seen {
         first_seen.insert(data.strings.get(v).to_owned(), t);
     }
-    let one = |t| fit_target(data, &st, t, warm, opts, &first_seen);
+    let one = |t| {
+        let fitted = fit_target(data, &st, t, warm, opts, &first_seen);
+        if fitted.is_sane() {
+            return fitted;
+        }
+        // Diverged: retry without the warm start; if the cold fit diverges
+        // too, the target is predicted as a cold start (`empty`) rather than
+        // with infinite limits and means.
+        let mut fitted = if warm.is_some() {
+            fit_target(data, &st, t, None, opts, &first_seen)
+        } else {
+            fitted
+        };
+        if !fitted.is_sane() {
+            fitted.empty = true;
+        }
+        fitted
+    };
     let targets = if opts.parallel_targets {
         std::thread::scope(|scope| {
             let time = scope.spawn(|| one(Target::Time));
