@@ -59,6 +59,7 @@
           "type": "integer"
         },
         "max_limit_retries": {
+          "description": "Limit hits at or above the declared value, per limit, after which a\nrun is an error; 0 = unlimited (the plugin's default).",
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 0,

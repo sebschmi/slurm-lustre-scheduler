@@ -1481,6 +1481,11 @@ class Engine:
                     escalation,
                     self.pool(entry.features.constraint).caps,
                     self.raw.max_interruptions,
+                    outcomes.declared_limits(
+                        entry.features.resources,
+                        float(self.raw.cold_start_runtime),
+                        DEFAULT_MEM_BYTES,
+                    ),
                 )
                 w.decisions[task_id] = decision
             if task_id not in w.recorded:

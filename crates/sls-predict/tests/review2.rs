@@ -242,10 +242,11 @@ fn escalation_carries_the_exceeded_bound() {
         ..PredictSettings::default()
     };
     let mut e = Escalation::default();
-    e.on_limit_hit(LimitKind::Time, 700.0, 705.0, &s).unwrap();
+    e.on_limit_hit(LimitKind::Time, 700.0, 705.0, None, &s)
+        .unwrap();
     assert_eq!(e.limits.time_limit_s, Some(1000.0));
     assert_eq!(e.limits.time_exceeded_s, Some(705.0));
-    e.on_limit_hit(LimitKind::Mem, 1.5 * GIB, 1.6 * GIB, &s)
+    e.on_limit_hit(LimitKind::Mem, 1.5 * GIB, 1.6 * GIB, None, &s)
         .unwrap();
     assert_eq!(e.limits.mem_exceeded_bytes, Some((1.6 * GIB).ceil() as u64));
     assert!(sls_schema::Validate::validate(&e.limits).is_ok());

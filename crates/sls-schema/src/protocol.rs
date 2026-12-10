@@ -213,6 +213,8 @@ pub struct PlanSettings {
     pub cold_start_runtime_s: f64,
     /// Snakemake's default `mem_mb`, for jobs without memory.
     pub default_mem_bytes: u64,
+    /// Limit hits at or above the declared value, per limit, after which a
+    /// run is an error; 0 = unlimited (the plugin's default).
     pub max_limit_retries: u32,
 }
 

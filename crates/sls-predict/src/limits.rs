@@ -37,6 +37,8 @@ pub struct PredictSettings {
     pub default_mem_bytes: u64,
     pub plan_time_statistic: PlanTimeStatistic,
     pub admission_memory: AdmissionMemory,
+    /// Limit hits at or above the declared value, per limit, after which a
+    /// run is an error; 0 = unlimited.
     pub max_limit_retries: u32,
 }
 
@@ -56,7 +58,7 @@ impl Default for PredictSettings {
             default_mem_bytes: 1000 << 20,
             plan_time_statistic: PlanTimeStatistic::Mean,
             admission_memory: AdmissionMemory::Limit,
-            max_limit_retries: 5,
+            max_limit_retries: 0,
         }
     }
 }
@@ -255,7 +257,7 @@ pub enum LimitKind {
 pub enum EscalationError {
     /// The limit that was hit was already at the cap.
     AtCap,
-    /// `max_limit_retries` limit hits already.
+    /// `max_limit_retries` hits of that limit already.
     TooManyRetries,
 }
 
@@ -271,33 +273,61 @@ impl std::fmt::Display for EscalationError {
 impl std::error::Error for EscalationError {}
 
 /// The new limit after a hit: 2 × max(old, peak), clamped to the cap. A hit
-/// at the cap is an error.
+/// at the cap is an error. The new limit is always larger than the old one
+/// (at least 2 s or 2 B), so that retries end at the cap.
 pub fn escalate(old_limit: f64, measured_peak: f64, cap: f64) -> Result<f64, EscalationError> {
     if old_limit >= cap {
         return Err(EscalationError::AtCap);
     }
-    Ok((LIMIT_ESCALATION_FACTOR * old_limit.max(measured_peak)).min(cap))
+    Ok((LIMIT_ESCALATION_FACTOR * old_limit.max(measured_peak).max(1.0)).min(cap))
 }
 
 /// The escalation state of one (rule, outputs) for the run.
+///
+/// Each hit doubles only the limit that was hit (2 × max(old, peak)),
+/// clamped to the cap; never a jump to the declared resources. Hits of a
+/// limit below the job's declared value are not limited (each at least
+/// doubles the limit, so there are at most log2(declared / first) + 1 of
+/// them). Hits at or above it are not limited either by default: doubling
+/// ends at the cap, where a hit is an error. `max_limit_retries` (0:
+/// unlimited) optionally limits them, time and memory separately (pilot S7).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Escalation {
     pub limits: Limits,
-    /// Limit hits so far.
-    pub retries: u32,
+    /// Time limit hits so far.
+    pub time_retries: u32,
+    /// Memory limit hits (incl. kernel OOM kills) so far.
+    pub mem_retries: u32,
+    /// Time limit hits at or above the declared runtime (the limited ones).
+    pub time_retries_above: u32,
+    /// Memory limit hits at or above the declared memory (the limited ones).
+    pub mem_retries_above: u32,
 }
 
 impl Escalation {
+    /// Limit hits so far, time and memory.
+    pub fn retries(&self) -> u32 {
+        self.time_retries + self.mem_retries
+    }
+
     /// Records a limit hit of the task that ran with `old_limit` and reached
-    /// `peak` (seconds or bytes). Only the failed limit is raised.
+    /// `peak` (seconds or bytes). Only the failed limit is raised, by
+    /// doubling. `declared`: the job's declared value of that limit (None:
+    /// every hit is limited).
     pub fn on_limit_hit(
         &mut self,
         kind: LimitKind,
         old_limit: f64,
         peak: f64,
+        declared: Option<f64>,
         s: &PredictSettings,
     ) -> Result<(), EscalationError> {
-        if self.retries >= s.max_limit_retries {
+        let limited = declared.is_none_or(|d| old_limit >= d);
+        let above = match kind {
+            LimitKind::Time => self.time_retries_above,
+            LimitKind::Mem => self.mem_retries_above,
+        };
+        if limited && s.max_limit_retries > 0 && above >= s.max_limit_retries {
             return Err(EscalationError::TooManyRetries);
         }
         match kind {
@@ -305,15 +335,18 @@ impl Escalation {
                 let new = escalate(old_limit, peak, s.time_cap_s)?;
                 self.limits.time_limit_s = Some(new);
                 self.limits.time_exceeded_s = Some(old_limit.max(peak));
+                self.time_retries += 1;
+                self.time_retries_above += u32::from(limited);
             }
             LimitKind::Mem => {
                 let cap = mem_cap_whole_mib(s);
                 let new = escalate(old_limit, peak, cap as f64)?;
                 self.limits.mem_limit_bytes = Some(limit_bytes(new, cap));
                 self.limits.mem_exceeded_bytes = Some(old_limit.max(peak).ceil().max(1.0) as u64);
+                self.mem_retries += 1;
+                self.mem_retries_above += u32::from(limited);
             }
         }
-        self.retries += 1;
         Ok(())
     }
 }
@@ -371,13 +404,15 @@ mod tests {
     fn escalate_only_the_failed_limit() {
         let s = settings();
         let mut e = Escalation::default();
-        e.on_limit_hit(LimitKind::Time, 100.0, 100.0, &s).unwrap();
+        e.on_limit_hit(LimitKind::Time, 100.0, 100.0, None, &s)
+            .unwrap();
         assert_eq!(e.limits.time_limit_s, Some(200.0));
         assert_eq!(e.limits.mem_limit_bytes, None);
-        e.on_limit_hit(LimitKind::Mem, 1e9, 1.5e9, &s).unwrap();
+        e.on_limit_hit(LimitKind::Mem, 1e9, 1.5e9, None, &s)
+            .unwrap();
         assert_eq!(e.limits.time_limit_s, Some(200.0));
         assert_eq!(e.limits.mem_limit_bytes, Some(2862 << 20)); // 3e9 B up to whole MiB
-        assert_eq!(e.retries, 2);
+        assert_eq!((e.time_retries, e.mem_retries, e.retries()), (1, 1, 2));
     }
 
     #[test]
@@ -395,28 +430,104 @@ mod tests {
         );
         let mut e = Escalation::default();
         let cap = s.mem_cap_bytes as f64;
-        e.on_limit_hit(LimitKind::Mem, 0.7 * cap, 0.7 * cap, &s)
+        e.on_limit_hit(LimitKind::Mem, 0.7 * cap, 0.7 * cap, None, &s)
             .unwrap();
         assert_eq!(e.limits.mem_limit_bytes, Some(s.mem_cap_bytes));
         assert_eq!(
-            e.on_limit_hit(LimitKind::Mem, cap, cap, &s),
+            e.on_limit_hit(LimitKind::Mem, cap, cap, None, &s),
             Err(EscalationError::AtCap)
         );
     }
 
+    /// The default (0) does not limit hits at all: from any start, even 0,
+    /// doubling reaches the cap after finitely many hits, and a hit at the
+    /// cap ends it.
     #[test]
-    fn max_limit_retries() {
+    fn unlimited_by_default_ends_at_the_cap() {
         let s = settings();
+        assert_eq!(s.max_limit_retries, 0);
+        for kind in [LimitKind::Time, LimitKind::Mem] {
+            let mut e = Escalation::default();
+            let mut limit = 0.0;
+            let mut hits = 0;
+            let err = loop {
+                match e.on_limit_hit(kind, limit, 0.0, Some(1.0), &s) {
+                    Ok(()) => {}
+                    Err(err) => break err,
+                }
+                let next = match kind {
+                    LimitKind::Time => e.limits.time_limit_s.unwrap(),
+                    LimitKind::Mem => e.limits.mem_limit_bytes.unwrap() as f64,
+                };
+                assert!(next > limit);
+                limit = next;
+                hits += 1;
+                assert!(hits < 64);
+            };
+            assert_eq!(err, EscalationError::AtCap);
+        }
+    }
+
+    /// The optional limit counts only hits at or above the declared value,
+    /// time and memory separately.
+    #[test]
+    fn max_limit_retries_counts_hits_above_the_declared_value() {
+        let s = PredictSettings {
+            max_limit_retries: 2,
+            ..settings()
+        };
         let mut e = Escalation::default();
+        // Below the declared 1000 s: not limited (60, 120, 240, 480, 960).
         let mut limit = 60.0;
-        for _ in 0..s.max_limit_retries {
-            e.on_limit_hit(LimitKind::Time, limit, limit, &s).unwrap();
+        while limit < 1000.0 {
+            e.on_limit_hit(LimitKind::Time, limit, limit, Some(1000.0), &s)
+                .unwrap();
+            limit = e.limits.time_limit_s.unwrap();
+        }
+        assert_eq!((e.time_retries, e.time_retries_above), (5, 0));
+        for _ in 0..2 {
+            e.on_limit_hit(LimitKind::Time, limit, limit, Some(1000.0), &s)
+                .unwrap();
             limit = e.limits.time_limit_s.unwrap();
         }
         assert_eq!(
-            e.on_limit_hit(LimitKind::Time, limit, limit, &s),
+            e.on_limit_hit(LimitKind::Time, limit, limit, Some(1000.0), &s),
             Err(EscalationError::TooManyRetries)
         );
+        // The memory budget is untouched by the time hits.
+        e.on_limit_hit(LimitKind::Mem, 1e9, 1e9, None, &s).unwrap();
+        assert_eq!(e.mem_retries_above, 1);
+    }
+
+    /// Pilot S7, job 4542 (declared mem_mb 400000): four memory hits from the
+    /// 256 MiB floor, one time hit at the 60 s floor, then a kernel OOM kill
+    /// (a memory hit) at the worker's 8043 MiB. With 5 retries shared by
+    /// time and memory, the kernel kills after the time hit were an error;
+    /// now memory keeps doubling until it exceeds the 9.8 GB peak.
+    #[test]
+    fn pilot_s7_job_4542_keeps_doubling_memory() {
+        const MIB: f64 = (1u64 << 20) as f64;
+        let s = settings();
+        let declared_mem = Some(400_000.0 * MIB);
+        let declared_time = Some(3600.0);
+        let mut e = Escalation::default();
+        let mut mem = 256.0 * MIB;
+        for peak_mib in [363.5, 902.0, 1816.0, 3654.5] {
+            e.on_limit_hit(LimitKind::Mem, mem, peak_mib * MIB, declared_mem, &s)
+                .unwrap();
+            mem = e.limits.mem_limit_bytes.unwrap() as f64;
+        }
+        assert_eq!(mem, 7309.0 * MIB);
+        e.on_limit_hit(LimitKind::Time, 60.0, 61.0, declared_time, &s)
+            .unwrap();
+        assert_eq!(e.limits.time_limit_s, Some(122.0));
+        e.on_limit_hit(LimitKind::Mem, mem, 8043.0 * MIB, declared_mem, &s)
+            .unwrap();
+        mem = e.limits.mem_limit_bytes.unwrap() as f64;
+        assert_eq!(mem, 16086.0 * MIB);
+        assert!(mem > 9.8e9);
+        assert_eq!((e.time_retries, e.mem_retries), (1, 5));
+        assert_eq!((e.time_retries_above, e.mem_retries_above), (0, 0));
     }
 
     #[test]

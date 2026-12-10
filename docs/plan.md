@@ -330,7 +330,7 @@ The command mirrors `shell()` (shell.py:77-85, 225-227, 279-311):
 |---|---|
 | `ok` | `report_job_success`; history observation (an adopted worker's task: history only, nothing is reported). |
 | `time_limit`, `mem_limit` | Censored observation; re-hold with only that limit ×2 (§5.4). |
-| `oom_killed` | Re-hold without escalation. Censored observation only if peak ≥ the task's own limit. After 2 kernel kills, escalate memory anyway. |
+| `oom_killed` | A memory hit: re-hold with the memory limit ×2 (§5.4; pilot S7, 2026-12-10: before, memory was escalated only after 2 kernel kills). Censored observation only if peak ≥ the task's own limit. |
 | `interrupted`, `not_started`, missing | Re-hold unchanged. A censored time observation if it was interrupted (D3). After 2 interruptions the task gets its own worker sized to its kill limit; after `max_interruptions` (default 3), error. |
 | `error*` | `report_job_error(job_info, aux_logs=[the task's per-task files])`. |
 | torn or unparseable manifest | Tasks without a valid end line count as interrupted. |
@@ -533,11 +533,12 @@ Records are deduplicated on read by (run_id, worker, task_id).
   Old compacted files are deleted only at the next compaction, so that a reader holding the previous pointer still finds them.
 
 ### 5.4 Retry escalation
-- Only the limit that failed is raised: 2 × max(old, peak).
+- Only the limit that failed is raised: 2 × max(old, peak). A kernel OOM kill is a memory hit. The limit never jumps to the declared resources (`mem_mb`, `runtime`): they are often far too high (Sebastian, 2026-12-10, pilot S7); doubling may go past them.
 - Every re-held task keeps the limits of its last attempt as floors (pilot S4, #28): the measurements of a killed or interrupted run are lower bounds only, so a prediction fitted on them must not lower the other limit. A floor raises the limit, not the planned time.
 - Each limit of the retry is the max of the escalated value, the floor and the current prediction at packing time; the log names these final limits when the retry is packed.
-- The result is clamped to the cap. A hit at the cap is an error.
-- `max_limit_retries` (5).
+- The result is clamped to the cap (what the cluster gives a single job: the memory of the largest node satisfying the job's constraint minus the worker overhead, and the task time cap from `max_walltime`). A hit at the cap is an error.
+- **Number of retries** (Sebastian, 2026-12-10): unlimited by default. Every retry at least doubles the limit (from at least 1 s or 1 B), so a run ends after at most log2(cap / first limit) + 1 hits per limit, at the latest with a hit at the cap. The optional `max_limit_retries` (default 0 = unlimited) counts only hits of a limit at or above the job's declared value (`runtime` / `mem_mb`, else `cold_start_runtime` / Snakemake's default memory), time and memory separately; hits below the declared value are never limited.
+- Pilot S7 (job 4542, tsalign, peak 9.8 GB, declared `mem_mb` 400000): memory 256 → 727 → 1804 → 3632 → 7309 MiB, a time hit 60 → 122 s, then a kernel OOM kill at the worker's 8043 MiB. The kernel kill did not escalate (only the second would), and the second kernel kill (at about 8.8 GiB, raised by the prediction) was the 6th hit with `max_limit_retries` = 5 shared by time and memory: an error, which ended the run. Now the first kernel kill doubles memory to 16086 MiB.
 - The state is kept per (rule, outputs) for the run.
 
 ## 6. Parts = PR stack
