@@ -4,7 +4,7 @@
 #   snakemake --profile /path/to/slurm-lustre-scheduler/profiles/tse
 # (or copy it next to the Snakefile). Adjust `config:` to your data dir.
 #
-# Snakemake: Sebastian's fork 9.27.2+sls1 (pinned commit db0caf2, the same
+# Snakemake: Sebastian's fork 9.27.2+sls2 (pinned commit 937723e, the same
 # as in TSE's environment.yml; docs/user-guide.md, "Installation"). Stock
 # Snakemake 9.27.x also works with this profile, with known stalls (D14);
 # the comments below say where the profile works around them.

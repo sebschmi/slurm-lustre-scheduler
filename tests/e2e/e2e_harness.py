@@ -1,4 +1,4 @@
-"""End-to-end tests: real Snakemake (the fork 9.27.2+sls1 in CI; stock 9.27.x
+"""End-to-end tests: real Snakemake (the fork 9.27.2+sls2 in CI; stock 9.27.x
 works too) with ``--executor slurm-lustre``
 against the fake Slurm (tests/fake-slurm) and the real worker binary.
 

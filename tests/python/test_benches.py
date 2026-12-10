@@ -147,11 +147,12 @@ LEFT = "cancelled workers are left to the next run"
 #: Snakemake's part, from the first SIGINT to its "Terminating" line (the
 #: bench's ``terminating_s``): under 1 s when Snakemake acts on the first
 #: SIGINT, 10 s more for each one it loses (the bench resends every 10 s).
-#: Both stock and the fork lose a SIGINT that arrives while they write a log
-#: line (``ColorizingTextHandler.emit`` swallows KeyboardInterrupt), which is
-#: likely during the burst of job lines after "Execute N jobs"; stock also
-#: defers one that arrives in a coroutine (D14). The bound allows three
-#: resends; only a Snakemake change makes the first SIGINT reliable.
+#: Stock Snakemake and the fork before 9.27.2+sls2 lose a SIGINT that arrives
+#: while they write a log line (``ColorizingTextHandler.emit`` swallows
+#: KeyboardInterrupt), which is likely during the burst of job lines after
+#: "Execute N jobs"; stock also defers one that arrives in a coroutine (D14).
+#: The fork 9.27.2+sls2 acts on the first SIGINT. The bound allows three
+#: resends, for the stock job.
 TERMINATING_BOUND_S = 35.0
 #: The plugin's part, from that line to Snakemake's end (``drain_s``:
 #: cancelling and collecting the workers): measured 1-4 s on an idle dx3,

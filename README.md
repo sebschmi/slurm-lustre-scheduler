@@ -56,10 +56,10 @@ The settings are validated when the executor starts. `snakemake -n` (dry run) us
 
 ## Build and test
 
-One wheel contains the plugin and the binary (built with [maturin](https://www.maturin.rs/)). The plugin runs on **Sebastian's Snakemake fork** 9.27.2+sls1 until Snakemake 10 (stock 9.27.x works, with known stalls); `requirements-dev.txt` installs it from its pinned git commit (pip needs `git`). Install Snakemake before the wheel; details and why the wheel only declares `snakemake>=9.27,<10`: [user guide, Installation](docs/user-guide.md#installation).
+One wheel contains the plugin and the binary (built with [maturin](https://www.maturin.rs/)). The plugin runs on **Sebastian's Snakemake fork** 9.27.2+sls2 until Snakemake 10 (stock 9.27.x works, with known stalls); `requirements-dev.txt` installs it from its pinned git commit (pip needs `git`). Install Snakemake before the wheel; details and why the wheel only declares `snakemake>=9.27,<10`: [user guide, Installation](docs/user-guide.md#installation).
 
 ```sh
-pip install -r requirements-dev.txt   # includes "snakemake @ git+https://github.com/sebschmi/snakemake.git@db0caf2af8602fef2d8c2c842c6e931dd8925c47"
+pip install -r requirements-dev.txt   # includes "snakemake @ git+https://github.com/sebschmi/snakemake.git@937723e52a4d7a303d4f148f4fcd033a6f5606ed"
 maturin build --release --out dist
 pip install dist/*.whl
 snakemake --executor slurm-lustre --help

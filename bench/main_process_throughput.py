@@ -376,10 +376,11 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
                 # coroutines runs (asyncio.Runner turns the first one into a
                 # task cancellation, which takes effect only when the
                 # coroutine waits or ends; a second SIGINT interrupts at
-                # once). Both stock and the fork also lose a SIGINT that
-                # arrives while Snakemake writes a log line (its log handler
-                # swallows KeyboardInterrupt), e.g. during the burst of job
-                # lines after "Execute N jobs". So SIGINT is sent again every
+                # once). Stock and the fork before 9.27.2+sls2 also lose a
+                # SIGINT that arrives while Snakemake writes a log line (its
+                # log handler swallows KeyboardInterrupt), e.g. during the
+                # burst of job lines after "Execute N jobs"; sls2 fixes that.
+                # So SIGINT is sent again every
                 # 10 s until the log shows that Snakemake is terminating, and
                 # never after that (it would abort the plugin's cancel). After
                 # the grace: SIGKILL. The log is checked every 0.25 s, for
@@ -492,7 +493,7 @@ def run(args: argparse.Namespace, extra: list[str]) -> dict[str, Any]:  # noqa: 
         "rate": args.rate,
         "scheduler": args.scheduler,
         "scheduler_subsample": args.scheduler_subsample,
-        # The fork (9.27.2+sls1) or stock (P11); Snakemake runs as
+        # The fork (9.27.2+sls2) or stock (P11); Snakemake runs as
         # `python -m snakemake` in this environment.
         "snakemake_version": version("snakemake"),
         "timed_out": timed_out,
