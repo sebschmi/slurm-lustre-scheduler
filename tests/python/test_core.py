@@ -1794,6 +1794,35 @@ def test_cancelled_run_gives_up_waiting(rig: Rig) -> None:
     assert sum(slept) <= rig.settings.raw.cancel_wait + max(slept)
 
 
+def test_cancelled_before_sbatch_does_not_hold_up_the_wait(rig: Rig) -> None:
+    """A worker prepared when the stop came (registered, never sbatched) is
+    in no queue: the wait after the cancel finds that out and abandons it,
+    instead of waiting all of cancel_wait for it to leave the queue (it made
+    Snakemake take 60 s to stop, and the stop benches SIGKILL it then)."""
+    slept: list[float] = []
+    rig.engine.sleep = slept.append
+    rig.submit(*jobs(2))
+    report = rig.host.report_submission
+
+    def stop_while_preparing(job: Any, external_jobid: str) -> Any:
+        rig.engine.stop.set()
+        return report(job, external_jobid)
+
+    rig.host.report_submission = stop_while_preparing  # type: ignore[method-assign]
+    rig.cycle()
+    assert len(rig.engine.workers) == 1
+    assert not any(c[0] == "sbatch" for c in rig.cluster.calls)
+    _cancel(rig)
+    events = len(rig.host.events)
+    rig.close()
+    assert not rig.engine.workers
+    assert _active_events(rig) == ["start", "end"]
+    assert rig.index()[-3:] == ["Cancelled", "Abandoned", "Ended"]
+    assert len(rig.host.events) == events  # no reports after the cancel
+    assert sum(slept) == 0
+    assert not rig.worker_dirs()
+
+
 def test_cancel_wait_zero_keeps_the_old_behaviour(tmp_path: Path) -> None:
     r = Rig(tmp_path, cancel_wait=0)
     r.engine.start()

@@ -2454,6 +2454,12 @@ class Engine:
                 with contextlib.suppress(OSError):
                     tombstone(w.dir)
                     w.tombstoned = True
+            if w.job_id is None and w.state == "submitting":
+                # Stopped before its sbatch (``_submit``): in no queue, so no
+                # poll ever ends it. The wait after the cancel checks that it
+                # does not exist and abandons it, instead of waiting the whole
+                # cancel_wait for it (the stop benches' SIGKILL).
+                w.needs_check = True
         ids = [w.job_id for w in self.workers.values() if w.job_id is not None]
         names: list[str] = [w.name for w in self.workers.values() if w.job_id is None]
         names += sorted(self.adopted_names)
