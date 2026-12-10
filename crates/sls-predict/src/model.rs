@@ -241,11 +241,40 @@ impl Levels {
 /// 2.4 for log time and 0.9 for log memory, weighted by matched runs.
 pub const TAU2_UNSEEN_VALUE: [f64; 2] = [2.5, 1.0];
 
-/// A usable fit has its intercept, effects and variances within this bound
-/// on the log scale (e^100 s or bytes is far beyond any real job; a
-/// prediction overflows at e^709). A fit beyond it has diverged: it is
-/// refitted cold, and a snapshot with one is not restored [plan choice].
-pub const SANE_LOG_BOUND: f64 = 100.0;
+/// The physically plausible range of a typical value of each target
+/// (Sebastian, 2026-12-10: "allows for a one year long job, and for an
+/// Exbibyte of ram"): time from 1 µs to one year (365.25 days), memory from
+/// 1 byte to 1 EiB (2^60 bytes). On the log scale: time −13.8 … 17.3,
+/// memory 0 … 41.6.
+pub const PLAUSIBLE_TIME_S: (f64, f64) = (1e-6, 365.25 * 86_400.0);
+pub const PLAUSIBLE_MEM_BYTES: (f64, f64) = (1.0, 1_152_921_504_606_846_976.0);
+
+impl Target {
+    /// [`PLAUSIBLE_TIME_S`] or [`PLAUSIBLE_MEM_BYTES`] on the log scale.
+    pub fn plausible_log_range(self) -> (f64, f64) {
+        let (lo, hi) = match self {
+            Target::Time => PLAUSIBLE_TIME_S,
+            Target::Mem => PLAUSIBLE_MEM_BYTES,
+        };
+        (lo.ln(), hi.ln())
+    }
+
+    /// The width W of [`Target::plausible_log_range`]: no two plausible
+    /// values differ by more than W on the log scale (time 31.1, memory
+    /// 41.6).
+    pub fn plausible_log_width(self) -> f64 {
+        let (lo, hi) = self.plausible_log_range();
+        hi - lo
+    }
+
+    /// The target's name in messages.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Target::Time => "time",
+            Target::Mem => "memory",
+        }
+    }
+}
 
 /// One block of one target. The runs per level are shared by both targets
 /// (`RuleModel::block_n`).
@@ -336,18 +365,59 @@ pub(crate) struct TargetFit {
 }
 
 impl TargetFit {
-    /// Whether the parameters are finite and within [`SANE_LOG_BOUND`]: a
-    /// diverged fit is not (pilot S7: mu 5e6, σ² 5e16, every mean e^∞).
-    pub(crate) fn is_sane(&self) -> bool {
-        let ok = |x: f64| x.is_finite() && x.abs() <= SANE_LOG_BOUND;
-        let var_ok = |x: f64| ok(x) && x >= 0.0;
-        ok(self.mu)
-            && var_ok(self.sigma2)
-            && var_ok(self.tau2_v)
-            && self
-                .blocks
-                .iter()
-                .all(|b| var_ok(b.tau2) && b.eff.iter().all(|&e| ok(e)))
+    /// `None` if the fit is plausible for its target, else the offending
+    /// values (for messages): the fit has diverged (pilot S7: mu 5e6,
+    /// σ² 5e16, every mean e^∞). Plausible: mu (the typical value; the
+    /// effects are centred on it) lies in [`Target::plausible_log_range`];
+    /// an effect, the difference between a level's typical value and mu,
+    /// is at most that range's width W in absolute value; and every
+    /// variance (σ², τ²_v, a block's τ²) lies in [0, W²]. A non-finite
+    /// value is never plausible.
+    pub(crate) fn divergence(&self, target: Target) -> Option<String> {
+        let (lo, hi) = target.plausible_log_range();
+        let w = target.plausible_log_width();
+        let mut bad = Vec::new();
+        if !(lo..=hi).contains(&self.mu) {
+            bad.push(format!("mu {} not in [{lo:.2}, {hi:.2}]", self.mu));
+        }
+        let var_ok = |x: f64| (0.0..=w * w).contains(&x);
+        if !var_ok(self.sigma2) {
+            bad.push(format!("sigma2 {} not in [0, {:.1}]", self.sigma2, w * w));
+        }
+        if !var_ok(self.tau2_v) {
+            bad.push(format!("tau2_v {} not in [0, {:.1}]", self.tau2_v, w * w));
+        }
+        let mut bad_tau2 = self.blocks.iter().map(|b| b.tau2).filter(|&x| !var_ok(x));
+        if let Some(x) = bad_tau2.next() {
+            let more = bad_tau2.count();
+            bad.push(format!(
+                "a block tau2 {x} not in [0, {:.1}]{}",
+                w * w,
+                if more > 0 {
+                    format!(" (+{more} more)")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        let mut bad_eff = self
+            .blocks
+            .iter()
+            .flat_map(|b| &b.eff)
+            .copied()
+            .filter(|e| !(-w..=w).contains(e));
+        if let Some(x) = bad_eff.next() {
+            let more = bad_eff.count();
+            bad.push(format!(
+                "an effect {x} beyond ±{w:.2}{}",
+                if more > 0 {
+                    format!(" (+{more} more)")
+                } else {
+                    String::new()
+                }
+            ));
+        }
+        (!bad.is_empty()).then(|| bad.join(", "))
     }
 
     /// (shift, variance) from the sums over n runs: eval §6.
@@ -881,11 +951,15 @@ impl RuleModel {
             levels,
         };
         model.check().map_err(SnapshotError)?;
-        for (t, name) in model.targets.iter().zip(["time", "memory"]) {
-            if !t.empty && !t.is_sane() {
+        for (t, target) in model.targets.iter().zip(Target::ALL) {
+            if t.empty {
+                continue;
+            }
+            if let Some(why) = t.divergence(target) {
                 return Err(SnapshotError(format!(
-                    "the {name} fit has diverged (mu {}, sigma2 {})",
-                    t.mu, t.sigma2
+                    "rule {}: the {} fit has diverged ({why})",
+                    snapshot.rule,
+                    target.label()
                 )));
             }
         }

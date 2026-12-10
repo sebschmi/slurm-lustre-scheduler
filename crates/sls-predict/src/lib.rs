@@ -33,10 +33,10 @@ pub mod special;
 pub mod store;
 
 pub use data::{Added, HistoryData, Target};
-pub use fit::{fit, FitOptions};
+pub use fit::{fit, fit_with_warnings, FitOptions};
 pub use limits::{
-    apply_escalation, escalate, prediction, Escalation, EscalationError, LimitKind,
+    apply_escalation, escalate, implausible, prediction, Escalation, EscalationError, LimitKind,
     PredictSettings, LIMIT_ESCALATION_FACTOR,
 };
 pub use model::{FeatureRef, LogNormal, ModelPrediction, RuleModel, SnapshotError};
-pub use predictor::{FitJob, FitResult, Predictor};
+pub use predictor::{Fallback, FitJob, FitResult, Predictor};

@@ -6,6 +6,7 @@ use sls_schema::protocol::{
     Prediction,
 };
 
+use crate::data::Target;
 use crate::model::{LogNormal, ModelPrediction, CENSORED_FLOOR_FACTOR};
 use crate::special;
 
@@ -142,6 +143,15 @@ fn whole_mib_up(bytes: u64) -> u64 {
     bytes.div_ceil(MIB) * MIB
 }
 
+/// Whether a model prediction of a target is unusable, so that
+/// [`prediction`] falls back to the cold start for it: its median is
+/// outside the target's plausible range ([`Target::plausible_log_range`]:
+/// 1 µs to one year, 1 byte to 1 EiB), or its sd or mean is not finite.
+pub fn implausible(x: LogNormal, target: Target) -> bool {
+    let (lo, hi) = target.plausible_log_range();
+    !((lo..=hi).contains(&x.mu) && x.sd.is_finite() && x.mean().is_finite())
+}
+
 /// The prediction for a task: limits, planned time, admission memory and
 /// the distributions. `model` is `None` for a cold start. `overhead_mean`
 /// is the rule's mean measured overhead (0.5 s without data).
@@ -156,11 +166,10 @@ pub fn prediction(
     let mut p = model.unwrap_or(cp);
     // A target without any observation in the rule's history (e.g. every
     // run so far an OOM kill below its limit) is predicted as a cold start.
-    // So is a target whose prediction is not finite (a diverged model): a
-    // last line of defence, `fit` and `from_snapshot` already reject one.
-    let usable = |x: LogNormal| x.mu.is_finite() && x.sd.is_finite() && x.mean().is_finite();
-    let cold_time = cold || p.time_unobserved || !usable(p.time);
-    let cold_mem = cold || p.mem_unobserved || !usable(p.mem);
+    // So is a target whose prediction is not plausible (a diverged model):
+    // a last line of defence, `fit` and `from_snapshot` already reject one.
+    let cold_time = cold || p.time_unobserved || implausible(p.time, Target::Time);
+    let cold_mem = cold || p.mem_unobserved || implausible(p.mem, Target::Mem);
     if cold_time {
         p.time = cp.time;
         p.time_floor = None;

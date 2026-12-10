@@ -14,9 +14,9 @@ use std::sync::Arc;
 use sls_schema::history::{HistoryRecord, ModelSnapshot};
 use sls_schema::protocol::{Features, Limits, Prediction};
 
-use crate::data::{Added, HistoryData};
-use crate::fit::{fit, FitOptions};
-use crate::limits::{apply_escalation, prediction, PredictSettings};
+use crate::data::{Added, HistoryData, Target};
+use crate::fit::{fit_with_warnings, FitOptions};
+use crate::limits::{apply_escalation, implausible, prediction, PredictSettings};
 use crate::model::{RuleModel, SnapshotError};
 
 #[derive(Clone, Debug)]
@@ -66,17 +66,27 @@ pub struct FitResult {
     model: Option<RuleModel>,
     recent_end: usize,
     generation: u64,
+    /// The divergences the fit handled ([`crate::fit::fit_with_warnings`]):
+    /// `plan --serve` logs them as warnings.
+    pub warnings: Vec<String>,
 }
 
 impl FitJob {
     /// Fits (warm-started from the previous model, if any).
     pub fn run(self) -> FitResult {
-        let model = fit(&self.data, self.warm.as_deref(), &self.options);
+        let mut warnings = Vec::new();
+        let model = fit_with_warnings(
+            &self.data,
+            self.warm.as_deref(),
+            &self.options,
+            &mut warnings,
+        );
         FitResult {
             rule: self.rule,
             model,
             recent_end: self.recent_end,
             generation: self.generation,
+            warnings,
         }
     }
 
@@ -84,6 +94,18 @@ impl FitJob {
     pub fn n_runs(&self) -> usize {
         self.data.len()
     }
+}
+
+/// A target whose model prediction is not plausible and falls back to the
+/// cold start ([`Predictor::predict_escalated_noting`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fallback {
+    pub rule: String,
+    pub target: Target,
+    /// The token of the rule's model that made the prediction.
+    pub model_token: String,
+    /// The warning: rule, target and the offending values.
+    pub message: String,
 }
 
 /// The predictor of all rules.
@@ -289,7 +311,19 @@ impl Predictor {
     /// The prediction for a task with escalated limits (plan §3.5, S9; see
     /// [`crate::limits::apply_escalation`]).
     pub fn predict_escalated(&self, features: &Features, escalated: Option<&Limits>) -> Prediction {
-        let mut p = self.predict(features);
+        self.predict_escalated_noting(features, escalated, &mut Vec::new())
+    }
+
+    /// [`Predictor::predict_escalated`], and appends a [`Fallback`] for
+    /// every target whose model prediction is not plausible and is
+    /// predicted as a cold start instead ([`crate::limits::implausible`]).
+    pub fn predict_escalated_noting(
+        &self,
+        features: &Features,
+        escalated: Option<&Limits>,
+        fallbacks: &mut Vec<Fallback>,
+    ) -> Prediction {
+        let mut p = self.predict_noting(features, fallbacks);
         if let Some(e) = escalated {
             apply_escalation(
                 &mut p,
@@ -311,12 +345,41 @@ impl Predictor {
 
     /// The prediction for a task (cold start if the rule has no model).
     pub fn predict(&self, features: &Features) -> Prediction {
+        self.predict_noting(features, &mut Vec::new())
+    }
+
+    fn predict_noting(&self, features: &Features, fallbacks: &mut Vec<Fallback>) -> Prediction {
         let model = self
             .rules
             .get(&features.rule)
             .and_then(|s| s.model.as_deref());
+        let mp = model.map(|m| m.predict(features));
+        if let (Some(m), Some(p)) = (model, &mp) {
+            for (t, x, unobserved) in [
+                (Target::Time, p.time, p.time_unobserved),
+                (Target::Mem, p.mem, p.mem_unobserved),
+            ] {
+                if !unobserved && implausible(x, t) {
+                    let (lo, hi) = t.plausible_log_range();
+                    fallbacks.push(Fallback {
+                        rule: features.rule.clone(),
+                        target: t,
+                        model_token: m.token().to_owned(),
+                        message: format!(
+                            "rule {}: the {} prediction is not plausible (log median {}, \
+                             log sd {}; plausible log median {lo:.2} to {hi:.2}); \
+                             predicted as a cold start (declared resources)",
+                            features.rule,
+                            t.label(),
+                            x.mu,
+                            x.sd
+                        ),
+                    });
+                }
+            }
+        }
         prediction(
-            model.map(|m| m.predict(features)),
+            mp,
             &features.resources,
             self.overhead_mean(&features.rule),
             self.settings_for(features),
