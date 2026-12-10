@@ -347,7 +347,13 @@ pub fn record_level_fit(records: &[HistoryRecord], sweeps: usize) -> (f64, f64, 
             (0..n)
                 .map(|i| (y[i] - sums[cells[i]] / cell_n[cells[i]]).powi(2))
                 .sum::<f64>()
-                .add(extra_sum)
+                .add(
+                    // E[within-cell sum of squares]: (n − 1)/n of the
+                    // conditional variances of a cell of n runs.
+                    (0..n)
+                        .map(|i| extra[i] * (cell_n[cells[i]] - 1.0) / cell_n[cells[i]])
+                        .sum::<f64>(),
+                )
                 / df
         } else {
             let r: Vec<f64> = (0..n).map(|i| y[i] - mu - total[i]).collect();

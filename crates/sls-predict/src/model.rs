@@ -241,6 +241,12 @@ impl Levels {
 /// 2.4 for log time and 0.9 for log memory, weighted by matched runs.
 pub const TAU2_UNSEEN_VALUE: [f64; 2] = [2.5, 1.0];
 
+/// A usable fit has its intercept, effects and variances within this bound
+/// on the log scale (e^100 s or bytes is far beyond any real job; a
+/// prediction overflows at e^709). A fit beyond it has diverged: it is
+/// refitted cold, and a snapshot with one is not restored [plan choice].
+pub const SANE_LOG_BOUND: f64 = 100.0;
+
 /// One block of one target. The runs per level are shared by both targets
 /// (`RuleModel::block_n`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -330,6 +336,20 @@ pub(crate) struct TargetFit {
 }
 
 impl TargetFit {
+    /// Whether the parameters are finite and within [`SANE_LOG_BOUND`]: a
+    /// diverged fit is not (pilot S7: mu 5e6, σ² 5e16, every mean e^∞).
+    pub(crate) fn is_sane(&self) -> bool {
+        let ok = |x: f64| x.is_finite() && x.abs() <= SANE_LOG_BOUND;
+        let var_ok = |x: f64| ok(x) && x >= 0.0;
+        ok(self.mu)
+            && var_ok(self.sigma2)
+            && var_ok(self.tau2_v)
+            && self
+                .blocks
+                .iter()
+                .all(|b| var_ok(b.tau2) && b.eff.iter().all(|&e| ok(e)))
+    }
+
     /// (shift, variance) from the sums over n runs: eval §6.
     fn calibration_from_sums(
         &self,
@@ -861,6 +881,14 @@ impl RuleModel {
             levels,
         };
         model.check().map_err(SnapshotError)?;
+        for (t, name) in model.targets.iter().zip(["time", "memory"]) {
+            if !t.empty && !t.is_sane() {
+                return Err(SnapshotError(format!(
+                    "the {name} fit has diverged (mu {}, sigma2 {})",
+                    t.mu, t.sigma2
+                )));
+            }
+        }
         // Snapshots written before `empty` existed: no run counted in the
         // target's `v` block means no observation.
         let v = model.levels.v_block();

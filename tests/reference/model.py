@@ -318,9 +318,12 @@ class Model:
             # 5. the noise variance (with the conditional variances of the
             #    imputed runs)
             if df >= WITHIN_DF_MIN:
+                # E[sum of squares around the cell mean]: of a cell of n
+                # runs, (n - 1)/n of the conditional variances
                 cm = np.bincount(self.cells, weights=w * y) / np.maximum(ncell, 1.0)
                 ss = float(np.sum(w * (y - cm[self.cells]) ** 2))
-                s2 = (ss + float(extra.sum())) / df
+                within = (ncell - 1.0) / np.maximum(ncell, 1.0)
+                s2 = (ss + float(np.sum(extra * within[self.cells]))) / df
             else:
                 r = (y - mu - total)[w]
                 s2 = float(np.var(r)) + float(extra.sum()) / nw

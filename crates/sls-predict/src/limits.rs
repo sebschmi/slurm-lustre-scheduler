@@ -156,8 +156,11 @@ pub fn prediction(
     let mut p = model.unwrap_or(cp);
     // A target without any observation in the rule's history (e.g. every
     // run so far an OOM kill below its limit) is predicted as a cold start.
-    let cold_time = cold || p.time_unobserved;
-    let cold_mem = cold || p.mem_unobserved;
+    // So is a target whose prediction is not finite (a diverged model): a
+    // last line of defence, `fit` and `from_snapshot` already reject one.
+    let usable = |x: LogNormal| x.mu.is_finite() && x.sd.is_finite() && x.mean().is_finite();
+    let cold_time = cold || p.time_unobserved || !usable(p.time);
+    let cold_mem = cold || p.mem_unobserved || !usable(p.mem);
     if cold_time {
         p.time = cp.time;
         p.time_floor = None;
