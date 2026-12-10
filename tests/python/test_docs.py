@@ -292,7 +292,7 @@ def max_concurrent_local_jobs(tmp_path: Path, fake_binary: Path, profile: Path) 
 
 
 def snakemake_is_fork() -> bool:
-    """Sebastian's Snakemake fork (9.27.2+sls1), which applies --local-cores
+    """Sebastian's Snakemake fork (9.27.2+sls2), which applies --local-cores
     to local jobs in remote mode; stock 9.27.x ignores it."""
     from snakemake import __version__
 

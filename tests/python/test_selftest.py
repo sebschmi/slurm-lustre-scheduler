@@ -295,6 +295,7 @@ def test_dag_and_job_retry_attributes_are_checked() -> None:
     ("version", "fork"),
     [
         ("9.27.2+sls1", True),
+        ("9.27.2+sls2", True),
         ("9.27.3+sls2", True),
         ("9.27.2", False),
         ("9.27.1", False),

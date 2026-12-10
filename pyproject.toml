@@ -32,9 +32,9 @@ dependencies = [
     # Unlike most executor plugins, this one relies on internals of Snakemake's
     # Job, Rule and scheduler objects (checked by a start-up self-test), so it
     # pins the Snakemake versions it was tested with. It is developed on
-    # Sebastian's fork 9.27.2+sls1 until Snakemake 10; the fork is installed
+    # Sebastian's fork 9.27.2+sls2 until Snakemake 10; the fork is installed
     # first, by hand (docs/user-guide.md, "Installation"): a direct git
-    # reference here could not be uploaded to PyPI. 9.27.2+sls1 satisfies
+    # reference here could not be uploaded to PyPI. 9.27.2+sls2 satisfies
     # this range, so installing the wheel keeps the fork.
     "snakemake>=9.27,<10",
     "packaging>=24",

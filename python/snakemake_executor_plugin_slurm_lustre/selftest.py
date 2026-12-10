@@ -295,7 +295,7 @@ def run_scheduler_selftest(workflow: Any) -> bool:
 
 
 #: The local version label of Sebastian's Snakemake fork starts with this
-#: (9.27.2+sls1). The plugin is developed and tested on the fork until
+#: (9.27.2+sls2). The plugin is developed and tested on the fork until
 #: Snakemake 10 (P11); stock 9.27.x is supported with known stalls (D14).
 FORK_LABEL = "sls"
 
@@ -324,7 +324,7 @@ def snakemake_version_message(version: str) -> tuple[bool, str]:
         "has known stalls with this plugin (its scheduler loop spins while "
         "ready jobs cannot be selected, SIGTERM can deadlock, Ctrl-C can be "
         "deferred, --local-cores is ignored, Job.prepare is quadratic in the "
-        "inputs). Use Sebastian's fork 9.27.2+sls1 (docs/user-guide.md, "
+        "inputs). Use Sebastian's fork 9.27.2+sls2 (docs/user-guide.md, "
         '"Installation").'
     )
 
@@ -336,6 +336,6 @@ def raise_if_missing(missing: list[str]) -> None:
             "version: these internal attributes are missing: "
             + ", ".join(missing)
             + ". Use the Snakemake versions the plugin declares "
-            "(snakemake>=9.27,<10; recommended: Sebastian's fork 9.27.2+sls1, "
+            "(snakemake>=9.27,<10; recommended: Sebastian's fork 9.27.2+sls2, "
             'docs/user-guide.md, "Installation").'
         )

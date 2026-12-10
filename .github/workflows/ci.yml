@@ -17,10 +17,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # The plugin runs on Sebastian's Snakemake fork (9.27.2+sls1) until
+  # The plugin runs on Sebastian's Snakemake fork (9.27.2+sls2) until
   # Snakemake 10 (P11; docs/user-guide.md, "Installation"). The same pin is in
   # requirements-dev.txt; pip needs git to install it.
-  SNAKEMAKE_FORK: "snakemake @ git+https://github.com/sebschmi/snakemake.git@db0caf2af8602fef2d8c2c842c6e931dd8925c47"
+  SNAKEMAKE_FORK: "snakemake @ git+https://github.com/sebschmi/snakemake.git@937723e52a4d7a303d4f148f4fcd033a6f5606ed"
   # Stock Snakemake, still supported (with its known stalls, D14): one smoke
   # test job runs the unit tests against it.
   SNAKEMAKE_STOCK: "snakemake==9.27.2"
@@ -165,7 +165,7 @@ jobs:
       - name: End-to-end tests
         run: |
           export PATH="$RUNNER_TEMP/wheel-venv/bin:$PATH"
-          snakemake --version | grep -F 9.27.2+sls1
+          snakemake --version | grep -F 9.27.2+sls2
           pytest -p no:cacheprovider tests/e2e
 
   wheel-el9:
@@ -190,7 +190,7 @@ jobs:
       - name: Smoke test
         run: |
           export PATH="/opt/sls-venv/bin:$PATH"
-          snakemake --version | grep -F 9.27.2+sls1
+          snakemake --version | grep -F 9.27.2+sls2
           slurm-lustre-scheduler --version
           snakemake --executor slurm-lustre --help | grep -- --slurm-lustre-hold-time
           # The executor starts (self-test, binary check, plan --serve) and
@@ -200,4 +200,4 @@ jobs:
           snakemake --executor slurm-lustre --jobs 1 > out.log 2>&1 || true
           cat out.log
           grep -q "slurm-lustre refuses the job" out.log
-          grep -qF "running on Snakemake 9.27.2+sls1 (the fork)" out.log
+          grep -qF "running on Snakemake 9.27.2+sls2 (the fork)" out.log
